@@ -1,0 +1,285 @@
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerConfig {
+    #[serde(default = "default_host")]
+    pub host: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default = "default_http_workers")]
+    pub workers: usize,
+}
+
+fn default_host() -> String {
+    "0.0.0.0".to_string()
+}
+
+fn default_port() -> u16 {
+    8080
+}
+
+fn default_http_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() * 2).max(8))
+        .unwrap_or(16)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProtocolConfig {
+    pub qua: String,
+    pub version: String,
+    pub code: String,
+    #[serde(default = "default_package_name", alias = "packageName")]
+    pub package_name: String,
+    /// FEKit report version passed to ChannelManager.initReport (e.g. "6.100.248")
+    #[serde(default = "default_fe_version")]
+    pub fe_version: String,
+    /// APK signing certificate MD5 (uppercase hex)
+    #[serde(default = "default_apk_sig_md5")]
+    pub apk_signature_md5: String,
+    /// Optional O3 command whitelist override for newer QQ versions
+    #[serde(default)]
+    pub cmd_whitelist: Vec<String>,
+}
+
+fn default_package_name() -> String {
+    "com.tencent.mobileqq".to_string()
+}
+
+fn default_fe_version() -> String {
+    "6.100.248".to_string()
+}
+
+fn default_apk_sig_md5() -> String {
+    "90721E0B3A587F77503B6ABEDD960C2E".to_string()
+}
+
+/// Modern Android device profile for newer QQ (8.9.73 - 9.x+) Dtc / QSecEst / ChannelManager
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceConfig {
+    #[serde(default = "default_brand")]
+    pub brand: String,
+    #[serde(default = "default_model")]
+    pub model: String,
+    #[serde(default = "default_device")]
+    pub device: String,
+    #[serde(default = "default_board")]
+    pub board: String,
+    #[serde(default = "default_manufacturer")]
+    pub manufacturer: String,
+    #[serde(default = "default_hardware")]
+    pub hardware: String,
+    #[serde(default = "default_android_os")]
+    pub android_os: String,
+    #[serde(default = "default_sdk_int")]
+    pub sdk_int: i32,
+    #[serde(default = "default_target_sdk")]
+    pub target_sdk: i32,
+    #[serde(default = "default_build_id")]
+    pub build_id: String,
+    #[serde(default = "default_incremental")]
+    pub incremental: String,
+    #[serde(default = "default_security_patch")]
+    pub security_patch: String,
+    #[serde(default = "default_fingerprint")]
+    pub fingerprint: String,
+    #[serde(default = "default_screen_size")]
+    pub screen_size: String,
+    #[serde(default = "default_density")]
+    pub density: String,
+    #[serde(default = "default_font_dpi")]
+    pub font_dpi: String,
+    #[serde(default)]
+    pub oaid: String,
+}
+
+impl Default for DeviceConfig {
+    fn default() -> Self {
+        Self {
+            brand: default_brand(),
+            model: default_model(),
+            device: default_device(),
+            board: default_board(),
+            manufacturer: default_manufacturer(),
+            hardware: default_hardware(),
+            android_os: default_android_os(),
+            sdk_int: default_sdk_int(),
+            target_sdk: default_target_sdk(),
+            build_id: default_build_id(),
+            incremental: default_incremental(),
+            security_patch: default_security_patch(),
+            fingerprint: default_fingerprint(),
+            screen_size: default_screen_size(),
+            density: default_density(),
+            font_dpi: default_font_dpi(),
+            oaid: String::new(),
+        }
+    }
+}
+
+fn default_brand() -> String { "Redmi".into() }
+fn default_model() -> String { "23013RK75C".into() }
+fn default_device() -> String { "mondrian".into() }
+fn default_board() -> String { "taro".into() }
+fn default_manufacturer() -> String { "Xiaomi".into() }
+fn default_hardware() -> String { "qcom".into() }
+fn default_android_os() -> String { "12".into() }
+fn default_sdk_int() -> i32 { 31 }
+fn default_target_sdk() -> i32 { 30 }
+fn default_build_id() -> String { "TKQ1.220905.001".into() }
+fn default_incremental() -> String { "V14.0.18.0.TMNCNXM".into() }
+fn default_security_patch() -> String { "2023-07-01".into() }
+fn default_fingerprint() -> String {
+    "Redmi/mondrian/mondrian:12/TKQ1.220905.001/V14.0.18.0.TMNCNXM:user/release-keys".into()
+}
+fn default_screen_size() -> String { "[1440,3200]".into() }
+fn default_density() -> String { "3.5".into() }
+fn default_font_dpi() -> String { "3.5".into() }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmulatorConfig {
+    #[serde(default)]
+    pub dynarmic: bool,
+    #[serde(default = "default_true")]
+    pub unicorn: bool,
+    #[serde(default)]
+    pub kvm: bool,
+    #[serde(default)]
+    pub debug: bool,
+    /// Enable JNI class whitelist mode (bypasses 8.9.78+ / 9.x random class probes)
+    #[serde(default = "default_true")]
+    pub white_mode: bool,
+    /// Optional additional .so libraries to preload before libfekit.so
+    #[serde(default)]
+    pub extra_libs: Vec<String>,
+}
+
+impl Default for EmulatorConfig {
+    fn default() -> Self {
+        Self {
+            dynarmic: false,
+            unicorn: true,
+            kvm: false,
+            debug: false,
+            white_mode: true,
+            extra_libs: Vec::new(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_count() -> usize {
+    4
+}
+
+fn default_reload_interval() -> u64 {
+    40
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QSignConfig {
+    pub server: ServerConfig,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default = "default_true", alias = "autoRegister")]
+    pub auto_register: bool,
+    pub protocol: ProtocolConfig,
+    #[serde(default)]
+    pub device: DeviceConfig,
+    #[serde(default, alias = "emulator")]
+    pub unidbg: EmulatorConfig,
+    #[serde(default, alias = "blackList")]
+    pub black_list: Vec<i64>,
+    #[serde(default = "default_count")]
+    pub count: usize,
+    #[serde(default = "default_true", alias = "shareToken")]
+    pub share_token: bool,
+    /// Periodic pool reload interval in minutes (0 = disabled)
+    #[serde(default = "default_reload_interval", alias = "reloadInterval")]
+    pub reload_interval: u64,
+}
+
+impl QSignConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config: {}", path.display()))?;
+        let cfg: Self = serde_json::from_str(&text)
+            .with_context(|| format!("Failed to parse config JSON: {}", path.display()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.server.port == 0 {
+            bail!("Port is out of range (must be 1..=65535)");
+        }
+        if self.count == 0 {
+            bail!("count must be >= 1");
+        }
+        Ok(())
+    }
+
+    pub fn blacklist_set(&self) -> HashSet<i64> {
+        self.black_list.iter().copied().collect()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnvData {
+    pub uin: i64,
+    #[serde(alias = "androidId", alias = "imei")]
+    pub android_id: String,
+    pub guid: String,
+    #[serde(default, alias = "q36")]
+    pub qimei36: String,
+    pub qua: String,
+    pub version: String,
+    pub code: String,
+    #[serde(default = "default_package_name", alias = "packageName")]
+    pub package_name: String,
+    #[serde(default)]
+    pub o3did: String,
+    #[serde(default)]
+    pub seed: String,
+    #[serde(default)]
+    pub device: DeviceConfig,
+    #[serde(default = "default_fe_version")]
+    pub fe_version: String,
+    #[serde(default = "default_apk_sig_md5")]
+    pub apk_signature_md5: String,
+}
+
+impl EnvData {
+    pub fn from_config(
+        cfg: &QSignConfig,
+        uin: i64,
+        android_id: String,
+        guid: String,
+        qimei36: String,
+        qua: Option<String>,
+        version: Option<String>,
+        code: Option<String>,
+    ) -> Self {
+        Self {
+            uin,
+            android_id: android_id.to_lowercase(),
+            guid: guid.to_lowercase(),
+            qimei36: qimei36.to_lowercase(),
+            qua: qua.filter(|s| !s.is_empty()).unwrap_or_else(|| cfg.protocol.qua.clone()),
+            version: version.filter(|s| !s.is_empty()).unwrap_or_else(|| cfg.protocol.version.clone()),
+            code: code.filter(|s| !s.is_empty()).unwrap_or_else(|| cfg.protocol.code.clone()),
+            package_name: cfg.protocol.package_name.clone(),
+            o3did: String::new(),
+            seed: String::new(),
+            device: cfg.device.clone(),
+            fe_version: cfg.protocol.fe_version.clone(),
+            apk_signature_md5: cfg.protocol.apk_signature_md5.clone(),
+        }
+    }
+}

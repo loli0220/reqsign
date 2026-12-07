@@ -1,0 +1,28 @@
+[package]
+name = "reqsign"
+version = "2.0.0"
+edition = "2024"
+description = "High-performance Rust rewrite of unidbg-fetch-qsign with native ARM64 Unicorn emulation and QQ 9.x support"
+
+[[bin]]
+name = "reqsign"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+fastrand = "2.5.0"
+httparse = "1.10.1"
+libc = "0.2.191"
+log = "0.4.35"
+md-5 = "0.11.0"
+percent-encoding = "2.3.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+unicorn-engine = { version = "2.1", default-features = false, features = ["arch_aarch64"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
