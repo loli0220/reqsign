@@ -197,16 +197,16 @@ pub fn get_sign(
 
 /// QQ 9.x getCmdWhiteList (returns native whitelist if registered, or MMKV kO3WhiteCmdListKey)
 pub fn get_cmd_whitelist(vm: &mut QSecVm) -> Vec<String> {
-    let this = vm.unique_instance("com/tencent/mobileqq/sign/QQSecuritySign");
-    for sig in ["()Ljava/util/List;", "()Ljava/util/ArrayList;"] {
-        if let Ok(list_h) = call_native(
-            vm,
-            "com/tencent/mobileqq/sign/QQSecuritySign",
-            "getCmdWhiteList",
-            sig,
-            this,
-            &[],
-        ) {
+    for (class, sig) in [
+        ("com/tencent/mobileqq/channel/ChannelManager", "()Ljava/util/ArrayList;"),
+        ("com/tencent/mobileqq/sign/QQSecuritySign", "()Ljava/util/List;"),
+        ("com/tencent/mobileqq/sign/QQSecuritySign", "()Ljava/util/ArrayList;"),
+    ] {
+        if vm.emu.ctx().jni.lookup_native(class, "getCmdWhiteList", sig).is_none() {
+            continue;
+        }
+        let this = vm.unique_instance(class);
+        if let Ok(list_h) = call_native(vm, class, "getCmdWhiteList", sig, this, &[]) {
             if list_h != 0 {
                 if let Some(items) = vm.emu.ctx().bridge.list_objects.get(&list_h) {
                     let mut out = Vec::with_capacity(items.len());
@@ -431,17 +431,38 @@ pub fn channel_on_native_receive(
     data: &[u8],
     callback_id: i64,
 ) -> Result<()> {
-    let this = vm.unique_instance("com/tencent/mobileqq/channel/ChannelManager");
+    const CLASS: &str = "com/tencent/mobileqq/channel/ChannelManager";
+    const WITH_STATUS: &str = "(Ljava/lang/String;[BZIJ)V";
+    const RECEIVE: &str = "onNativeReceive";
+    let this = vm.unique_instance(CLASS);
     let j_cmd = vm.emu.ctx_mut().jni.new_string(cmd);
     let j_data = vm.emu.ctx_mut().jni.new_byte_array(data.to_vec());
-    let _ = call_native(
-        vm,
-        "com/tencent/mobileqq/channel/ChannelManager",
-        "onNativeReceive",
-        "(Ljava/lang/String;[BZJ)V",
-        this,
-        &[j_cmd, j_data, 1, callback_id as u64],
-    )?;
+    if vm
+        .emu
+        .ctx()
+        .jni
+        .lookup_native(CLASS, RECEIVE, WITH_STATUS)
+        .is_some()
+    {
+        // The Java onReceive overload supplies -1 when no status code was provided.
+        call_native(
+            vm,
+            CLASS,
+            RECEIVE,
+            WITH_STATUS,
+            this,
+            &[j_cmd, j_data, 1, u32::MAX.into(), callback_id as u64],
+        )?;
+    } else {
+        call_native(
+            vm,
+            CLASS,
+            RECEIVE,
+            "(Ljava/lang/String;[BZJ)V",
+            this,
+            &[j_cmd, j_data, 1, callback_id as u64],
+        )?;
+    }
     vm.has_submit = true;
     Ok(())
 }

@@ -375,7 +375,13 @@ fn route_request(req: &HttpRequest, mgr: &SessionManager) -> (u16, Vec<u8>) {
             };
             ok_json("IAA 云天明 章北海", info)
         }
-        ("GET", "/health") => ok_json("ok", json!({"status": "healthy", "rss_kb": read_self_rss_kb()})),
+        ("GET", "/health" | "/ping") => {
+            ok_json("ok", json!({"status": "healthy", "rss_kb": read_self_rss_kb()}))
+        }
+        ("GET", "/ver") => {
+            let protocol = &mgr.config.protocol;
+            ok_json("success", HashMap::from([(&protocol.package_name, [&protocol.version])]))
+        }
         ("GET" | "POST", "/register") => handle_register(&params, mgr),
         ("GET" | "POST", "/destroy") => handle_destroy(&params, mgr),
         ("GET" | "POST", "/sign") => handle_sign(&params, mgr),
@@ -724,6 +730,7 @@ fn handle_submit(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
     let callback_id: i64 = match req_param(params, "callback_id")
+        .or_else(|_| req_param(params, "callbackId"))
         .and_then(|s| s.parse().map_err(|_| (-1, "invalid callback_id".into())))
     {
         Ok(v) => v,
@@ -743,8 +750,9 @@ fn handle_submit(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16
         Err(e) => return map_session_err(e),
     };
 
-    match api::channel_on_native_receive(guard.vm_mut(), cmd, &buffer, callback_id) {
-        Ok(()) => ok_json("submit success", ""),
+    let vm = guard.vm_mut();
+    match api::channel_on_native_receive(vm, cmd, &buffer, callback_id) {
+        Ok(()) => ok_json("submit success", vm.drain_packets()),
         Err(e) => err_json(-1, format!("submit failed: {}", e), Value::Null),
     }
 }
@@ -863,11 +871,11 @@ fn handle_cmd_whitelist(params: &HashMap<String, String>, mgr: &SessionManager) 
         if let Ok(uin) = uin_s.parse::<i64>() {
             if let Ok(mut guard) = mgr.borrow(uin) {
                 let list = api::get_cmd_whitelist(guard.vm_mut());
-                return ok_json("success", list);
+                return ok_json("success", json!({ "list": list }));
             }
         }
     }
-    ok_json("success", &mgr.config.protocol.cmd_whitelist)
+    ok_json("success", json!({ "list": mgr.config.protocol.cmd_whitelist }))
 }
 
 fn handle_est(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {

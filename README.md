@@ -57,16 +57,18 @@ cargo build --release
 |---|---|---|
 | `/` | `GET` | Server info, protocol config, PID, active VMs, uptime, RSS |
 | `/health` | `GET` | Lightweight health & memory check |
+| `/ping` | `GET` | icqq health check |
+| `/ver` | `GET` | Loaded QQ version keyed by Android package name |
 | `/register` | `GET`, `POST` | Register UIN (`uin`, `android_id`, `guid`, `qimei36`, `key`, optional `qua`/`version`/`code`/`o3did`) |
 | `/destroy` | `GET`, `POST` | Destroy UIN session (`uin`, `key`) |
 | `/sign` | `GET`, `POST` (form/JSON) | Compute `sign`, `extra`, `token`, `o3did`, `requestCallback` (`uin`, `cmd`, `seq`, `buffer`/`src`, optional `qua`/`qimei36`/`android_id`/`guid`) |
 | `/energy` | `GET`, `POST` | TLV544 energy (`v1`–`v4` auto-detection) |
 | `/custom_energy` | `GET`, `POST` | Raw `Dandelion.energy(data, salt)` |
 | `/get_byte` | `GET`, `POST` | `QSec.getEst` + `ByteData.getByte` |
-| `/submit` | `GET`, `POST` | Feed SSO response into `ChannelManager.onNativeReceive` |
+| `/submit` | `GET`, `POST` | Submit an SSO response (`callback_id` or `callbackId`) and return resulting callbacks |
 | `/request_token` | `GET`, `POST` | Trigger `QQSecuritySign.requestToken` |
 | `/friend_sign` / `/group_sign` | `GET` | Add-friend / add-group energy |
-| `/cmd_whitelist` | `GET` | QQ 9.x O3 command whitelist (`QQSecuritySign.getCmdWhiteList` / `kO3WhiteCmdListKey`) |
+| `/cmd_whitelist` | `GET` | QQ 9.x O3 command whitelist in `data.list` |
 | `/est` | `GET` | `QSecEst.d` device est payload |
 | `/lite_sign` | `GET`, `POST` | QQ 9.x `QSec.getLiteSign` |
 | `/attach` | `GET`, `POST` | QQ 9.x `QSec.getFeKitAttach` |
