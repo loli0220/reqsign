@@ -1,5 +1,9 @@
 use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+use std::path::PathBuf;
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -124,24 +128,57 @@ pub struct SessionManager {
     registry: Mutex<SessionRegistry>,
     pub start_time: Instant,
     pub total_requests: AtomicU64,
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    native_loader: Option<PathBuf>,
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    native_init_failed: AtomicBool,
 }
 
 impl SessionManager {
     pub fn new(config: QSignConfig, assets: SharedVmAssets) -> Arc<Self> {
+        let mgr = Arc::new(Self::build(config, assets));
+        mgr.start_periodic_reload();
+        mgr
+    }
+
+    fn build(config: QSignConfig, assets: SharedVmAssets) -> Self {
         let blacklist = config.blacklist_set();
-        let mgr = Arc::new(Self {
+        Self {
             config,
             assets: Arc::new(assets),
             blacklist,
             registry: Mutex::new(SessionRegistry::default()),
             start_time: Instant::now(),
             total_requests: AtomicU64::new(0),
-        });
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            native_loader: None,
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            native_init_failed: AtomicBool::new(false),
+        }
+    }
 
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    pub(crate) fn new_native_worker(
+        mut config: QSignConfig,
+        assets: SharedVmAssets,
+        loader: PathBuf,
+    ) -> Self {
+        config.share_token = false;
+        let mut manager = Self::build(config, assets);
+        manager.native_loader = Some(loader);
+        manager
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    pub(crate) fn native_init_failed(&self) -> bool {
+        self.native_init_failed.load(Ordering::Relaxed)
+    }
+
+    fn start_periodic_reload(self: &Arc<Self>) {
         // Optional background periodic pool reload (matches unidbg-fetch-qsign 40-min reload)
-        if mgr.config.share_token && mgr.config.reload_interval > 0 {
-            let weak = Arc::downgrade(&mgr);
-            let interval = Duration::from_secs(mgr.config.reload_interval * 60);
+        if self.config.share_token && self.config.reload_interval > 0 {
+            let weak = Arc::downgrade(self);
+            let interval = Duration::from_secs(self.config.reload_interval * 60);
             std::thread::Builder::new()
                 .name("reqsign-reload".into())
                 .spawn(move || loop {
@@ -154,8 +191,6 @@ impl SessionManager {
                 })
                 .ok();
         }
-
-        mgr
     }
 
     pub fn registered_count(&self) -> usize {
@@ -265,6 +300,10 @@ impl SessionManager {
             match self.create_and_init_vm(init_env) {
                 Ok(vm) => vm_opt = Some(vm),
                 Err(e) => {
+                    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                    if self.native_loader.is_some() {
+                        self.native_init_failed.store(true, Ordering::Relaxed);
+                    }
                     let mut g = pool.inner.lock().unwrap();
                     g.created = g.created.saturating_sub(1);
                     pool.cond.notify_one();
@@ -320,12 +359,20 @@ impl SessionManager {
     }
 
     fn create_and_init_vm(&self, env_data: EnvData) -> Result<QSecVm> {
-        let mut vm = QSecVm::new(&self.assets, env_data)?;
+        let mut vm = self.create_vm(env_data)?;
         vm.init_fekit()?;
         if !vm.initialized {
             bail!("Failed to initialize FEKit");
         }
         Ok(vm)
+    }
+
+    fn create_vm(&self, env_data: EnvData) -> Result<QSecVm> {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(loader) = &self.native_loader {
+            return QSecVm::new_native(loader, &self.assets, env_data);
+        }
+        QSecVm::new(&self.assets, env_data)
     }
 
     pub fn inc_requests(&self) -> u64 {

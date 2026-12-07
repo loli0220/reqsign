@@ -46,7 +46,7 @@ pub fn fekit_init(vm: &mut QSecVm, uin: &str) -> Result<()> {
     dtn_init_context(vm, ctx)?;
 
     let logger = vm.unique_instance("com/tencent/mobileqq/fe/IFEKitLog");
-    dtn_init_log(vm, logger)?;
+    dtn_init_log(vm, ctx, logger)?;
     dtn_init_uin(vm, uin)?;
 
     qsec_do_something(vm, ctx)?;
@@ -208,10 +208,11 @@ pub fn get_cmd_whitelist(vm: &mut QSecVm) -> Vec<String> {
         let this = vm.unique_instance(class);
         if let Ok(list_h) = call_native(vm, class, "getCmdWhiteList", sig, this, &[]) {
             if list_h != 0 {
-                if let Some(items) = vm.emu.ctx().bridge.list_objects.get(&list_h) {
+                let ctx = vm.emu.ctx();
+                if let Some(items) = ctx.bridge.list_objects.get(&list_h) {
                     let mut out = Vec::with_capacity(items.len());
                     for &h in items {
-                        if let Some(s) = vm.emu.ctx().jni.get_string(h) {
+                        if let Some(s) = ctx.jni.get_string(h) {
                             out.push(s.to_string());
                         }
                     }
@@ -237,40 +238,51 @@ pub fn get_cmd_whitelist(vm: &mut QSecVm) -> Vec<String> {
 }
 
 pub fn dtn_init_context(vm: &mut QSecVm, ctx: JniHandle) -> Result<()> {
-    let this = vm.unique_instance("com/tencent/mobileqq/dt/Dtn");
-    if call_native(
-        vm,
-        "com/tencent/mobileqq/dt/Dtn",
-        "initContext",
-        "(Landroid/content/Context;)V",
-        this,
-        &[ctx],
-    )
-    .is_ok()
-    {
+    const DTN: &str = "com/tencent/mobileqq/dt/Dtn";
+    const CONTEXT: &str = "(Landroid/content/Context;)V";
+    const CONTEXT_AND_PATH: &str = "(Landroid/content/Context;Ljava/lang/String;)V";
+
+    let this = vm.unique_instance(DTN);
+    if vm.emu.ctx().jni.lookup_native(DTN, "initContext", CONTEXT).is_some() {
+        call_native(vm, DTN, "initContext", CONTEXT, this, &[ctx])?;
         return Ok(());
     }
+    let method = if vm.emu.ctx().jni
+        .lookup_native(DTN, "initNativeContext", CONTEXT_AND_PATH)
+        .is_some()
+    {
+        "initNativeContext"
+    } else {
+        "initContext"
+    };
     let dir = format!(
         "/data/user/0/{}/files/5463306EE50FE3AA",
         vm.env_data().package_name
     );
     let j_dir = vm.emu.ctx_mut().jni.new_string(dir);
-    let _ = call_native(
-        vm,
-        "com/tencent/mobileqq/dt/Dtn",
-        "initContext",
-        "(Landroid/content/Context;Ljava/lang/String;)V",
-        this,
-        &[ctx, j_dir],
-    )?;
+    call_native(vm, DTN, method, CONTEXT_AND_PATH, this, &[ctx, j_dir])?;
     Ok(())
 }
 
-pub fn dtn_init_log(vm: &mut QSecVm, logger: JniHandle) -> Result<()> {
-    let this = vm.unique_instance("com/tencent/mobileqq/dt/Dtn");
-    let _ = call_native(
+pub fn dtn_init_log(vm: &mut QSecVm, ctx: JniHandle, logger: JniHandle) -> Result<()> {
+    const DTN: &str = "com/tencent/mobileqq/dt/Dtn";
+    const CONTEXT_AND_LOGGER: &str =
+        "(Landroid/content/Context;Lcom/tencent/mobileqq/fe/IFEKitLog;)V";
+
+    let this = vm.unique_instance(DTN);
+    if vm
+        .emu
+        .ctx()
+        .jni
+        .lookup_native(DTN, "initNativeLog", CONTEXT_AND_LOGGER)
+        .is_some()
+    {
+        call_native(vm, DTN, "initNativeLog", CONTEXT_AND_LOGGER, this, &[ctx, logger])?;
+        return Ok(());
+    }
+    call_native(
         vm,
-        "com/tencent/mobileqq/dt/Dtn",
+        DTN,
         "initLog",
         "(Lcom/tencent/mobileqq/fe/IFEKitLog;)V",
         this,
@@ -385,38 +397,48 @@ pub fn channel_set_proxy(vm: &mut QSecVm, proxy: JniHandle) -> Result<()> {
 }
 
 pub fn channel_init_report(vm: &mut QSecVm, qua: &str, version: &str) -> Result<()> {
-    let this = vm.unique_instance("com/tencent/mobileqq/channel/ChannelManager");
-    let android_os = vm.env_data().device.android_os.clone();
-    let brand_model = format!(
-        "{}{}",
-        vm.env_data().device.brand, vm.env_data().device.model
-    );
+    const CHANNEL_MANAGER: &str = "com/tencent/mobileqq/channel/ChannelManager";
+    const NO_ARGS: &str = "()V";
+    const SIX_STRINGS: &str = "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V";
+
+    let this = vm.unique_instance(CHANNEL_MANAGER);
+    if vm.emu.ctx().jni
+        .lookup_native(CHANNEL_MANAGER, "initReport", NO_ARGS)
+        .is_some()
+    {
+        call_native(vm, CHANNEL_MANAGER, "initReport", NO_ARGS, this, &[])?;
+        return Ok(());
+    }
+    let has_six_args = vm.emu.ctx().jni
+        .lookup_native(CHANNEL_MANAGER, "initReport", SIX_STRINGS)
+        .is_some();
+    let device = vm.env_data().device;
+    let brand_model = format!("{}{}", device.brand, device.model);
     let qimei36 = vm.emu.ctx().bridge.qimei36.clone();
     let guid = vm.emu.ctx().bridge.guid.clone();
 
     let j_qua = vm.emu.ctx_mut().jni.new_string(qua);
     let j_ver = vm.emu.ctx_mut().jni.new_string(version);
-    let j_os = vm.emu.ctx_mut().jni.new_string(android_os);
+    let j_os = vm.emu.ctx_mut().jni.new_string(device.android_os);
     let j_bm = vm.emu.ctx_mut().jni.new_string(brand_model);
     let j_q36 = vm.emu.ctx_mut().jni.new_string(qimei36);
     let j_guid = vm.emu.ctx_mut().jni.new_string(guid);
 
-    if call_native(
-        vm,
-        "com/tencent/mobileqq/channel/ChannelManager",
-        "initReport",
-        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
-        this,
-        &[j_qua, j_ver, j_os, j_bm, j_q36, j_guid],
-    )
-    .is_ok()
-    {
+    if has_six_args {
+        call_native(
+            vm,
+            CHANNEL_MANAGER,
+            "initReport",
+            SIX_STRINGS,
+            this,
+            &[j_qua, j_ver, j_os, j_bm, j_q36, j_guid],
+        )?;
         return Ok(());
     }
 
     let _ = call_native(
         vm,
-        "com/tencent/mobileqq/channel/ChannelManager",
+        CHANNEL_MANAGER,
         "initReport",
         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
         this,

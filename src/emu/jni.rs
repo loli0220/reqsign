@@ -1,6 +1,70 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_int;
+
+use anyhow::Result;
 
 use crate::emu::unicorn::{reg, Unicorn};
+
+pub(crate) trait JniCallFrame {
+    fn reg_read_u64(&self, register: c_int) -> Result<u64>;
+    fn reg_write_u64(&self, register: c_int, value: u64) -> Result<()>;
+    fn mem_read(&self, address: u64, bytes: &mut [u8]) -> Result<()>;
+    fn mem_write(&self, address: u64, bytes: &[u8]) -> Result<()>;
+    fn read_c_string(&self, address: u64) -> Result<String>;
+    fn emu_stop(&self) -> Result<()>;
+
+    fn read_u32(&self, address: u64) -> Result<u32> {
+        let mut bytes = [0; 4];
+        self.mem_read(address, &mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn read_u64(&self, address: u64) -> Result<u64> {
+        let mut bytes = [0; 8];
+        self.mem_read(address, &mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn write_u32(&self, address: u64, value: u32) -> Result<()> {
+        self.mem_write(address, &value.to_le_bytes())
+    }
+
+    fn write_u64(&self, address: u64, value: u64) -> Result<()> {
+        self.mem_write(address, &value.to_le_bytes())
+    }
+
+    fn mem_read_vec(&self, address: u64, length: usize) -> Result<Vec<u8>> {
+        let mut bytes = vec![0; length];
+        self.mem_read(address, &mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+impl JniCallFrame for Unicorn {
+    fn reg_read_u64(&self, register: c_int) -> Result<u64> {
+        Unicorn::reg_read_u64(self, register)
+    }
+
+    fn reg_write_u64(&self, register: c_int, value: u64) -> Result<()> {
+        Unicorn::reg_write_u64(self, register, value)
+    }
+
+    fn mem_read(&self, address: u64, bytes: &mut [u8]) -> Result<()> {
+        Unicorn::mem_read(self, address, bytes)
+    }
+
+    fn mem_write(&self, address: u64, bytes: &[u8]) -> Result<()> {
+        Unicorn::mem_write(self, address, bytes)
+    }
+
+    fn read_c_string(&self, address: u64) -> Result<String> {
+        Unicorn::read_c_string(self, address)
+    }
+
+    fn emu_stop(&self) -> Result<()> {
+        Unicorn::emu_stop(self)
+    }
+}
 
 pub const JNI_OK: i64 = 0;
 pub const JNI_VERSION_1_6: i64 = 0x0001_0006;
@@ -214,7 +278,7 @@ pub enum CallStyle {
     JValueArray { reg_idx: usize },
 }
 
-pub fn read_jni_args(uc: &Unicorn, sig: &str, style: CallStyle) -> Vec<JniValue> {
+fn read_jni_args(uc: &impl JniCallFrame, sig: &str, style: CallStyle) -> Vec<JniValue> {
     let params = parse_method_params(sig);
     let mut vals = Vec::with_capacity(params.len());
 
@@ -393,6 +457,11 @@ pub trait JniBridge {
     );
 }
 
+pub(crate) struct JniContext<B> {
+    pub jni: JniState,
+    pub bridge: B,
+}
+
 pub struct JniState {
     pub javavm_ptr: u64,
     pub jnienv_ptr: u64,
@@ -549,7 +618,7 @@ impl JniState {
     }
 
     /// Dispatch a JavaVM (JNIInvokeInterface) call by table index (0..8)
-    pub fn handle_javavm_call(&mut self, uc: &Unicorn, idx: u16) {
+    pub(crate) fn handle_javavm_call(&mut self, uc: &impl JniCallFrame, idx: u16) {
         let a1 = uc.reg_read_u64(reg::X1).unwrap_or(0);
         let ret: i64 = match idx {
             // DestroyJavaVM
@@ -576,7 +645,12 @@ impl JniState {
     }
 
     /// Dispatch a JNIEnv (JNINativeInterface) call by table index (0..233)
-    pub fn handle_jnienv_call<B: JniBridge>(&mut self, uc: &Unicorn, idx: u16, bridge: &mut B) {
+    pub(crate) fn handle_jnienv_call<B: JniBridge>(
+        &mut self,
+        uc: &impl JniCallFrame,
+        idx: u16,
+        bridge: &mut B,
+    ) {
         let a1 = uc.reg_read_u64(reg::X1).unwrap_or(0);
         let a2 = uc.reg_read_u64(reg::X2).unwrap_or(0);
         let a3 = uc.reg_read_u64(reg::X3).unwrap_or(0);
@@ -1105,7 +1179,7 @@ impl JniState {
 
     fn dispatch_instance_call<B: JniBridge>(
         &mut self,
-        uc: &Unicorn,
+        uc: &impl JniCallFrame,
         obj: JniHandle,
         mid: u64,
         style: CallStyle,

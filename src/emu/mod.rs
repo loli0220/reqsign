@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::emu::elf::{map_and_relocate, parse_elf64_aarch64, LoadedModule};
-use crate::emu::jni::{JniBridge, JniState};
+use crate::emu::jni::{JniBridge, JniContext, JniState};
 use crate::emu::syscall::SyscallState;
 use crate::emu::unicorn::{
     reg, uc_engine, Unicorn, UC_HOOK_INTR, UC_HOOK_MEM_INVALID, UC_PROT_ALL,
@@ -78,8 +78,7 @@ const fn stub_addr(svc_id: u16) -> u64 {
 pub struct EmuContext<B: JniBridge> {
     pub uc_ptr: *const Unicorn,
     pub syscall: SyscallState,
-    pub jni: JniState,
-    pub bridge: B,
+    pub(crate) jni_context: JniContext<B>,
     pub modules: Vec<LoadedModule>,
     pub symbol_overrides: HashMap<String, u64>,
     pub unimpl_symbols: HashMap<u16, String>,
@@ -233,8 +232,7 @@ impl<B: JniBridge> Arm64Emulator<B> {
         let mut ctx = Box::new(EmuContext {
             uc_ptr,
             syscall,
-            jni,
-            bridge,
+            jni_context: JniContext { jni, bridge },
             modules: Vec::new(),
             symbol_overrides,
             unimpl_symbols: HashMap::new(),
@@ -402,7 +400,7 @@ impl<B: JniBridge> Arm64Emulator<B> {
             .get("JNI_OnLoad")
             .copied()
             .ok_or_else(|| anyhow!("JNI_OnLoad not exported by module"))?;
-        let vm_ptr = self.ctx.jni.javavm_ptr;
+        let vm_ptr = self.ctx.jni_context.jni.javavm_ptr;
         let ret = self.call_function(onload_addr, &[vm_ptr, 0])?;
         Ok(ret as i64)
     }
@@ -686,13 +684,13 @@ unsafe extern "C" fn intr_hook_trampoline<B: JniBridge>(
     }
 
     if (JAVAVM_SVC_BASE..JAVAVM_SVC_BASE + 8).contains(&imm16) {
-        ctx.jni.handle_javavm_call(uc, imm16 - JAVAVM_SVC_BASE);
+        ctx.jni_context.jni.handle_javavm_call(uc, imm16 - JAVAVM_SVC_BASE);
         return;
     }
 
     if (JNIENV_SVC_BASE..JNIENV_SVC_BASE + JNIENV_ENTRIES as u16).contains(&imm16) {
-        ctx.jni
-            .handle_jnienv_call(uc, imm16 - JNIENV_SVC_BASE, &mut ctx.bridge);
+        let JniContext { jni, bridge } = &mut ctx.jni_context;
+        jni.handle_jnienv_call(uc, imm16 - JNIENV_SVC_BASE, bridge);
         return;
     }
 
@@ -765,7 +763,7 @@ fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Unicorn, svc_i
             let mut found = 0u64;
             for m in &ctx.modules {
                 if a0 >= m.base && a0 < m.base + m.size {
-                    let fname_ptr = ctx.jni.alloc_jni_mem(m.path.len() + 1);
+                    let fname_ptr = ctx.jni_context.jni.alloc_jni_mem(m.path.len() + 1);
                     let _ = uc.write_c_string(fname_ptr, &m.path);
                     let mut sname_ptr = 0u64;
                     let mut saddr = 0u64;
@@ -774,7 +772,7 @@ fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Unicorn, svc_i
                     if pos > 0 {
                         let (sa, ref sn) = m.sym_by_addr[pos - 1];
                         saddr = sa;
-                        sname_ptr = ctx.jni.alloc_jni_mem(sn.len() + 1);
+                        sname_ptr = ctx.jni_context.jni.alloc_jni_mem(sn.len() + 1);
                         let _ = uc.write_c_string(sname_ptr, sn);
                     }
                     let _ = uc.write_u64(a1, fname_ptr);

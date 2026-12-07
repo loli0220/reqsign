@@ -432,13 +432,41 @@ impl JniBridge for QSecJni {
                 self.list_objects.insert(h, Vec::new());
                 h
             }
-            ("java/lang/String", "([B)V") => {
+            ("java/lang/String", "([B)V") | ("java/lang/String", "([BLjava/lang/String;)V") => {
                 let bytes = args
                     .first()
                     .and_then(|v| jni.get_bytes(v.as_handle()))
                     .unwrap_or(&[]);
-                let s = String::from_utf8_lossy(bytes).into_owned();
-                jni.new_string(s)
+                let charset = if sig == "([B)V" {
+                    "UTF-8"
+                } else if let Some(name) = args.get(1).and_then(|v| jni.get_string(v.as_handle())) {
+                    name
+                } else {
+                    jni.throw_exception("java/lang/NullPointerException", "charsetName");
+                    return 0;
+                };
+                let text = match charset.to_ascii_uppercase().as_str() {
+                    "UTF-8" | "UTF8" => String::from_utf8_lossy(bytes).into_owned(),
+                    "ISO-8859-1" | "ISO8859_1" | "ISO8859-1" | "LATIN1" => {
+                        bytes.iter().copied().map(char::from).collect()
+                    }
+                    "US-ASCII" | "ASCII" => bytes
+                        .iter()
+                        .map(|&byte| {
+                            if byte.is_ascii() {
+                                char::from(byte)
+                            } else {
+                                '\u{fffd}'
+                            }
+                        })
+                        .collect(),
+                    _ => {
+                        let name = charset.to_owned();
+                        jni.throw_exception("java/io/UnsupportedEncodingException", &name);
+                        return 0;
+                    }
+                };
+                jni.new_string(text)
             }
             _ => jni.new_instance(class_name, None),
         }

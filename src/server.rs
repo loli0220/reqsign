@@ -14,6 +14,9 @@ use crate::qsec::api;
 use crate::qsec::jni_impl::SsoPacket;
 use crate::session::{SessionError, SessionManager};
 
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+pub(crate) mod native_worker;
+
 #[derive(Serialize)]
 struct ApiResult<T: Serialize> {
     code: i32,
@@ -86,6 +89,13 @@ impl HttpRequest {
 }
 
 pub fn run_server(mgr: Arc<SessionManager>) -> Result<()> {
+    serve(mgr, route_request)
+}
+
+fn serve(
+    mgr: Arc<SessionManager>,
+    route: impl Fn(&HttpRequest, &SessionManager) -> (u16, Vec<u8>) + Send + Sync + 'static,
+) -> Result<()> {
     let bind_addr = format!("{}:{}", mgr.config.server.host, mgr.config.server.port);
     let listener = TcpListener::bind(&bind_addr)?;
     let num_workers = mgr.config.server.workers.max(4);
@@ -101,10 +111,12 @@ pub fn run_server(mgr: Arc<SessionManager>) -> Result<()> {
     );
 
     let queue = Arc::new((Mutex::new(std::collections::VecDeque::<TcpStream>::new()), Condvar::new()));
+    let route = Arc::new(route);
 
     for i in 0..num_workers {
         let q = Arc::clone(&queue);
         let m = Arc::clone(&mgr);
+        let route = Arc::clone(&route);
         std::thread::Builder::new()
             .name(format!("http-worker-{}", i))
             .spawn(move || loop {
@@ -116,7 +128,7 @@ pub fn run_server(mgr: Arc<SessionManager>) -> Result<()> {
                     }
                     guard.pop_front().unwrap()
                 };
-                handle_connection(stream, &m);
+                handle_connection(stream, &m, &*route);
             })?;
     }
 
@@ -139,7 +151,11 @@ pub fn run_server(mgr: Arc<SessionManager>) -> Result<()> {
     Ok(())
 }
 
-fn handle_connection(mut stream: TcpStream, mgr: &SessionManager) {
+fn handle_connection(
+    mut stream: TcpStream,
+    mgr: &SessionManager,
+    route: &impl Fn(&HttpRequest, &SessionManager) -> (u16, Vec<u8>),
+) {
     let mut read_buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
 
@@ -165,7 +181,7 @@ fn handle_connection(mut stream: TcpStream, mgr: &SessionManager) {
         let keep_alive = req.keep_alive;
         mgr.inc_requests();
 
-        let (status, payload) = route_request(&req, mgr);
+        let (status, payload) = route(&req, mgr);
         if write_raw_json_response(&mut stream, status, keep_alive, &payload).is_err() {
             break;
         }
@@ -359,22 +375,27 @@ fn req_param<'a>(params: &'a HashMap<String, String>, key: &str) -> Result<&'a s
 }
 
 fn route_request(req: &HttpRequest, mgr: &SessionManager) -> (u16, Vec<u8>) {
-    let params = req.merged_params();
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") => {
-            let info = ApiInfo {
-                version: env!("CARGO_PKG_VERSION"),
-                engine: "reqsign-rust-unicorn-arm64",
-                protocol: &mgr.config.protocol,
-                pid: std::process::id(),
-                uptime_secs: mgr.start_time.elapsed().as_secs(),
-                registered_uins: mgr.registered_count(),
-                active_vms: mgr.active_vm_count(),
-                total_requests: mgr.total_requests.load(std::sync::atomic::Ordering::Relaxed),
-                rss_kb: read_self_rss_kb(),
-            };
-            ok_json("IAA 云天明 章北海", info)
-        }
+    route_params(&req.method, &req.path, &req.merged_params(), mgr)
+}
+
+fn server_info(mgr: &SessionManager, engine: &str, registered: usize, active: usize) -> (u16, Vec<u8>) {
+    let info = ApiInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        engine,
+        protocol: &mgr.config.protocol,
+        pid: std::process::id(),
+        uptime_secs: mgr.start_time.elapsed().as_secs(),
+        registered_uins: registered,
+        active_vms: active,
+        total_requests: mgr.total_requests.load(std::sync::atomic::Ordering::Relaxed),
+        rss_kb: read_self_rss_kb(),
+    };
+    ok_json("IAA 云天明 章北海", info)
+}
+
+fn route_params(method: &str, path: &str, params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
+    match (method, path) {
+        ("GET", "/") => server_info(mgr, "reqsign-rust-unicorn-arm64", mgr.registered_count(), mgr.active_vm_count()),
         ("GET", "/health" | "/ping") => {
             ok_json("ok", json!({"status": "healthy", "rss_kb": read_self_rss_kb()}))
         }
@@ -382,26 +403,26 @@ fn route_request(req: &HttpRequest, mgr: &SessionManager) -> (u16, Vec<u8>) {
             let protocol = &mgr.config.protocol;
             ok_json("success", HashMap::from([(&protocol.package_name, [&protocol.version])]))
         }
-        ("GET" | "POST", "/register") => handle_register(&params, mgr),
-        ("GET" | "POST", "/destroy") => handle_destroy(&params, mgr),
-        ("GET" | "POST", "/sign") => handle_sign(&params, mgr),
-        ("GET" | "POST", "/energy") => handle_energy(&params, mgr),
-        ("GET" | "POST", "/custom_energy") => handle_custom_energy(&params, mgr),
-        ("GET" | "POST", "/get_byte") => handle_get_byte(&params, mgr),
-        ("GET" | "POST", "/submit") => handle_submit(&params, mgr),
-        ("GET" | "POST", "/request_token") => handle_request_token(&params, mgr),
-        ("GET", "/friend_sign") => handle_friend_sign(&params, mgr),
-        ("GET", "/group_sign") => handle_group_sign(&params, mgr),
+        ("GET" | "POST", "/register") => handle_register(params, mgr),
+        ("GET" | "POST", "/destroy") => handle_destroy(params, mgr),
+        ("GET" | "POST", "/sign") => handle_sign(params, mgr),
+        ("GET" | "POST", "/energy") => handle_energy(params, mgr),
+        ("GET" | "POST", "/custom_energy") => handle_custom_energy(params, mgr),
+        ("GET" | "POST", "/get_byte") => handle_get_byte(params, mgr),
+        ("GET" | "POST", "/submit") => handle_submit(params, mgr),
+        ("GET" | "POST", "/request_token") => handle_request_token(params, mgr),
+        ("GET", "/friend_sign") => handle_friend_sign(params, mgr),
+        ("GET", "/group_sign") => handle_group_sign(params, mgr),
         // QQ 9.x extended endpoints
-        ("GET", "/cmd_whitelist") => handle_cmd_whitelist(&params, mgr),
-        ("GET", "/est") => handle_est(&params, mgr),
-        ("GET" | "POST", "/lite_sign") => handle_lite_sign(&params, mgr),
-        ("GET" | "POST", "/attach") => handle_attach(&params, mgr),
+        ("GET", "/cmd_whitelist") => handle_cmd_whitelist(params, mgr),
+        ("GET", "/est") => handle_est(params, mgr),
+        ("GET" | "POST", "/lite_sign") => handle_lite_sign(params, mgr),
+        ("GET" | "POST", "/attach") => handle_attach(params, mgr),
         _ => (
             404,
             serde_json::to_vec(&ApiResult {
                 code: 404,
-                msg: format!("Route not found: {} {}", req.method, req.path),
+                msg: format!("Route not found: {method} {path}"),
                 data: Value::Null,
             })
             .unwrap_or_default(),

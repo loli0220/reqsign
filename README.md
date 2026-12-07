@@ -51,6 +51,18 @@ cargo build --release
 ./target/release/reqsign --basePath=txlib/8.9.73 --smoke-test
 ```
 
+## Native ARM64 Linux
+
+On an ARM64 Linux host, pass `--native-loader` to execute the Android libraries directly through libhybris. The bundled Bionic runtime uses Android API 23, so the libhybris installation needs its `mm.so` linker plugin. [libhybris build guide](https://github.com/libhybris/libhybris/wiki/building)
+
+```bash
+HYBRIS_ANDROID_SDK_VERSION=23 HYBRIS_LINKER_DIR=/path/to/libhybris/linker \
+  ./target/release/reqsign --basePath=txlib/9.3.90 \
+  --native-loader /path/to/libhybris-common.so
+```
+
+`--runtime-dir` selects the Android libraries. Libhybris uses that directory when `HYBRIS_LD_LIBRARY_PATH` is unset. Native mode uses a dedicated process per account, even with `share_token` enabled in the configuration. Re-registering replaces that process, and destroying the account ends it. Add `--smoke-test` to check native initialization, signing, and energy before starting the server.
+
 ## HTTP API Endpoints
 
 The default configuration gives each registered account one FEKit instance. Signing, SSO callbacks, and token refresh for that account run serially on the same instance. Separate accounts can run in parallel. The `share_token` option selects a shared worker pool, whose size and reload interval are configured by `count` and `reload_interval`.

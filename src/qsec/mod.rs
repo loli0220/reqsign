@@ -3,12 +3,16 @@ pub mod jni_impl;
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::{EnvData, QSignConfig};
 use crate::crypto::febound::FeBound;
+use crate::emu::jni::JniContext;
 use crate::emu::Arm64Emulator;
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+use crate::native::{NativeRuntime, NativeState};
 use crate::qsec::jni_impl::{build_system_props, QSecJni, SsoPacket};
 
 pub struct SharedVmAssets {
@@ -67,8 +71,86 @@ impl SharedVmAssets {
     }
 }
 
+pub(crate) enum Runtime {
+    Emulated(Arm64Emulator<QSecJni>),
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    Native(NativeRuntime),
+}
+
+pub(crate) enum ContextRef<'a> {
+    Emulated(&'a JniContext<QSecJni>),
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    Native(std::sync::MutexGuard<'a, NativeState>),
+}
+
+impl Deref for ContextRef<'_> {
+    type Target = JniContext<QSecJni>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Emulated(context) => context,
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            Self::Native(state) => &state.context,
+        }
+    }
+}
+
+pub(crate) enum ContextMut<'a> {
+    Emulated(&'a mut JniContext<QSecJni>),
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    Native(std::sync::MutexGuard<'a, NativeState>),
+}
+
+impl Deref for ContextMut<'_> {
+    type Target = JniContext<QSecJni>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Emulated(context) => context,
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            Self::Native(state) => &state.context,
+        }
+    }
+}
+
+impl DerefMut for ContextMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Emulated(context) => context,
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            Self::Native(state) => &mut state.context,
+        }
+    }
+}
+
+impl Runtime {
+    fn ctx(&self) -> ContextRef<'_> {
+        match self {
+            Self::Emulated(runtime) => ContextRef::Emulated(&runtime.ctx().jni_context),
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            Self::Native(runtime) => ContextRef::Native(runtime.lock()),
+        }
+    }
+
+    fn ctx_mut(&mut self) -> ContextMut<'_> {
+        match self {
+            Self::Emulated(runtime) => ContextMut::Emulated(&mut runtime.ctx_mut().jni_context),
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            Self::Native(runtime) => ContextMut::Native(runtime.lock()),
+        }
+    }
+
+    fn call_function(&mut self, address: u64, args: &[u64]) -> Result<u64> {
+        match self {
+            Self::Emulated(runtime) => runtime.call_function(address, args),
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            Self::Native(runtime) => runtime.call_function(address, args),
+        }
+    }
+}
+
 pub struct QSecVm {
-    pub emu: Arm64Emulator<QSecJni>,
+    emu: Runtime,
     pub initialized: bool,
     pub has_submit: bool,
     pub unique_instances: HashMap<String, u64>,
@@ -111,7 +193,17 @@ impl QSecVm {
         }
 
         Ok(Self {
-            emu,
+            emu: Runtime::Emulated(emu),
+            initialized: false,
+            has_submit: false,
+            unique_instances: HashMap::new(),
+        })
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    pub(crate) fn new_native(loader: &Path, assets: &SharedVmAssets, env_data: EnvData) -> Result<Self> {
+        Ok(Self {
+            emu: Runtime::Native(NativeRuntime::load(loader, assets, env_data)?),
             initialized: false,
             has_submit: false,
             unique_instances: HashMap::new(),
@@ -179,8 +271,8 @@ impl QSecVm {
         h
     }
 
-    pub fn env_data(&self) -> &EnvData {
-        &self.emu.ctx().bridge.env_data
+    pub fn env_data(&self) -> EnvData {
+        self.emu.ctx().bridge.env_data.clone()
     }
 
     pub fn resolve_runtime_dir(explicit: Option<&Path>) -> PathBuf {

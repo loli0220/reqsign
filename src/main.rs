@@ -1,6 +1,8 @@
 mod config;
 mod crypto;
 mod emu;
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+mod native;
 mod qsec;
 mod server;
 mod session;
@@ -29,6 +31,13 @@ struct Cli {
     /// Optional override for Android ARM64 runtime sysroot directory (libc.so, libm.so, etc.)
     #[arg(long)]
     runtime_dir: Option<PathBuf>,
+
+    /// Run FEKit directly on ARM64 Linux using this libhybris-common.so
+    #[arg(long, value_name = "LIBHYBRIS")]
+    native_loader: Option<PathBuf>,
+
+    #[arg(long, hide = true, requires = "native_loader")]
+    native_worker: Option<i64>,
 
     /// Optional port override (overrides config.json server.port)
     #[arg(long)]
@@ -68,6 +77,31 @@ fn main() -> Result<()> {
     let runtime_dir = QSecVm::resolve_runtime_dir(cli.runtime_dir.as_deref());
     let assets = SharedVmAssets::load(runtime_dir, cli.base_path.clone(), &cfg)?;
 
+    if let Some(loader) = cli.native_loader.as_deref() {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        {
+            if std::env::var_os("HYBRIS_LD_LIBRARY_PATH").is_none() {
+                // Configure the loader before starting any HTTP or guest threads.
+                unsafe {
+                    std::env::set_var("HYBRIS_LD_LIBRARY_PATH", assets.runtime_lib_dir.canonicalize()?);
+                }
+            }
+            if let Some(uin) = cli.native_worker {
+                let mgr = SessionManager::new_native_worker(cfg, assets, loader.to_path_buf());
+                return server::native_worker::run_worker(mgr, uin);
+            }
+            if cli.smoke_test {
+                let start = Instant::now();
+                let vm = QSecVm::new_native(loader, &assets, sample_env(&cfg))?;
+                return run_smoke_test(&cfg, vm, start);
+            }
+            cfg.share_token = false;
+            return server::native_worker::run_server(SessionManager::new(cfg, assets), loader);
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+        bail!("The native loader requires ARM64 Linux (requested {})", loader.display());
+    }
+
     println!("FEBound sum = {}", assets.febound.checksum());
     println!(
         "Load Package = {} (version={} code={} qua={})",
@@ -75,15 +109,17 @@ fn main() -> Result<()> {
     );
 
     if cli.smoke_test {
-        return run_smoke_test(&cfg, &assets);
+        let start = Instant::now();
+        let vm = QSecVm::new(&assets, sample_env(&cfg))?;
+        return run_smoke_test(&cfg, vm, start);
     }
 
     let mgr = SessionManager::new(cfg, assets);
     server::run_server(mgr)
 }
 
-fn run_smoke_test(cfg: &QSignConfig, assets: &SharedVmAssets) -> Result<()> {
-    let env_data = EnvData::from_config(
+fn sample_env(cfg: &QSignConfig) -> EnvData {
+    EnvData::from_config(
         cfg,
         114514,
         "a1b2c3d4e5f60708".into(),
@@ -92,11 +128,11 @@ fn run_smoke_test(cfg: &QSignConfig, assets: &SharedVmAssets) -> Result<()> {
         None,
         None,
         None,
-    );
+    )
+}
 
-    let t0 = Instant::now();
-    let mut vm = QSecVm::new(assets, env_data)?;
-    println!("[smoke] VM + JNI_OnLoad: {:?}", t0.elapsed());
+fn run_smoke_test(cfg: &QSignConfig, mut vm: QSecVm, start: Instant) -> Result<()> {
+    println!("[smoke] Runtime + JNI_OnLoad: {:?}", start.elapsed());
 
     let t1 = Instant::now();
     vm.init_fekit()?;
