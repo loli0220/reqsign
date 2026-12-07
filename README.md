@@ -28,7 +28,7 @@ reqsign/
 └── src/
     ├── main.rs                       # CLI (--basePath, --port, --debug, --smoke-test)
     ├── config.rs                     # QSignConfig, ProtocolConfig, DeviceConfig, EnvData
-    ├── session.rs                    # Bounded lazy VM worker pool & periodic reload
+    ├── session.rs                    # Per-account FEKit sessions and shared worker pool
     ├── server.rs                     # Multi-threaded HTTP/1.1 server (GET + POST form/JSON)
     ├── crypto/                       # QQ TEA, FEBound, SelfBase64, Hex/MD5
     ├── emu/                          # unicorn-engine 2.x wrapper, ELF64 AArch64 linker, Linux syscalls, VFS, JNI runtime
@@ -52,6 +52,8 @@ cargo build --release
 ```
 
 ## HTTP API Endpoints
+
+The default configuration gives each registered account one FEKit instance. Signing, SSO callbacks, and token refresh for that account run serially on the same instance. Separate accounts can run in parallel. The `share_token` option selects a shared worker pool, whose size and reload interval are configured by `count` and `reload_interval`.
 
 | Endpoint | Methods | Description |
 |---|---|---|

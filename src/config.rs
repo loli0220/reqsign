@@ -198,7 +198,7 @@ pub struct QSignConfig {
     pub black_list: Vec<i64>,
     #[serde(default = "default_count")]
     pub count: usize,
-    #[serde(default = "default_true", alias = "shareToken")]
+    #[serde(default, alias = "shareToken")]
     pub share_token: bool,
     /// Periodic pool reload interval in minutes (0 = disabled)
     #[serde(default = "default_reload_interval", alias = "reloadInterval")]

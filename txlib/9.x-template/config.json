@@ -4,7 +4,7 @@
     "port": 8080,
     "workers": 16
   },
-  "share_token": true,
+  "share_token": false,
   "count": 4,
   "reload_interval": 40,
   "key": "114514",
