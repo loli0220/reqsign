@@ -3,7 +3,8 @@ use std::arch::global_asm;
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::ptr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -220,6 +221,74 @@ type AndroidDlsym = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_v
 type AndroidDlerror = unsafe extern "C" fn() -> *const c_char;
 type JniOnLoad = unsafe extern "C" fn(*mut Interface, *mut c_void) -> i32;
 
+pub(crate) fn find_loader(
+    runtime_dir: &Path,
+    required: bool,
+    debug: bool,
+) -> Result<Option<PathBuf>> {
+    const NAMES: [&str; 2] = ["libhybris-common.so.1", "libhybris-common.so"];
+    let executable = std::env::current_exe()?;
+    let local = executable.parent().unwrap();
+    let candidates = NAMES
+        .iter()
+        .map(|name| local.join(name))
+        .filter(|path| path.is_file())
+        .chain(NAMES.map(PathBuf::from));
+
+    for path in candidates {
+        // libhybris can exit the process when its Android linker plugin fails to load.
+        let probe = Command::new(&executable)
+            .arg("--native-probe")
+            .arg("--native-loader")
+            .arg(&path)
+            .arg("--runtime-dir")
+            .arg(runtime_dir)
+            .output()?;
+        if probe.status.success() {
+            return Ok(Some(path));
+        }
+        if debug || required {
+            eprintln!(
+                "Native loader {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&probe.stderr).trim()
+            );
+        }
+    }
+    if required {
+        bail!(
+            "No usable libhybris loader found. Install its Android API 23 linker plugin or set --native-loader."
+        );
+    }
+    Ok(None)
+}
+
+pub(crate) fn configure_loader(loader: &Path, runtime_dir: &Path) -> Result<()> {
+    // Called at process startup before loading any library or starting any threads.
+    unsafe {
+        if std::env::var_os("HYBRIS_ANDROID_SDK_VERSION").is_none() {
+            std::env::set_var("HYBRIS_ANDROID_SDK_VERSION", "23");
+        }
+        if std::env::var_os("HYBRIS_LD_LIBRARY_PATH").is_none() {
+            std::env::set_var("HYBRIS_LD_LIBRARY_PATH", runtime_dir.canonicalize()?);
+        }
+        if std::env::var_os("HYBRIS_LINKER_DIR").is_none() {
+            if let Some(dir) = loader.parent().filter(|dir| dir.is_absolute()) {
+                if dir.join("mm.so").is_file() {
+                    std::env::set_var("HYBRIS_LINKER_DIR", dir);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn probe_loader(loader: &Path, runtime_dir: &Path) -> Result<()> {
+    let linker = AndroidLinker::open(loader)?;
+    linker.load(&runtime_dir.join("libm.so"))?;
+    Ok(())
+}
+
 fn dynamic_error(message: *const c_char) -> String {
     if message.is_null() {
         return "the linker supplied no error details".to_string();
@@ -229,24 +298,55 @@ fn dynamic_error(message: *const c_char) -> String {
         .into_owned()
 }
 
-fn load_android_library(
-    path: &Path,
-    load: AndroidDlopen,
-    error: AndroidDlerror,
-) -> Result<*mut c_void> {
-    let absolute = path
-        .canonicalize()
-        .with_context(|| format!("Resolve {}", path.display()))?;
-    let name = CString::new(absolute.as_os_str().as_bytes())?;
-    let library = unsafe { load(name.as_ptr(), libc::RTLD_NOW) };
-    if library.is_null() {
-        bail!(
-            "Cannot load {}: {}",
-            path.display(),
-            dynamic_error(unsafe { error() })
-        );
+struct AndroidLinker {
+    dlopen: AndroidDlopen,
+    dlsym: AndroidDlsym,
+    dlerror: AndroidDlerror,
+}
+
+impl AndroidLinker {
+    fn open(loader: &Path) -> Result<Self> {
+        let loader_path = CString::new(loader.as_os_str().as_bytes())?;
+        let hybris =
+            unsafe { libc::dlopen(loader_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if hybris.is_null() {
+            bail!(
+                "Cannot load {}: {}",
+                loader.display(),
+                dynamic_error(unsafe { libc::dlerror() })
+            );
+        }
+        let load = unsafe { libc::dlsym(hybris, c"hybris_dlopen".as_ptr()) };
+        let symbol = unsafe { libc::dlsym(hybris, c"hybris_dlsym".as_ptr()) };
+        let error = unsafe { libc::dlsym(hybris, c"hybris_dlerror".as_ptr()) };
+        if load.is_null() || symbol.is_null() || error.is_null() {
+            bail!(
+                "{} is missing the libhybris loader exports",
+                loader.display()
+            );
+        }
+        Ok(Self {
+            dlopen: unsafe { std::mem::transmute::<_, AndroidDlopen>(load) },
+            dlsym: unsafe { std::mem::transmute::<_, AndroidDlsym>(symbol) },
+            dlerror: unsafe { std::mem::transmute::<_, AndroidDlerror>(error) },
+        })
     }
-    Ok(library)
+
+    fn load(&self, path: &Path) -> Result<*mut c_void> {
+        let absolute = path
+            .canonicalize()
+            .with_context(|| format!("Resolve {}", path.display()))?;
+        let name = CString::new(absolute.as_os_str().as_bytes())?;
+        let library = unsafe { (self.dlopen)(name.as_ptr(), libc::RTLD_NOW) };
+        if library.is_null() {
+            bail!(
+                "Cannot load {}: {}",
+                path.display(),
+                dynamic_error(unsafe { (self.dlerror)() })
+            );
+        }
+        Ok(library)
+    }
 }
 
 pub(crate) struct NativeRuntime {
@@ -268,28 +368,7 @@ impl NativeRuntime {
     }
 
     pub(crate) fn load(loader: &Path, assets: &SharedVmAssets, env: EnvData) -> Result<Self> {
-        let loader_path = CString::new(loader.as_os_str().as_bytes())?;
-        let hybris =
-            unsafe { libc::dlopen(loader_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if hybris.is_null() {
-            bail!(
-                "Cannot load {}: {}",
-                loader.display(),
-                dynamic_error(unsafe { libc::dlerror() })
-            );
-        }
-        let load = unsafe { libc::dlsym(hybris, c"hybris_dlopen".as_ptr()) };
-        let symbol = unsafe { libc::dlsym(hybris, c"hybris_dlsym".as_ptr()) };
-        let error = unsafe { libc::dlsym(hybris, c"hybris_dlerror".as_ptr()) };
-        if load.is_null() || symbol.is_null() || error.is_null() {
-            bail!(
-                "{} is missing the libhybris loader exports",
-                loader.display()
-            );
-        }
-        let load: AndroidDlopen = unsafe { std::mem::transmute(load) };
-        let symbol: AndroidDlsym = unsafe { std::mem::transmute(symbol) };
-        let error: AndroidDlerror = unsafe { std::mem::transmute(error) };
+        let linker = AndroidLinker::open(loader)?;
 
         let base = ptr::addr_of!(reqsign_jni_stubs) as usize;
         let env_table = Box::leak(Box::new(std::array::from_fn::<_, ENV_SLOTS, _>(|slot| {
@@ -336,12 +415,12 @@ impl NativeRuntime {
             // The bundled file uses an alternate filename for the libstdc++.so SONAME.
             let cpp_runtime = assets.runtime_lib_dir.join("libstdcpp.so");
             if cpp_runtime.is_file() {
-                load_android_library(&cpp_runtime, load, error)?;
+                linker.load(&cpp_runtime)?;
             }
         }
         for (path, _) in &assets.companion_libs {
-            let companion = load_android_library(path, load, error)?;
-            let entry = unsafe { symbol(companion, c"JNI_OnLoad".as_ptr()) };
+            let companion = linker.load(path)?;
+            let entry = unsafe { (linker.dlsym)(companion, c"JNI_OnLoad".as_ptr()) };
             if !entry.is_null() {
                 let on_load: JniOnLoad = unsafe { std::mem::transmute(entry) };
                 let version = unsafe { on_load(vm, ptr::null_mut()) };
@@ -351,8 +430,8 @@ impl NativeRuntime {
             }
         }
         let fekit = assets.base_path.join("libfekit.so");
-        let library = load_android_library(&fekit, load, error)?;
-        let entry = unsafe { symbol(library, c"JNI_OnLoad".as_ptr()) };
+        let library = linker.load(&fekit)?;
+        let entry = unsafe { (linker.dlsym)(library, c"JNI_OnLoad".as_ptr()) };
         if entry.is_null() {
             bail!("JNI_OnLoad was not exported by {}", fekit.display());
         }

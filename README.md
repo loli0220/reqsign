@@ -54,15 +54,15 @@ cargo test --release test_vm_sign_and_energy -- --ignored
 
 ## Native ARM64 Linux
 
-On an ARM64 Linux host, pass `--native-loader` to execute the Android libraries directly through libhybris. The bundled Bionic runtime uses Android API 23, so the libhybris installation needs its `mm.so` linker plugin. [libhybris build guide](https://github.com/libhybris/libhybris/wiki/building)
+On ARM64 Linux, reqsign automatically uses libhybris when a compatible loader is available. Otherwise it starts with Unicorn. Install libhybris with its Android API 23 `mm.so` linker plugin, or place `libhybris-common.so.1` and `mm.so` beside the reqsign executable. [libhybris build guide](https://github.com/libhybris/libhybris/wiki/building)
 
 ```bash
-HYBRIS_ANDROID_SDK_VERSION=23 HYBRIS_LINKER_DIR=/path/to/libhybris/linker \
-  ./target/release/reqsign --basePath=txlib/9.3.90 \
-  --native-loader /path/to/libhybris-common.so
+./target/release/reqsign
 ```
 
-`--runtime-dir` selects the Android libraries. Libhybris uses that directory when `HYBRIS_LD_LIBRARY_PATH` is unset. Native mode uses a dedicated process per account, even with `share_token` enabled in the configuration. Re-registering replaces that process, and destroying the account ends it. Add `--smoke-test` to check native initialization, signing, and energy before starting the server.
+Use `--backend=unicorn` to run with Unicorn or `--backend=native` to require libhybris. For a custom libhybris build, `--native-loader PATH` selects the loader and `HYBRIS_LINKER_DIR` can specify the directory containing its linker plugin.
+
+`--runtime-dir` selects the Android libraries. Libhybris uses that directory when `HYBRIS_LD_LIBRARY_PATH` is unset. Native mode uses a dedicated process per account, even with `share_token` enabled in the configuration. Re-registering replaces that process, and destroying the account ends it. Add `--smoke-test` to check initialization, signing, and energy with the selected backend.
 
 ## HTTP API Endpoints
 

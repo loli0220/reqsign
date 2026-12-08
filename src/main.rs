@@ -8,7 +8,7 @@ mod server;
 mod session;
 
 use anyhow::{bail, Result};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -18,6 +18,13 @@ use crate::qsec::{api, QSecVm, SharedVmAssets};
 use crate::session::SessionManager;
 
 const DEFAULT_BASE_PATH: &str = "txlib/9.3.90";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum Backend {
+    Auto,
+    Native,
+    Unicorn,
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -34,12 +41,19 @@ struct Cli {
     #[arg(long)]
     runtime_dir: Option<PathBuf>,
 
-    /// Run FEKit directly on ARM64 Linux using this libhybris-common.so
+    /// Execution backend (auto prefers native on ARM64 Linux when available)
+    #[arg(long, value_enum, default_value = "auto")]
+    backend: Backend,
+
+    /// Override the native libhybris-common.so path
     #[arg(long, value_name = "LIBHYBRIS")]
     native_loader: Option<PathBuf>,
 
-    #[arg(long, hide = true, requires = "native_loader")]
+    #[arg(long, hide = true, requires = "native_loader", conflicts_with = "native_probe")]
     native_worker: Option<i64>,
+
+    #[arg(long, hide = true, requires = "native_loader")]
+    native_probe: bool,
 
     /// Optional port override (overrides config.json server.port)
     #[arg(long)]
@@ -56,6 +70,14 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let runtime_dir = QSecVm::resolve_runtime_dir(cli.runtime_dir.as_deref());
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    if cli.native_probe {
+        let loader = cli.native_loader.as_deref().unwrap();
+        native::configure_loader(loader, &runtime_dir)?;
+        return native::probe_loader(loader, &runtime_dir);
+    }
 
     if !cli.base_path.is_dir()
         || !cli.base_path.join("libfekit.so").exists()
@@ -76,34 +98,47 @@ fn main() -> Result<()> {
         cfg.server.port = p;
     }
 
-    let runtime_dir = QSecVm::resolve_runtime_dir(cli.runtime_dir.as_deref());
     let assets = SharedVmAssets::load(runtime_dir, cli.base_path.clone(), &cfg)?;
 
-    if let Some(loader) = cli.native_loader.as_deref() {
-        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-        {
-            if std::env::var_os("HYBRIS_LD_LIBRARY_PATH").is_none() {
-                // Configure the loader before starting any HTTP or guest threads.
-                unsafe {
-                    std::env::set_var("HYBRIS_LD_LIBRARY_PATH", assets.runtime_lib_dir.canonicalize()?);
-                }
+    if cli.backend == Backend::Unicorn && cli.native_loader.is_some() {
+        bail!("--native-loader requires --backend=auto or --backend=native");
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+    if cli.backend == Backend::Native || cli.native_loader.is_some() {
+        bail!("The native backend requires ARM64 Linux");
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    {
+        if let Some(uin) = cli.native_worker {
+            let loader = cli.native_loader.unwrap();
+            native::configure_loader(&loader, &assets.runtime_lib_dir)?;
+            let mgr = SessionManager::new_native_worker(cfg, assets, loader);
+            return server::native_worker::run_worker(mgr, uin);
+        }
+        let loader = if let Some(path) = &cli.native_loader {
+            if !path.is_file() {
+                bail!("Native loader {} is not a file", path.display());
             }
-            if let Some(uin) = cli.native_worker {
-                let mgr = SessionManager::new_native_worker(cfg, assets, loader.to_path_buf());
-                return server::native_worker::run_worker(mgr, uin);
-            }
+            Some(std::path::absolute(path)?)
+        } else if cli.backend != Backend::Unicorn {
+            native::find_loader(&assets.runtime_lib_dir, cli.backend == Backend::Native, cli.debug)?
+        } else {
+            None
+        };
+        if let Some(loader) = loader {
+            println!("Backend = native ARM64 ({})", loader.display());
             if cli.smoke_test {
+                native::configure_loader(&loader, &assets.runtime_lib_dir)?;
                 let start = Instant::now();
-                let vm = QSecVm::new_native(loader, &assets, sample_env(&cfg))?;
+                let vm = QSecVm::new_native(&loader, &assets, sample_env(&cfg))?;
                 return run_smoke_test(&cfg, vm, start);
             }
             cfg.share_token = false;
             return server::native_worker::run_server(SessionManager::new(cfg, assets), loader);
         }
-        #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
-        bail!("The native loader requires ARM64 Linux (requested {})", loader.display());
     }
 
+    println!("Backend = Unicorn");
     println!("FEBound sum = {}", assets.febound.checksum());
     println!(
         "Load Package = {} (version={} code={} qua={})",

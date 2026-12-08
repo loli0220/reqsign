@@ -264,12 +264,10 @@ impl Router {
     }
 }
 
-pub(crate) fn run_server(mgr: Arc<SessionManager>, loader: &Path) -> Result<()> {
+pub(crate) fn run_server(mgr: Arc<SessionManager>, loader: PathBuf) -> Result<()> {
     let router = Router {
         program: std::env::current_exe()?,
-        loader: loader
-            .canonicalize()
-            .with_context(|| format!("Resolve {}", loader.display()))?,
+        loader,
         accounts: Mutex::new(HashMap::new()),
     };
     serve(mgr, move |request, mgr| router.route(request, mgr))
