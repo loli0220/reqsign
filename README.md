@@ -1,18 +1,17 @@
 # reqsign
 
-High-performance native **Rust** rewrite of `unidbg-fetch-qsign` with direct ARM64 Unicorn emulation, zero JVM/Gradle/Netty overhead, and full adaptation for modern **QQ 9.x** fields and mechanisms (while remaining backward-compatible with `8.9.x`).
+Native **Rust** rewrite of `unidbg-fetch-qsign` for **QQ 9.x** with ARM64 Unicorn emulation.
 
 ## Highlights
 
 - **Zero JVM / Single-Binary Static Unicorn 2**: Built directly on the official `unicorn-engine` (Unicorn 2.1.5, `arch_aarch64`-only) crate statically compiled into a single ~4.9 MB stripped binary — no external `libunicorn.so`, no JVM/Gradle/Netty.
-- **High Speed & Low Memory**: Native Rust `memset` acceleration + real host `madvise(MADV_DONTNEED)` physical page reclamation + automatic JNI local-reference GC. Warm `/sign` and `/energy` execute in **~25 ms** with **~75 MB** active RSS (and **~16 MB** idle RSS).
+- Native Rust `memset` acceleration, host page reclamation with `madvise(MADV_DONTNEED)`, and automatic JNI local-reference collection.
 - **QQ 9.x & Modern Protocol Adaptation**:
   - Automatic companion library loading (`libQSec.so` + `unidbg.extra_libs` in `config.json`).
-  - **Random class probe bypass (`white_mode`)** for QQ 8.9.78+ / 9.x anti-emulation checks.
+  - JNI class whitelist (`white_mode`).
   - Full `DeviceConfig` device fingerprint consistency across both JNI (`Dtc.getPropSafe`, `Build`, `QSecConfig`, `QsecEst`) and native Bionic properties.
   - Extended `Dtc` MMKV keys (`kO3WhiteCmdListKey`, `kO3SecSwitchKey`, `o3_xwid_switch`, `DeviceToken-*`, read-after-write persistence).
-  - QQ 9.x native & HTTP endpoints: `POST /sign` (both `x-www-form-urlencoded` and `application/json`, supporting `buffer` and `src`), `/cmd_whitelist`, `/est`, `/lite_sign`, `/attach`, `/health`, plus all classic QSign endpoints (`/`, `/register`, `/destroy`, `/sign`, `/energy`, `/custom_energy`, `/get_byte`, `/submit`, `/request_token`, `/friend_sign`, `/group_sign`).
-- **Removed Legacy Versions**: Legacy TIM (`3.5.1`/`3.5.2`) and old `8.9.63`–`8.9.71` libraries are removed; includes a ready-to-use QQ 9.x template in `txlib/9.x-template/config.json` and `txlib/8.9.73/` for out-of-the-box verification.
+  - `POST /sign` accepts `application/x-www-form-urlencoded` and `application/json` with either `buffer` or `src`.
 
 ## Directory Layout
 
@@ -23,8 +22,8 @@ reqsign/
 ├── runtime/
 │   └── android/arm64/*.so            # Android ARM64 Bionic sysroot (libc, libm, libc++, libz, ...)
 ├── txlib/
-│   ├── 9.x-template/config.json      # QQ 9.x config template (drop in your 9.x libfekit.so + dtconfig.json)
-│   └── 8.9.73/                       # Optional local test fixture (not tracked in git)
+│   ├── 9.x-template/config.json      # QQ 9.x config template
+│   └── 9.3.90/                      # Default directory for local QQ assets
 └── src/
     ├── main.rs                       # CLI (--basePath, --port, --debug, --smoke-test)
     ├── config.rs                     # QSignConfig, ProtocolConfig, DeviceConfig, EnvData
@@ -37,18 +36,20 @@ reqsign/
 
 ## Build & Run
 
+Place a matching `config.json`, `libfekit.so`, and `dtconfig.json` in `txlib/9.3.90/`. Include `libQSec.so` when available. Use `--basePath` to select another QQ 9.x asset directory. The `protocol.version` field must identify a QQ 9.x release.
+
 ```bash
 # Release build
 cargo build --release
 
-# Run with QQ 9.x txlib (drop libfekit.so, dtconfig.json, optional libQSec.so into txlib/9.1.50/)
-./target/release/reqsign --basePath=txlib/9.1.50
-
-# Or test with bundled fixture
-./target/release/reqsign --basePath=txlib/8.9.73
+# Start the server with the default QQ 9.3.90 assets
+./target/release/reqsign
 
 # Local self-test & benchmark
-./target/release/reqsign --basePath=txlib/8.9.73 --smoke-test
+./target/release/reqsign --smoke-test
+
+# Runtime integration test with the local QQ 9.3.90 assets
+cargo test --release test_vm_sign_and_energy -- --ignored
 ```
 
 ## Native ARM64 Linux

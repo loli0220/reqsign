@@ -514,7 +514,7 @@ fn handle_sign(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, 
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    // Support both classic "buffer" and QQ 9.x/Lagrange/Overflow "src"
+    // QQ 9.x clients can supply the payload as "buffer" or "src".
     let buf_hex = match req_param(params, "buffer").or_else(|_| req_param(params, "src")) {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),

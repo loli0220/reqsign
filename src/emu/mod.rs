@@ -401,13 +401,24 @@ impl<B: JniBridge> Arm64Emulator<B> {
             .copied()
             .ok_or_else(|| anyhow!("JNI_OnLoad not exported by module"))?;
         let vm_ptr = self.ctx.jni_context.jni.javavm_ptr;
-        let ret = self.call_function(onload_addr, &[vm_ptr, 0])?;
-        Ok(ret as i64)
+        let version = self
+            .call_function(onload_addr, &[vm_ptr, 0])
+            .with_context(|| format!("{} JNI_OnLoad failed", self.ctx.modules[mod_idx].name))?
+            as i32;
+        if version <= 0 {
+            bail!(
+                "{} JNI_OnLoad returned invalid JNI version {:#x}",
+                self.ctx.modules[mod_idx].name,
+                version
+            );
+        }
+        Ok(i64::from(version))
     }
 
     /// Invoke an AArch64 function according to AAPCS64 (args 0..8 in X0..X7, extra args on stack).
     pub fn call_function(&mut self, addr: u64, args: &[u64]) -> Result<u64> {
         self.ctx.last_mem_fault = None;
+        self.ctx.syscall.stop_reason = None;
         let saved_sp = self.uc.reg_read_u64(reg::SP)?;
         // Ensure 16-byte stack alignment
         let mut sp = saved_sp & !0xF;
@@ -451,6 +462,22 @@ impl<B: JniBridge> Arm64Emulator<B> {
                 lr_after,
                 lr_loc,
                 extra
+            );
+        }
+
+        if pc_after != CALL_RETURN_ADDR {
+            let reason = self
+                .ctx
+                .syscall
+                .stop_reason
+                .as_deref()
+                .unwrap_or("execution stopped before return");
+            bail!(
+                "ARM64 call to {} stopped at {} (LR={}): {}",
+                self.format_addr(addr),
+                self.format_addr(pc_after),
+                self.format_addr(lr_after),
+                reason
             );
         }
 

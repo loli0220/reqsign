@@ -57,7 +57,7 @@ fn default_apk_sig_md5() -> String {
     "90721E0B3A587F77503B6ABEDD960C2E".to_string()
 }
 
-/// Modern Android device profile for newer QQ (8.9.73 - 9.x+) Dtc / QSecEst / ChannelManager
+/// Android device profile for QQ 9.x Dtc, QSecEst, and ChannelManager.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceConfig {
     #[serde(default = "default_brand")]
@@ -149,7 +149,7 @@ pub struct EmulatorConfig {
     pub kvm: bool,
     #[serde(default)]
     pub debug: bool,
-    /// Enable JNI class whitelist mode (bypasses 8.9.78+ / 9.x random class probes)
+    /// Enable the QQ 9.x JNI class whitelist.
     #[serde(default = "default_true")]
     pub white_mode: bool,
     /// Optional additional .so libraries to preload before libfekit.so
@@ -216,6 +216,12 @@ impl QSignConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if !self.protocol.version.starts_with("9.") {
+            bail!(
+                "Unsupported QQ version '{}'. Set protocol.version to a QQ 9.x version.",
+                self.protocol.version
+            );
+        }
         if self.server.port == 0 {
             bail!("Port is out of range (must be 1..=65535)");
         }

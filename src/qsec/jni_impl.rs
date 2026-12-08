@@ -103,7 +103,7 @@ impl QSecJni {
             "java/util/ArrayList",
             "java/util/HashMap",
             "java/util/Map",
-            // QQ 8.9.x & 9.x FEKit / QSec / DT / Channel / Sign classes
+            // QQ 9.x FEKit / QSec / DT / Channel / Sign classes
             "com/tencent/mobileqq/fe/IFEKitLog",
             "com/tencent/mobileqq/fe/EventCallback",
             "com/tencent/mobileqq/fe/FEKit",
@@ -372,7 +372,7 @@ impl JniBridge for QSecJni {
             jni.throw_exception("java/lang/ClassNotFoundException", &norm);
             return None;
         }
-        // White-mode (critical for QQ 8.9.78+ / 9.x random class probes)
+        // Apply the QQ 9.x JNI class whitelist when enabled.
         if self.white_mode && !self.whitelist_classes.contains(&norm) {
             if self.debug {
                 eprintln!("[QSecJni] white_mode blocked FindClass({:?})", norm);

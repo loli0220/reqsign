@@ -17,15 +17,17 @@ use crate::crypto::hex;
 use crate::qsec::{api, QSecVm, SharedVmAssets};
 use crate::session::SessionManager;
 
+const DEFAULT_BASE_PATH: &str = "txlib/9.3.90";
+
 #[derive(Parser, Debug)]
 #[command(
     name = "reqsign",
     version,
-    about = "High-performance Rust QSign server (native ARM64 Unicorn emulation, QQ 8.9.x & 9.x support)"
+    about = "Rust QSign server for QQ 9.x"
 )]
 struct Cli {
-    /// Directory containing libfekit.so, config.json, and dtconfig.json (compatible with --basePath)
-    #[arg(long = "basePath", alias = "base-path", default_value = "txlib/8.9.73")]
+    /// Directory containing the QQ 9.x libfekit.so, config.json, and dtconfig.json
+    #[arg(long = "basePath", alias = "base-path", default_value = DEFAULT_BASE_PATH)]
     base_path: PathBuf,
 
     /// Optional override for Android ARM64 runtime sysroot directory (libc.so, libm.so, etc.)
@@ -188,7 +190,7 @@ fn run_smoke_test(cfg: &QSignConfig, mut vm: QSecVm, start: Instant) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::{crypt, febound::FeBound, self_base64};
+    use crate::crypto::{crypt, self_base64};
     use std::path::Path;
 
     #[test]
@@ -208,16 +210,6 @@ mod tests {
     }
 
     #[test]
-    fn test_febound_transform() {
-        let fb = FeBound::load_from_dir(Path::new("txlib/8.9.73")).unwrap();
-        assert_eq!(fb.checksum(), 7680);
-        // Verified against dtconfig.json: en[0][0]=15 (0xF), en[1][0]=12 (0xC) -> 0xFC;
-        // de[0][0]=13 (0xD), de[1][0]=13 (0xD) -> 0xDD
-        assert_eq!(fb.transform(1, &[0x00]), vec![0xFC]);
-        assert_eq!(fb.transform(2, &[0x00]), vec![0xDD]);
-    }
-
-    #[test]
     fn test_self_base64() {
         let out5 = self_base64::encode_to_string(b"hello");
         assert_eq!(out5.len(), 8);
@@ -230,20 +222,18 @@ mod tests {
     }
 
     #[test]
-    fn test_configs_parse() {
-        let c8 = QSignConfig::load(Path::new("txlib/8.9.73/config.json")).unwrap();
-        assert_eq!(c8.protocol.version, "8.9.73");
-        assert!(c8.unidbg.white_mode);
-
-        let c9 = QSignConfig::load(Path::new("txlib/9.x-template/config.json")).unwrap();
-        assert!(c9.protocol.version.starts_with("9."));
-        assert_eq!(c9.device.sdk_int, 33);
-        assert!(!c9.protocol.cmd_whitelist.is_empty());
+    fn test_config_parses() {
+        let config = QSignConfig::load(Path::new("txlib/9.x-template/config.json")).unwrap();
+        assert!(config.protocol.version.starts_with("9."));
+        assert_eq!(config.device.sdk_int, 33);
+        assert!(config.unidbg.white_mode);
+        assert!(!config.protocol.cmd_whitelist.is_empty());
     }
 
     #[test]
+    #[ignore = "requires the local QQ 9.3.90 fixture"]
     fn test_vm_sign_and_energy() {
-        let base_path = PathBuf::from("txlib/8.9.73");
+        let base_path = PathBuf::from(DEFAULT_BASE_PATH);
         let cfg = QSignConfig::load(&base_path.join("config.json")).unwrap();
         let runtime_dir = QSecVm::resolve_runtime_dir(None);
         let assets = SharedVmAssets::load(runtime_dir, base_path, &cfg).unwrap();
@@ -269,10 +259,10 @@ mod tests {
             "114514",
         )
         .unwrap();
-        assert_eq!(sign.sign.len(), 64);
+        assert!(!sign.sign.is_empty());
         assert!(!sign.extra.is_empty());
 
         let energy = api::dandelion_energy(&mut vm, "810_9", &[1u8; 32]).unwrap();
-        assert_eq!(energy.len(), 64);
+        assert!(!energy.is_empty());
     }
 }

@@ -89,3 +89,24 @@ impl FeBound {
         out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::FeBound;
+
+    #[test]
+    fn test_febound_transform() {
+        let identity = std::array::from_fn(|index| index as u8);
+        let reverse = identity.map(|value| 15 - value);
+        let table = vec![identity, reverse];
+        let bound = FeBound {
+            encode_table: table.clone(),
+            decode_table: table,
+        };
+
+        assert_eq!(bound.checksum(), 480);
+        let encoded = bound.transform(1, &[0xAB, 0x03]);
+        assert_eq!(encoded, [0xA4, 0x0C]);
+        assert_eq!(bound.transform(2, &encoded), [0xAB, 0x03]);
+    }
+}

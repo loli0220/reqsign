@@ -1,10 +1,12 @@
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::crypto::hex;
 
 pub const ENOENT: i64 = 2;
+pub const EIO: i64 = 5;
 pub const EBADF: i64 = 9;
 pub const EACCES: i64 = 13;
 pub const ENOTDIR: i64 = 20;
@@ -47,7 +49,7 @@ pub enum OpenFileKind {
         idx: usize,
     },
     /// /dev/urandom or /dev/random
-    Random,
+    Random(Arc<File>),
     /// /dev/null or stdin/stdout/stderr
     DevNull {
         is_stdio: bool,
@@ -60,14 +62,14 @@ impl OpenFileKind {
             OpenFileKind::Memory { data, .. } => data.len() as u64,
             OpenFileKind::SharedBytes { data, .. } => data.len() as u64,
             OpenFileKind::Directory { .. } => 4096,
-            OpenFileKind::Random | OpenFileKind::DevNull { .. } => 0,
+            OpenFileKind::Random(_) | OpenFileKind::DevNull { .. } => 0,
         }
     }
 
     pub fn mode(&self) -> u32 {
         match self {
             OpenFileKind::Directory { .. } => S_IFDIR | 0o755,
-            OpenFileKind::Random | OpenFileKind::DevNull { .. } => S_IFCHR | 0o666,
+            OpenFileKind::Random(_) | OpenFileKind::DevNull { .. } => S_IFCHR | 0o666,
             _ => S_IFREG | 0o644,
         }
     }
@@ -184,7 +186,9 @@ impl VirtualFs {
         }
 
         if path == "/dev/urandom" || path == "/dev/random" {
-            return Ok(OpenFileKind::Random);
+            let file = File::open(path)
+                .map_err(|error| error.raw_os_error().map_or(EIO, i64::from))?;
+            return Ok(OpenFileKind::Random(Arc::new(file)));
         }
         if path == "/dev/null" {
             return Ok(OpenFileKind::DevNull { is_stdio: false });

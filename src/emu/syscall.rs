@@ -1,12 +1,18 @@
+use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::os::raw::c_void;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::emu::unicorn::{reg, Unicorn, UC_PROT_ALL, UC_PROT_EXEC, UC_PROT_NONE, UC_PROT_READ, UC_PROT_WRITE};
-use crate::emu::vfs::{OpenFileKind, VirtualFs, EBADF, EINVAL, ENOENT};
+use crate::emu::vfs::{OpenFileKind, VirtualFs, EBADF, EINVAL, EIO, ENOENT};
 
 const EAFNOSUPPORT: i64 = 97;
 const ENOSYS: i64 = 38;
 const ENOTTY: i64 = 25;
+const EFAULT: i64 = 14;
+#[cfg(target_os = "linux")]
+const RNDGETENTCNT: u64 = 0x8004_5200;
 
 pub struct MappedHostRegion {
     pub guest_addr: u64,
@@ -24,6 +30,7 @@ pub struct SyscallState {
     pub mmap_next: u64,
     pub mapped_regions: Vec<MappedHostRegion>,
     pub debug: bool,
+    pub stop_reason: Option<String>,
     pub uid: u32,
     pub gid: u32,
 }
@@ -50,6 +57,7 @@ impl SyscallState {
             mmap_next: 0x1_0000_0000,
             mapped_regions: Vec::new(),
             debug,
+            stop_reason: None,
             uid: 10281,
             gid: 10281,
         }
@@ -163,6 +171,27 @@ impl SyscallState {
             // fcntl
             25 => 0,
             // ioctl
+            #[cfg(target_os = "linux")]
+            29 if a1 == RNDGETENTCNT => match self.vfs.fds.get(&(a0 as i32)) {
+                Some(OpenFileKind::Random(file)) => {
+                    let mut count: libc::c_int = 0;
+                    // The guest can query the entropy count, using a host buffer for the ioctl.
+                    let result = unsafe {
+                        libc::ioctl(file.as_raw_fd(), RNDGETENTCNT as _, &mut count)
+                    };
+                    if result < 0 {
+                        -std::io::Error::last_os_error()
+                            .raw_os_error()
+                            .map_or(EIO, i64::from)
+                    } else if uc.write_u32(a2, count as u32).is_err() {
+                        -EFAULT
+                    } else {
+                        0
+                    }
+                }
+                Some(_) => -ENOTTY,
+                None => -EBADF,
+            },
             29 => -ENOTTY,
             // mkdirat
             34 => 0,
@@ -277,6 +306,8 @@ impl SyscallState {
             }
             // exit / exit_group
             93 | 94 => {
+                self.stop_reason =
+                    Some(format!("guest requested exit with status {}", a0 as i32));
                 if self.debug {
                     eprintln!("[syscall] exit({})", a0);
                 }
@@ -322,8 +353,15 @@ impl SyscallState {
             124 => 0,
             // kill / tkill / tgkill
             129 | 130 | 131 => {
+                let (name, signal) = match nr {
+                    129 => ("kill", a1),
+                    130 => ("tkill", a1),
+                    _ => ("tgkill", a2),
+                };
+                self.stop_reason =
+                    Some(format!("guest called {name} with signal {}", signal as i32));
                 if self.debug {
-                    eprintln!("[syscall] tgkill({}, {}, {})", a0, a1, a2);
+                    eprintln!("[syscall] {name}({a0}, {a1}, {a2})");
                 }
                 let _ = uc.emu_stop();
                 0
@@ -551,16 +589,13 @@ impl SyscallState {
                 *pos += n;
                 n as i64
             }
-            OpenFileKind::Random => {
-                let n = count.min(65536);
-                let mut tmp = vec![0u8; n];
-                for b in &mut tmp {
-                    *b = fastrand::u8(..);
+            OpenFileKind::Random(file) => {
+                let mut bytes = vec![0; count.min(65536)];
+                match (&**file).read(&mut bytes) {
+                    Ok(n) if uc.mem_write(buf_addr, &bytes[..n]).is_ok() => n as i64,
+                    Ok(_) => -EFAULT,
+                    Err(error) => -error.raw_os_error().map_or(EIO, i64::from),
                 }
-                if uc.mem_write(buf_addr, &tmp).is_err() {
-                    return -EINVAL;
-                }
-                n as i64
             }
             OpenFileKind::DevNull { .. } => 0,
             OpenFileKind::Directory { .. } => -21, // EISDIR
