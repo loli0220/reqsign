@@ -290,11 +290,6 @@ impl<B: JniBridge> Arm64Emulator<B> {
         &mut self.ctx
     }
 
-    #[allow(dead_code)]
-    pub fn uc(&self) -> &Unicorn {
-        &self.uc
-    }
-
     pub fn load_system_library(&mut self, soname: &str) -> Result<usize> {
         // Virtual libraries handled directly by native hooks
         if soname == "libdl.so" || soname == "liblog.so" {
@@ -347,7 +342,8 @@ impl<B: JniBridge> Arm64Emulator<B> {
         // Resolve symbols during relocation
         let uc_ref = &*self.uc;
         let ctx = &mut *self.ctx;
-        let mut module = map_and_relocate(uc_ref, path, bytes, &parsed, load_base, |sym_name, is_weak| {
+        let debug = ctx.debug;
+        let resolve_symbol = |sym_name: &str, is_weak| {
             if let Some(&addr) = ctx.symbol_overrides.get(sym_name) {
                 return addr;
             }
@@ -366,11 +362,12 @@ impl<B: JniBridge> Arm64Emulator<B> {
             ctx.unimpl_symbols.insert(sid, sym_name.to_string());
             let addr = stub_addr(sid);
             ctx.symbol_overrides.insert(sym_name.to_string(), addr);
-            if ctx.debug {
+            if debug {
                 eprintln!("[ELF] Unresolved symbol '{}' -> stub 0x{:x} (svc #{})", sym_name, addr, sid);
             }
             addr
-        })?;
+        };
+        let mut module = map_and_relocate(uc_ref, path, bytes, &parsed, load_base, debug, resolve_symbol)?;
         if !path.starts_with(&self.runtime_lib_dir) {
             // Match native linker reports without exposing the host asset directory.
             module.path = format!("./{}", module.name);

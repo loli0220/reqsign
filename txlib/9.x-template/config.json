@@ -47,7 +47,6 @@
     "oaid": ""
   },
   "unidbg": {
-    "unicorn": true,
     "white_mode": true,
     "debug": false,
     "extra_libs": []

@@ -1,10 +1,9 @@
-#![allow(dead_code, non_camel_case_types)]
+#![allow(non_camel_case_types)]
 
 use anyhow::{anyhow, bail, Result};
 use std::ffi::CStr;
-use std::os::raw::{c_char, c_int, c_uint, c_void};
+use std::os::raw::{c_char, c_int, c_void};
 use unicorn_engine::unicorn_const::{Arch, HookType, Mode, Prot, uc_error};
-use unicorn_engine::RegisterARM64;
 
 pub type uc_engine = c_void;
 pub type uc_context = c_void;
@@ -17,18 +16,13 @@ pub const UC_PROT_EXEC: u32 = Prot::EXEC.0;
 pub const UC_PROT_ALL: u32 = Prot::ALL.0;
 
 pub const UC_HOOK_INTR: c_int = HookType::INTR.0 as c_int;
-pub const UC_HOOK_CODE: c_int = HookType::CODE.0 as c_int;
 pub const UC_HOOK_MEM_INVALID: c_int = HookType::MEM_INVALID.0 as c_int;
 
 pub mod reg {
     use std::os::raw::c_int;
     use unicorn_engine::RegisterARM64;
 
-    pub const X29: c_int = RegisterARM64::X29 as c_int;
-    pub const FP: c_int = RegisterARM64::FP as c_int;
-    pub const X30: c_int = RegisterARM64::X30 as c_int;
     pub const LR: c_int = RegisterARM64::LR as c_int;
-    pub const NZCV: c_int = RegisterARM64::NZCV as c_int;
     pub const SP: c_int = RegisterARM64::SP as c_int;
     pub const D0: c_int = RegisterARM64::D0 as c_int;
     pub const X0: c_int = RegisterARM64::X0 as c_int;
@@ -37,8 +31,6 @@ pub mod reg {
     pub const X3: c_int = RegisterARM64::X3 as c_int;
     pub const X4: c_int = RegisterARM64::X4 as c_int;
     pub const X5: c_int = RegisterARM64::X5 as c_int;
-    pub const X6: c_int = RegisterARM64::X6 as c_int;
-    pub const X7: c_int = RegisterARM64::X7 as c_int;
     pub const X8: c_int = RegisterARM64::X8 as c_int;
     pub const PC: c_int = RegisterARM64::PC as c_int;
     pub const CPACR_EL1: c_int = RegisterARM64::CPACR_EL1 as c_int;
@@ -100,7 +92,6 @@ pub mod reg {
 
 // Statically linked against Unicorn 2 compiled by the `unicorn-engine` crate
 unsafe extern "C" {
-    fn uc_version(major: *mut c_uint, minor: *mut c_uint) -> c_uint;
     fn uc_strerror(err: uc_error) -> *const c_char;
     fn uc_open(arch: Arch, mode: Mode, uc: *mut *mut uc_engine) -> uc_error;
     fn uc_close(uc: *mut uc_engine) -> uc_error;
@@ -121,7 +112,6 @@ unsafe extern "C" {
         ptr: *mut c_void,
     ) -> uc_error;
     fn uc_mem_unmap(uc: *mut uc_engine, address: u64, size: usize) -> uc_error;
-    fn uc_mem_protect(uc: *mut uc_engine, address: u64, size: usize, perms: u32) -> uc_error;
     fn uc_mem_read(uc: *mut uc_engine, address: u64, bytes: *mut c_void, size: usize) -> uc_error;
     fn uc_mem_write(
         uc: *mut uc_engine,
@@ -167,8 +157,6 @@ unsafe impl Send for Unicorn {}
 
 impl Unicorn {
     pub fn new_arm64() -> Result<Self> {
-        // Ensure unicorn-engine crate linkage is preserved
-        let _ = RegisterARM64::PC;
         let mut uc: *mut uc_engine = std::ptr::null_mut();
         let err = unsafe { uc_open(Arch::ARM64, Mode::LITTLE_ENDIAN, &mut uc) };
         if err != uc_error::OK || uc.is_null() {
@@ -183,19 +171,6 @@ impl Unicorn {
         cpacr |= 0x3 << 20;
         instance.reg_write_u64(reg::CPACR_EL1, cpacr)?;
         Ok(instance)
-    }
-
-    pub fn raw(&self) -> *mut uc_engine {
-        self.uc
-    }
-
-    pub fn version(&self) -> (u32, u32) {
-        let mut major = 0u32;
-        let mut minor = 0u32;
-        unsafe {
-            uc_version(&mut major, &mut minor);
-        }
-        (major, minor)
     }
 
     fn check(&self, err: uc_error, op: &str) -> Result<()> {
@@ -228,14 +203,6 @@ impl Unicorn {
     pub fn mem_unmap(&self, address: u64, size: usize) -> Result<()> {
         let err = unsafe { uc_mem_unmap(self.uc, address, size) };
         self.check(err, &format!("uc_mem_unmap(0x{:x}, 0x{:x})", address, size))
-    }
-
-    pub fn mem_protect(&self, address: u64, size: usize, perms: u32) -> Result<()> {
-        let err = unsafe { uc_mem_protect(self.uc, address, size, perms) };
-        self.check(
-            err,
-            &format!("uc_mem_protect(0x{:x}, 0x{:x})", address, size),
-        )
     }
 
     pub fn mem_read(&self, address: u64, buf: &mut [u8]) -> Result<()> {
@@ -331,20 +298,6 @@ impl Unicorn {
         self.check(err, &format!("uc_reg_write({})", regid))
     }
 
-    #[inline]
-    pub fn reg_read_u128(&self, regid: c_int) -> Result<u128> {
-        let mut val: u128 = 0;
-        let err = unsafe { uc_reg_read(self.uc, regid, (&mut val as *mut u128).cast()) };
-        self.check(err, &format!("uc_reg_read_u128({})", regid))?;
-        Ok(val)
-    }
-
-    #[inline]
-    pub fn reg_write_u128(&self, regid: c_int, val: u128) -> Result<()> {
-        let err = unsafe { uc_reg_write(self.uc, regid, (&val as *const u128).cast()) };
-        self.check(err, &format!("uc_reg_write_u128({})", regid))
-    }
-
     pub fn emu_start(&self, begin: u64, until: u64, timeout: u64, count: usize) -> Result<()> {
         let err = unsafe { uc_emu_start(self.uc, begin, until, timeout, count) };
         self.check(err, &format!("uc_emu_start(0x{:x}..0x{:x})", begin, until))
@@ -388,7 +341,6 @@ impl Unicorn {
         let err = unsafe { uc_context_restore(self.uc, ctx.0) };
         self.check(err, "uc_context_restore")
     }
-
 }
 
 impl Drop for Unicorn {

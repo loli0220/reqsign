@@ -423,7 +423,6 @@ dependencies = [
  "fastrand",
  "httparse",
  "libc",
- "log",
  "md-5",
  "percent-encoding",
  "serde",

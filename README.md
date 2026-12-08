@@ -1,6 +1,6 @@
 # reqsign
 
-Native **Rust** rewrite of `unidbg-fetch-qsign` for **QQ 9.x** with ARM64 Unicorn emulation.
+**Rust** signing service for **QQ 9.x** with native ARM64 and Unicorn backends.
 
 ## Highlights
 

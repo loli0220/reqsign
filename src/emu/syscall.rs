@@ -580,7 +580,7 @@ impl SyscallState {
                 *pos += n;
                 n as i64
             }
-            OpenFileKind::SharedBytes { data, pos, .. } => {
+            OpenFileKind::SharedBytes { data, pos } => {
                 if *pos >= data.len() {
                     return 0;
                 }
@@ -689,7 +689,7 @@ impl SyscallState {
         };
         let (len, pos) = match file {
             OpenFileKind::Memory { data, pos, .. } => (data.len() as i64, pos),
-            OpenFileKind::SharedBytes { data, pos, .. } => (data.len() as i64, pos),
+            OpenFileKind::SharedBytes { data, pos } => (data.len() as i64, pos),
             _ => return 0,
         };
         let new_pos = match whence {
@@ -706,7 +706,7 @@ impl SyscallState {
     }
 
     fn sys_getdents64(&mut self, uc: &Unicorn, fd: i32, dirp: u64, count: usize) -> i64 {
-        let Some(OpenFileKind::Directory { entries, idx, .. }) = self.vfs.fds.get_mut(&fd) else {
+        let Some(OpenFileKind::Directory { entries, idx }) = self.vfs.fds.get_mut(&fd) else {
             return -EBADF;
         };
         let mut written = 0usize;

@@ -271,17 +271,7 @@ mod tests {
         let cfg = QSignConfig::load(&base_path.join("config.json")).unwrap();
         let runtime_dir = QSecVm::resolve_runtime_dir(None);
         let assets = SharedVmAssets::load(runtime_dir, base_path, &cfg).unwrap();
-        let env_data = EnvData::from_config(
-            &cfg,
-            114514,
-            "a1b2c3d4e5f60708".into(),
-            "abcdabcdabcdabcdabcdabcdabcdabcd".into(),
-            "0123456789abcdef0123456789abcdef0123".into(),
-            None,
-            None,
-            None,
-        );
-        let mut vm = QSecVm::new(&assets, env_data).unwrap();
+        let mut vm = QSecVm::new(&assets, sample_env(&cfg)).unwrap();
         vm.init_fekit().unwrap();
 
         let sign = api::get_sign(

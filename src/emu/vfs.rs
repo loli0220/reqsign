@@ -26,25 +26,21 @@ pub struct DirEntry {
     pub name: String,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum OpenFileKind {
     /// Static or dynamic read-only/read-write byte buffer
     Memory {
-        path: String,
         data: Vec<u8>,
         pos: usize,
         persist_key: Option<String>,
     },
     /// Shared immutable bytes (e.g. libfekit.so, zero-copy across VMs!)
     SharedBytes {
-        path: String,
         data: Arc<Vec<u8>>,
         pos: usize,
     },
     /// Directory listing for getdents64
     Directory {
-        path: String,
         entries: Vec<DirEntry>,
         idx: usize,
     },
@@ -196,7 +192,6 @@ impl VirtualFs {
 
         if path == "/proc/sys/kernel/random/boot_id" {
             return Ok(OpenFileKind::Memory {
-                path: path.into(),
                 data: self.boot_id.as_bytes().to_vec(),
                 pos: 0,
                 persist_key: None,
@@ -205,7 +200,6 @@ impl VirtualFs {
 
         if path == "/proc/self/status" || path == format!("/proc/{}/status", self.pid) {
             return Ok(OpenFileKind::Memory {
-                path: path.into(),
                 data: fetch_status(self.pid).into_bytes(),
                 pos: 0,
                 persist_key: None,
@@ -214,7 +208,6 @@ impl VirtualFs {
 
         if path == "/proc/stat" {
             return Ok(OpenFileKind::Memory {
-                path: path.into(),
                 data: fetch_stat().into_bytes(),
                 pos: 0,
                 persist_key: None,
@@ -223,7 +216,6 @@ impl VirtualFs {
 
         if path == "/proc/meminfo" {
             return Ok(OpenFileKind::Memory {
-                path: path.into(),
                 data: fetch_meminfo().into_bytes(),
                 pos: 0,
                 persist_key: None,
@@ -232,7 +224,6 @@ impl VirtualFs {
 
         if path == "/proc/cpuinfo" {
             return Ok(OpenFileKind::Memory {
-                path: path.into(),
                 data: fetch_cpuinfo().into_bytes(),
                 pos: 0,
                 persist_key: None,
@@ -241,7 +232,6 @@ impl VirtualFs {
 
         if path == "/proc/self/maps" || path == format!("/proc/{}/maps", self.pid) {
             return Ok(OpenFileKind::Memory {
-                path: path.into(),
                 data: Vec::new(),
                 pos: 0,
                 persist_key: None,
@@ -255,7 +245,6 @@ impl VirtualFs {
             let mut cmdline = format!("{}:MSF", self.package_name).into_bytes();
             cmdline.push(0);
             return Ok(OpenFileKind::Memory {
-                path: path.into(),
                 data: cmdline,
                 pos: 0,
                 persist_key: None,
@@ -264,7 +253,6 @@ impl VirtualFs {
 
         if path == "/proc" {
             return Ok(OpenFileKind::Directory {
-                path: path.into(),
                 entries: vec![DirEntry {
                     is_file: false,
                     name: self.pid.to_string(),
@@ -275,7 +263,6 @@ impl VirtualFs {
 
         if path == "/dev/__properties__" {
             return Ok(OpenFileKind::Directory {
-                path: path.into(),
                 entries: vec![DirEntry {
                     is_file: true,
                     name: "properties_serial".into(),
@@ -286,7 +273,6 @@ impl VirtualFs {
 
         if path == "/system/lib" || path == "/system/lib64" {
             return Ok(OpenFileKind::Directory {
-                path: path.into(),
                 entries: vec![DirEntry {
                     is_file: true,
                     name: "libhwui.so".into(),
@@ -297,7 +283,6 @@ impl VirtualFs {
 
         if path == format!("/data/data/{}", self.package_name) {
             return Ok(OpenFileKind::Directory {
-                path: path.into(),
                 entries: vec![
                     DirEntry { is_file: false, name: "files".into() },
                     DirEntry { is_file: false, name: "shared_prefs".into() },
@@ -310,7 +295,6 @@ impl VirtualFs {
 
         if path == "/sdcard/Android" || path == "/sdcard/Android/" {
             return Ok(OpenFileKind::Directory {
-                path: path.into(),
                 entries: vec![
                     DirEntry { is_file: false, name: "data".into() },
                     DirEntry { is_file: false, name: "obb".into() },
@@ -326,7 +310,6 @@ impl VirtualFs {
         if path.contains("star_est.xml") {
             let xml = "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<map>\n    <string name=\"id\">NS23gm77vjYiyYK554L4aY0SYG5Xgjje</string>\n</map>\n";
             return Ok(OpenFileKind::Memory {
-                path: path.into(),
                 data: xml.as_bytes().to_vec(),
                 pos: 0,
                 persist_key: None,
@@ -343,7 +326,6 @@ impl VirtualFs {
                 data.clear();
             }
             return Ok(OpenFileKind::Memory {
-                path: path.into(),
                 data,
                 pos: 0,
                 persist_key: Some(".system_android_l2".to_string()),
@@ -352,7 +334,6 @@ impl VirtualFs {
 
         if path.ends_with("/cpufreq/cpuinfo_max_freq") {
             return Ok(OpenFileKind::Memory {
-                path: path.into(),
                 data: b"1804800\n".to_vec(),
                 pos: 0,
                 persist_key: None,
@@ -360,7 +341,6 @@ impl VirtualFs {
         }
         if path.ends_with("/cpufreq/cpuinfo_min_freq") {
             return Ok(OpenFileKind::Memory {
-                path: path.into(),
                 data: b"300000\n".to_vec(),
                 pos: 0,
                 persist_key: None,
@@ -368,7 +348,6 @@ impl VirtualFs {
         }
         if path.ends_with("/cpufreq/scaling_cur_freq") {
             return Ok(OpenFileKind::Memory {
-                path: path.into(),
                 data: b"1670400\n".to_vec(),
                 pos: 0,
                 persist_key: None,
@@ -376,7 +355,6 @@ impl VirtualFs {
         }
         if path == "/sys/devices/soc0/serial_number" {
             return Ok(OpenFileKind::Memory {
-                path: path.into(),
                 data: b"0x0000043be8571339".to_vec(),
                 pos: 0,
                 persist_key: None,
@@ -385,7 +363,6 @@ impl VirtualFs {
 
         if path.ends_with("/lib/arm64/libfekit.so") || path.ends_with("/libfekit.so") {
             return Ok(OpenFileKind::SharedBytes {
-                path: path.into(),
                 data: Arc::clone(&self.fekit_bytes),
                 pos: 0,
             });
@@ -395,7 +372,6 @@ impl VirtualFs {
             let apk = self.base_path.join("QQ.apk");
             if let Ok(bytes) = std::fs::read(&apk) {
                 return Ok(OpenFileKind::Memory {
-                    path: path.into(),
                     data: bytes,
                     pos: 0,
                     persist_key: None,
@@ -410,7 +386,6 @@ impl VirtualFs {
             || path == "/system/lib64/libc.so"
         {
             return Ok(OpenFileKind::Memory {
-                path: path.into(),
                 data: vec![0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00],
                 pos: 0,
                 persist_key: None,
@@ -424,7 +399,6 @@ impl VirtualFs {
                 data.clear();
             }
             return Ok(OpenFileKind::Memory {
-                path: path.into(),
                 data,
                 pos: 0,
                 persist_key: Some(path.to_string()),
@@ -438,7 +412,6 @@ impl VirtualFs {
         {
             self.mem_files.insert(path.to_string(), Vec::new());
             return Ok(OpenFileKind::Memory {
-                path: path.into(),
                 data: Vec::new(),
                 pos: 0,
                 persist_key: Some(path.to_string()),

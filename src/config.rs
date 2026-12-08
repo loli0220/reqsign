@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
     #[serde(default = "default_host")]
     pub host: String,
@@ -58,7 +58,7 @@ fn default_apk_sig_md5() -> String {
 }
 
 /// Android device profile for QQ 9.x Dtc, QSecEst, and ChannelManager.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct DeviceConfig {
     #[serde(default = "default_brand")]
     pub brand: String,
@@ -139,14 +139,8 @@ fn default_screen_size() -> String { "[1440,3200]".into() }
 fn default_density() -> String { "3.5".into() }
 fn default_font_dpi() -> String { "3.5".into() }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct EmulatorConfig {
-    #[serde(default)]
-    pub dynarmic: bool,
-    #[serde(default = "default_true")]
-    pub unicorn: bool,
-    #[serde(default)]
-    pub kvm: bool,
     #[serde(default)]
     pub debug: bool,
     /// Enable the QQ 9.x JNI class whitelist.
@@ -160,9 +154,6 @@ pub struct EmulatorConfig {
 impl Default for EmulatorConfig {
     fn default() -> Self {
         Self {
-            dynarmic: false,
-            unicorn: true,
-            kvm: false,
             debug: false,
             white_mode: true,
             extra_libs: Vec::new(),
@@ -182,7 +173,7 @@ fn default_reload_interval() -> u64 {
     40
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct QSignConfig {
     pub server: ServerConfig,
     #[serde(default)]
@@ -236,28 +227,20 @@ impl QSignConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct EnvData {
     pub uin: i64,
-    #[serde(alias = "androidId", alias = "imei")]
     pub android_id: String,
     pub guid: String,
-    #[serde(default, alias = "q36")]
     pub qimei36: String,
     pub qua: String,
     pub version: String,
     pub code: String,
-    #[serde(default = "default_package_name", alias = "packageName")]
     pub package_name: String,
-    #[serde(default)]
     pub o3did: String,
-    #[serde(default)]
     pub seed: String,
-    #[serde(default)]
     pub device: DeviceConfig,
-    #[serde(default = "default_fe_version")]
     pub fe_version: String,
-    #[serde(default = "default_apk_sig_md5")]
     pub apk_signature_md5: String,
 }
 

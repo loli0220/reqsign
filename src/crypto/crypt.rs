@@ -120,7 +120,7 @@ pub fn encrypt(input: &[u8], key: &[u8]) -> Vec<u8> {
     out
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn decrypt(input: &[u8], key: &[u8]) -> Option<Vec<u8>> {
     if key.len() < 16 || input.len() < 16 || !input.len().is_multiple_of(8) {
         return None;
@@ -246,7 +246,7 @@ fn encipher(block: &[u8; 8], k: &[u32; 4]) -> [u8; 8] {
     res
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 #[inline]
 fn decipher(block: &[u8], k: &[u32; 4]) -> [u8; 8] {
     let mut y = u32::from_be_bytes([block[0], block[1], block[2], block[3]]);

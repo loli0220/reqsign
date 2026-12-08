@@ -112,30 +112,6 @@ pub fn dispatch_event(vm: &mut QSecVm, cmd: &str, uin: &str) -> Result<()> {
     Ok(())
 }
 
-/// QQ 9.x dispatchEventWithObject
-#[allow(dead_code)]
-pub fn dispatch_event_with_object(
-    vm: &mut QSecVm,
-    cmd: &str,
-    uin: &str,
-    obj_val: &str,
-) -> Result<()> {
-    let this = vm.unique_instance("com/tencent/mobileqq/sign/QQSecuritySign");
-    let s_cmd = vm.emu.ctx_mut().jni.new_string(cmd);
-    let s_uin = vm.emu.ctx_mut().jni.new_string(uin);
-    let s_obj = vm.emu.ctx_mut().jni.new_string(obj_val);
-    let cb = vm.unique_instance("com/tencent/mobileqq/fe/EventCallback");
-    let _ = call_native(
-        vm,
-        "com/tencent/mobileqq/sign/QQSecuritySign",
-        "dispatchEventWithObject",
-        "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;Lcom/tencent/mobileqq/fe/EventCallback;)V",
-        this,
-        &[s_cmd, s_uin, s_obj, cb],
-    )?;
-    Ok(())
-}
-
 pub fn request_token(vm: &mut QSecVm) -> Result<()> {
     let this = vm.unique_instance("com/tencent/mobileqq/sign/QQSecuritySign");
     let _ = call_native(

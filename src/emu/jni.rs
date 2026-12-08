@@ -133,7 +133,6 @@ impl JniValue {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum DvmObject {
     Class {
@@ -152,8 +151,6 @@ pub enum DvmObject {
         fields: HashMap<String, JniValue>,
         /// Optional tag string (e.g., File path, ClassLoader, Intent action, Exception msg)
         tag: Option<String>,
-        /// Optional raw byte payload
-        raw_bytes: Option<Vec<u8>>,
     },
 }
 
@@ -171,22 +168,18 @@ impl DvmObject {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct MethodId {
     pub class_name: String,
     pub name: String,
     pub sig: String,
-    pub is_static: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct FieldId {
     pub class_name: String,
     pub name: String,
     pub sig: String,
-    pub is_static: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -607,7 +600,6 @@ impl JniState {
             class_name: class_name.replace('.', "/"),
             fields: HashMap::new(),
             tag,
-            raw_bytes: None,
         })
     }
 
@@ -843,7 +835,6 @@ impl JniState {
                                 class_name: cls.clone(),
                                 name: name.clone(),
                                 sig: sig.clone(),
-                                is_static,
                             },
                         );
                         self.method_cache.insert(key, id);
@@ -904,7 +895,6 @@ impl JniState {
                             class_name: cls.clone(),
                             name: name.clone(),
                             sig: sig.clone(),
-                            is_static,
                         },
                     );
                     self.field_cache.insert(key, id);

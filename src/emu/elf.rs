@@ -36,7 +36,6 @@ const R_AARCH64_GLOB_DAT: u32 = 1025;
 const R_AARCH64_JUMP_SLOT: u32 = 1026;
 const R_AARCH64_RELATIVE: u32 = 1027;
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct LoadedModule {
     pub name: String,
@@ -45,7 +44,6 @@ pub struct LoadedModule {
     pub size: u64,
     pub phdr_addr: u64,
     pub phnum: u16,
-    pub phent: u16,
     pub init_fn: Option<u64>,
     pub init_array: Vec<u64>,
     pub exports: HashMap<String, u64>,
@@ -74,7 +72,6 @@ pub struct ParsedElf {
     pub soname: Option<String>,
     pub needed: Vec<String>,
     pub phoff: u64,
-    pub phent: u16,
     pub phnum: u16,
     pub loads: Vec<ProgramHeader>,
     pub min_vaddr: u64,
@@ -87,14 +84,12 @@ pub struct ParsedElf {
     plt_relas: Vec<ElfRela>,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ProgramHeader {
     pub offset: u64,
     pub vaddr: u64,
     pub filesz: u64,
     pub memsz: u64,
-    pub flags: u32,
 }
 
 #[inline]
@@ -164,7 +159,6 @@ pub fn parse_elf64_aarch64(bytes: &[u8]) -> Result<ParsedElf> {
     for i in 0..phnum as usize {
         let off = phoff as usize + i * (phent as usize);
         let p_type = u32_le(bytes, off);
-        let p_flags = u32_le(bytes, off + 4);
         let p_offset = u64_le(bytes, off + 8);
         let p_vaddr = u64_le(bytes, off + 16);
         let p_filesz = u64_le(bytes, off + 32);
@@ -176,7 +170,6 @@ pub fn parse_elf64_aarch64(bytes: &[u8]) -> Result<ParsedElf> {
                 vaddr: p_vaddr,
                 filesz: p_filesz,
                 memsz: p_memsz,
-                flags: p_flags,
             }),
             PT_DYNAMIC => {
                 dyn_off = Some(p_offset as usize);
@@ -310,7 +303,6 @@ pub fn parse_elf64_aarch64(bytes: &[u8]) -> Result<ParsedElf> {
         soname,
         needed,
         phoff,
-        phent,
         phnum,
         loads,
         min_vaddr,
@@ -394,6 +386,7 @@ pub fn map_and_relocate<F>(
     bytes: &[u8],
     parsed: &ParsedElf,
     load_base: u64,
+    debug: bool,
     mut resolve_sym: F,
 ) -> Result<LoadedModule>
 where
@@ -463,14 +456,14 @@ where
                 let val = (sym_addr as i64).wrapping_add(rela.addend) as u64;
                 uc.write_u64(target, val)?;
             }
-            other => {
-                log::warn!(
-                    "Unhandled relocation type {} at 0x{:x} in {}",
-                    other,
+            other if debug => {
+                eprintln!(
+                    "[ELF] Unhandled relocation type {other} at {:#x} in {}",
                     rela.offset,
                     path.display()
                 );
             }
+            _ => {}
         }
     }
 
@@ -503,7 +496,6 @@ where
         size: total_size,
         phdr_addr,
         phnum: parsed.phnum,
-        phent: parsed.phent,
         init_fn: parsed.init_vaddr.map(|v| bias.wrapping_add(v)),
         init_array,
         exports,
