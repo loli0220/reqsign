@@ -24,6 +24,8 @@ pub struct SharedVmAssets {
     pub white_mode: bool,
     pub debug: bool,
     pub default_cmd_whitelist: Vec<String>,
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    pub qq_version: String,
 }
 
 impl SharedVmAssets {
@@ -67,6 +69,8 @@ impl SharedVmAssets {
             white_mode: cfg.unidbg.white_mode,
             debug: cfg.unidbg.debug,
             default_cmd_whitelist: cfg.protocol.cmd_whitelist.clone(),
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            qq_version: cfg.protocol.version.clone(),
         })
     }
 }
@@ -216,6 +220,10 @@ impl QSecVm {
         }
         let uin = self.emu.ctx().bridge.env_data.uin.to_string();
         api::fekit_init(self, &uin)?;
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Runtime::Native(runtime) = &self.emu {
+            runtime.wait_for_device_cache();
+        }
         self.initialized = true;
         Ok(())
     }

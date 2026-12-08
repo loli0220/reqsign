@@ -1,12 +1,14 @@
 use anyhow::{Context, Result, bail};
 use std::arch::global_asm;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::config::EnvData;
 use crate::emu::jni::{JniCallFrame, JniContext, JniState};
@@ -186,6 +188,9 @@ impl JniCallFrame for NativeFrame<'_> {
 
 pub(crate) struct NativeState {
     pub context: JniContext<QSecJni>,
+    main_tid: u32,
+    track_device_cache: bool,
+    device_cache_writer: Option<u32>,
     _scratch: Vec<u8>,
 }
 
@@ -199,7 +204,10 @@ unsafe extern "C" fn dispatch_jni(registers: &mut Registers, slot: usize) {
     let interface = unsafe { &*(registers.gpr[0] as *const Interface) };
     let state = unsafe { &*interface.state };
     let mut state = state.lock().unwrap();
+    let tid = unsafe { libc::gettid() } as u32;
+    let thread = if tid == state.main_tid { 0 } else { tid };
     let JniContext { jni, bridge } = &mut state.context;
+    jni.select_thread(thread);
     let frame = NativeFrame {
         input: registers,
         integer_return: Cell::new(0),
@@ -210,8 +218,13 @@ unsafe extern "C" fn dispatch_jni(registers: &mut Registers, slot: usize) {
     } else {
         jni.handle_javavm_call(&frame, (slot - ENV_SLOTS) as u16);
     }
+    jni.select_thread(0);
     let integer_return = frame.integer_return.get();
     let float_return = frame.float_return.get();
+    if state.track_device_cache && state.context.bridge.has_device_id_cache() {
+        state.device_cache_writer = Some(tid);
+        state.track_device_cache = false;
+    }
     registers.gpr[0] = integer_return;
     registers.fpr[0] = float_return;
 }
@@ -219,10 +232,65 @@ unsafe extern "C" fn dispatch_jni(registers: &mut Registers, slot: usize) {
 type AndroidDlopen = unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void;
 type AndroidDlsym = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
 type AndroidDlerror = unsafe extern "C" fn() -> *const c_char;
+type AndroidDladdr = unsafe extern "C" fn(*const c_void, *mut libc::Dl_info) -> c_int;
+type HybrisHook = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_void;
+type SetHybrisHook = unsafe extern "C" fn(HybrisHook);
 type JniOnLoad = unsafe extern "C" fn(*mut Interface, *mut c_void) -> i32;
 
+struct NativeLibraryNames {
+    dladdr: AndroidDladdr,
+    guest_paths: HashMap<Vec<u8>, CString>,
+    host_paths: HashMap<Vec<u8>, CString>,
+}
+
+static NATIVE_LIBRARY_NAMES: OnceLock<NativeLibraryNames> = OnceLock::new();
+
+unsafe extern "C" fn guest_dladdr(address: *const c_void, info: *mut libc::Dl_info) -> c_int {
+    let names = NATIVE_LIBRARY_NAMES.get().unwrap();
+    let found = unsafe { (names.dladdr)(address, info) };
+    if found != 0 {
+        let info = unsafe { &mut *info };
+        if !info.dli_fname.is_null() {
+            let actual = unsafe { CStr::from_ptr(info.dli_fname) };
+            if let Some(guest) = names.guest_paths.get(actual.to_bytes()) {
+                info.dli_fname = guest.as_ptr();
+            }
+        }
+    }
+    found
+}
+
+unsafe extern "C" fn linker_hook(symbol: *const c_char, _requester: *const c_char) -> *mut c_void {
+    match unsafe { CStr::from_ptr(symbol) }.to_bytes() {
+        b"dladdr" => guest_dladdr as *mut c_void,
+        b"fopen" | b"fopen64" => guest_fopen as *mut c_void,
+        b"access" => guest_access as *mut c_void,
+        _ => ptr::null_mut(),
+    }
+}
+
+unsafe fn map_guest_path(path: *const c_char) -> *const c_char {
+    if path.is_null() {
+        return path;
+    }
+    NATIVE_LIBRARY_NAMES
+        .get()
+        .unwrap()
+        .host_paths
+        .get(unsafe { CStr::from_ptr(path) }.to_bytes())
+        .map_or(path, |host| host.as_ptr())
+}
+
+unsafe extern "C" fn guest_fopen(path: *const c_char, mode: *const c_char) -> *mut libc::FILE {
+    unsafe { libc::fopen(map_guest_path(path), mode) }
+}
+
+unsafe extern "C" fn guest_access(path: *const c_char, mode: c_int) -> c_int {
+    unsafe { libc::access(map_guest_path(path), mode) }
+}
+
 pub(crate) fn find_loader(
-    runtime_dir: &Path,
+    assets: &SharedVmAssets,
     required: bool,
     debug: bool,
 ) -> Result<Option<PathBuf>> {
@@ -241,8 +309,10 @@ pub(crate) fn find_loader(
             .arg("--native-probe")
             .arg("--native-loader")
             .arg(&path)
+            .arg("--basePath")
+            .arg(&assets.base_path)
             .arg("--runtime-dir")
-            .arg(runtime_dir)
+            .arg(&assets.runtime_lib_dir)
             .output()?;
         if probe.status.success() {
             return Ok(Some(path));
@@ -283,12 +353,6 @@ pub(crate) fn configure_loader(loader: &Path, runtime_dir: &Path) -> Result<()> 
     Ok(())
 }
 
-pub(crate) fn probe_loader(loader: &Path, runtime_dir: &Path) -> Result<()> {
-    let linker = AndroidLinker::open(loader)?;
-    linker.load(&runtime_dir.join("libm.so"))?;
-    Ok(())
-}
-
 fn dynamic_error(message: *const c_char) -> String {
     if message.is_null() {
         return "the linker supplied no error details".to_string();
@@ -302,6 +366,8 @@ struct AndroidLinker {
     dlopen: AndroidDlopen,
     dlsym: AndroidDlsym,
     dlerror: AndroidDlerror,
+    dladdr: AndroidDladdr,
+    set_hook: SetHybrisHook,
 }
 
 impl AndroidLinker {
@@ -319,7 +385,14 @@ impl AndroidLinker {
         let load = unsafe { libc::dlsym(hybris, c"hybris_dlopen".as_ptr()) };
         let symbol = unsafe { libc::dlsym(hybris, c"hybris_dlsym".as_ptr()) };
         let error = unsafe { libc::dlsym(hybris, c"hybris_dlerror".as_ptr()) };
-        if load.is_null() || symbol.is_null() || error.is_null() {
+        let address = unsafe { libc::dlsym(hybris, c"hybris_dladdr".as_ptr()) };
+        let hook = unsafe { libc::dlsym(hybris, c"hybris_set_hook_callback".as_ptr()) };
+        if load.is_null()
+            || symbol.is_null()
+            || error.is_null()
+            || address.is_null()
+            || hook.is_null()
+        {
             bail!(
                 "{} is missing the libhybris loader exports",
                 loader.display()
@@ -329,6 +402,8 @@ impl AndroidLinker {
             dlopen: unsafe { std::mem::transmute::<_, AndroidDlopen>(load) },
             dlsym: unsafe { std::mem::transmute::<_, AndroidDlsym>(symbol) },
             dlerror: unsafe { std::mem::transmute::<_, AndroidDlerror>(error) },
+            dladdr: unsafe { std::mem::transmute::<_, AndroidDladdr>(address) },
+            set_hook: unsafe { std::mem::transmute::<_, SetHybrisHook>(hook) },
         })
     }
 
@@ -351,11 +426,49 @@ impl AndroidLinker {
 
 pub(crate) struct NativeRuntime {
     state: &'static Mutex<NativeState>,
+    wait_for_device_cache: bool,
 }
 
 impl NativeRuntime {
     pub(crate) fn lock(&self) -> MutexGuard<'_, NativeState> {
         self.state.lock().unwrap()
+    }
+
+    pub(crate) fn wait_for_device_cache(&self) {
+        if !self.wait_for_device_cache {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let writer = {
+                let state = self.lock();
+                state.device_cache_writer.map(|tid| (tid, state.main_tid))
+            };
+            if let Some((tid, main_tid)) = writer {
+                if tid == main_tid {
+                    return;
+                }
+                // QQ 9.3.90 writes its L2 cache before publishing the device token in memory.
+                // Let the account's background worker finish handling that task before signing.
+                match std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")) {
+                    Ok(stat)
+                        if stat.rsplit_once(") ").is_some_and(|(_, state)| {
+                            state.starts_with("S ") || state.starts_with("Z ")
+                        }) =>
+                    {
+                        return;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if self.lock().context.jni.debug {
+            eprintln!(
+                "The native FEKit device cache did not finish initializing before the wait expired"
+            );
+        }
     }
 
     pub(crate) fn call_function(&mut self, address: u64, arguments: &[u64]) -> Result<u64> {
@@ -369,6 +482,29 @@ impl NativeRuntime {
 
     pub(crate) fn load(loader: &Path, assets: &SharedVmAssets, env: EnvData) -> Result<Self> {
         let linker = AndroidLinker::open(loader)?;
+        let fekit = assets.base_path.join("libfekit.so");
+        let mut guest_paths = HashMap::new();
+        let mut host_paths = HashMap::new();
+        for path in
+            std::iter::once(&fekit).chain(assets.companion_libs.iter().map(|(path, _)| path))
+        {
+            let key = path.canonicalize()?.into_os_string().into_encoded_bytes();
+            let mut guest = b"./".to_vec();
+            guest.extend_from_slice(path.file_name().unwrap().as_bytes());
+            guest_paths.insert(key.clone(), CString::new(guest.clone())?);
+            host_paths.insert(guest, CString::new(key)?);
+        }
+        NATIVE_LIBRARY_NAMES
+            .set(NativeLibraryNames {
+                dladdr: linker.dladdr,
+                guest_paths,
+                host_paths,
+            })
+            .map_err(|_| {
+                anyhow::anyhow!("The native runtime can only load one FEKit instance per process")
+            })?;
+        unsafe { (linker.set_hook)(linker_hook) };
+        let wait_for_device_cache = assets.qq_version == "9.3.90";
 
         let base = ptr::addr_of!(reqsign_jni_stubs) as usize;
         let env_table = Box::leak(Box::new(std::array::from_fn::<_, ENV_SLOTS, _>(|slot| {
@@ -405,6 +541,9 @@ impl NativeRuntime {
                     assets.default_cmd_whitelist.clone(),
                 ),
             },
+            main_tid: unsafe { libc::gettid() } as u32,
+            track_device_cache: wait_for_device_cache,
+            device_cache_writer: None,
             _scratch: scratch,
         })));
         vm.state = state;
@@ -429,7 +568,6 @@ impl NativeRuntime {
                 }
             }
         }
-        let fekit = assets.base_path.join("libfekit.so");
         let library = linker.load(&fekit)?;
         let entry = unsafe { (linker.dlsym)(library, c"JNI_OnLoad".as_ptr()) };
         if entry.is_null() {
@@ -446,6 +584,9 @@ impl NativeRuntime {
             bail!("Native JNI_OnLoad returned {version:#x} without registering methods");
         }
         println!("Native JNI_OnLoad returned {version:#x} and registered {methods} methods");
-        Ok(Self { state })
+        Ok(Self {
+            state,
+            wait_for_device_cache,
+        })
     }
 }

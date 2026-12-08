@@ -1,0 +1,417 @@
+use anyhow::{Context, Result, anyhow};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use super::jni::JniBridge;
+use super::syscall::SyscallState;
+use super::unicorn::{CpuContext, UC_PROT_READ, UC_PROT_WRITE, Unicorn, reg};
+use super::{Arm64Emulator, CALL_RETURN_ADDR, SYS_DATA_BASE};
+
+const STACK_SIZE: usize = 2 * 1024 * 1024;
+const STACK_BASE: u64 = 0x20_0000_0000;
+const TLS_SIZE: u64 = 0x400;
+const THREAD_SLICE: usize = 24_000_000;
+const MAX_WAIT: Duration = Duration::from_secs(60);
+
+const ESRCH: i64 = 3;
+const EAGAIN: i64 = 11;
+const EFAULT: i64 = 14;
+const EINVAL: i64 = 22;
+const EDEADLK: i64 = 35;
+const ETIMEDOUT: i64 = 110;
+
+#[derive(Clone, Copy)]
+enum Wait {
+    Futex {
+        address: u64,
+        mask: u32,
+        deadline: Option<Instant>,
+    },
+    Join(u64),
+}
+
+impl Wait {
+    fn deadline(self) -> Option<Instant> {
+        match self {
+            Self::Futex { deadline, .. } => deadline,
+            Self::Join(_) => None,
+        }
+    }
+
+    fn expired(self, now: Instant) -> bool {
+        self.deadline().is_some_and(|deadline| deadline <= now)
+    }
+}
+
+struct GuestThread {
+    pc: u64,
+    argument: u64,
+    region: u64,
+    tid: u32,
+    cpu: Option<CpuContext>,
+    wait: Option<Wait>,
+}
+
+impl GuestThread {
+    fn handle(&self) -> u64 {
+        self.region + TLS_SIZE
+    }
+}
+
+pub(super) struct GuestThreads {
+    next_tid: u32,
+    tasks: VecDeque<GuestThread>,
+    completed: HashMap<u64, u64>,
+    detached: HashSet<u64>,
+    yield_requested: bool,
+    wait_requested: Option<Wait>,
+    caller_wait: Option<Wait>,
+}
+
+impl GuestThreads {
+    pub(super) fn new(pid: u32) -> Self {
+        Self {
+            next_tid: pid + 1,
+            tasks: VecDeque::new(),
+            completed: HashMap::new(),
+            detached: HashSet::new(),
+            yield_requested: false,
+            wait_requested: None,
+            caller_wait: None,
+        }
+    }
+
+    pub(super) fn create(
+        &mut self,
+        uc: &Unicorn,
+        syscall: &SyscallState,
+        out: u64,
+        pc: u64,
+    ) -> i64 {
+        if out == 0 || pc == 0 {
+            return EINVAL;
+        }
+        let slot = u64::from(self.next_tid - syscall.vfs.pid);
+        let region = STACK_BASE + slot * STACK_SIZE as u64;
+        if uc
+            .mem_map(region, STACK_SIZE, UC_PROT_READ | UC_PROT_WRITE)
+            .is_err()
+        {
+            return EAGAIN;
+        }
+        let thread = GuestThread {
+            pc,
+            argument: uc.reg_read_u64(reg::X3).unwrap_or(0),
+            region,
+            tid: self.next_tid,
+            cpu: None,
+            wait: None,
+        };
+        let pthread = thread.handle();
+        // Bionic's pthread_self, TLS slots, and recursive mutex owner use this layout.
+        let initialize = || -> Result<()> {
+            uc.write_u64(region, region)?;
+            uc.write_u64(region + 8, pthread)?;
+            uc.write_u64(region + 16, pthread + 0x100)?;
+            uc.write_u64(region + 40, uc.read_u64(SYS_DATA_BASE + 40)?)?;
+            uc.write_u32(pthread + 0x10, thread.tid)?;
+            uc.write_u32(pthread + 0x14, syscall.vfs.pid)?;
+            uc.write_u64(out, pthread)
+        };
+        if initialize().is_err() {
+            let _ = uc.mem_unmap(region, STACK_SIZE);
+            return EFAULT;
+        }
+        self.next_tid += 1;
+        if syscall.debug {
+            eprintln!(
+                "[pthread] pthread_create(start={pc:#x}) -> tid={}",
+                thread.tid
+            );
+        }
+        self.tasks.push_back(thread);
+        self.yield_to_threads(uc);
+        0
+    }
+
+    pub(super) fn join(&mut self, uc: &Unicorn, thread: u64, result: u64) -> i64 {
+        let current = uc.reg_read_u64(reg::TPIDR_EL0).unwrap_or(0) + TLS_SIZE;
+        if current == thread {
+            return EDEADLK;
+        }
+        if self.detached.contains(&thread) {
+            return EINVAL;
+        }
+        if let Some(value) = self.completed.get(&thread) {
+            if result != 0 && uc.write_u64(result, *value).is_err() {
+                return EFAULT;
+            }
+            self.completed.remove(&thread);
+            return 0;
+        }
+        if !self.tasks.iter().any(|task| task.handle() == thread) {
+            return ESRCH;
+        }
+        // Re-enter pthread_join after the target finishes so it can supply its return value.
+        let pc = uc.reg_read_u64(reg::PC).unwrap_or(0);
+        let _ = uc.reg_write_u64(reg::PC, pc - 4);
+        self.wait_requested = Some(Wait::Join(thread));
+        self.yield_to_threads(uc);
+        thread as i64
+    }
+
+    pub(super) fn detach(&mut self, uc: &Unicorn, thread: u64) -> i64 {
+        let current = uc.reg_read_u64(reg::TPIDR_EL0).unwrap_or(0) + TLS_SIZE;
+        if self.completed.remove(&thread).is_some() {
+            return 0;
+        }
+        if current != thread && !self.tasks.iter().any(|task| task.handle() == thread) {
+            return ESRCH;
+        }
+        if self.detached.insert(thread) {
+            0
+        } else {
+            EINVAL
+        }
+    }
+
+    fn yield_to_threads(&mut self, uc: &Unicorn) {
+        self.yield_requested = true;
+        let _ = uc.emu_stop();
+    }
+
+    fn wake(&mut self, limit: u32, matches: impl Fn(Wait) -> bool) -> u32 {
+        let mut count = 0;
+        for waiting in std::iter::once(&mut self.caller_wait)
+            .chain(self.tasks.iter_mut().map(|thread| &mut thread.wait))
+        {
+            if count == limit {
+                break;
+            }
+            if waiting.is_some_and(&matches) {
+                *waiting = None;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub(super) fn futex(&mut self, syscall: &SyscallState, uc: &Unicorn) -> i64 {
+        let address = uc.reg_read_u64(reg::X0).unwrap_or(0);
+        let operation = uc.reg_read_u64(reg::X1).unwrap_or(0) as u32;
+        let value = uc.reg_read_u64(reg::X2).unwrap_or(0) as u32;
+        let timeout = uc.reg_read_u64(reg::X3).unwrap_or(0);
+        let op = operation & 0x7f;
+        let mask = if op == 9 || op == 10 {
+            uc.reg_read_u64(reg::X5).unwrap_or(0) as u32
+        } else {
+            u32::MAX
+        };
+        if address % 4 != 0 || mask == 0 {
+            return -EINVAL;
+        }
+        match op {
+            0 | 9 => {
+                match uc.read_u32(address) {
+                    Err(_) => return -EFAULT,
+                    Ok(current) if current != value => return -EAGAIN,
+                    Ok(_) => {}
+                }
+                let deadline = if timeout == 0 {
+                    None
+                } else {
+                    let (Ok(seconds), Ok(nanos)) = (uc.read_u64(timeout), uc.read_u64(timeout + 8))
+                    else {
+                        return -EFAULT;
+                    };
+                    if seconds > i64::MAX as u64 || nanos >= 1_000_000_000 {
+                        return -EINVAL;
+                    }
+                    let duration = Duration::new(seconds, nanos as u32);
+                    let remaining = if op == 9 {
+                        let clock = u64::from(operation & 0x100 == 0);
+                        duration.saturating_sub(syscall.clock_time(clock))
+                    } else {
+                        duration
+                    };
+                    Instant::now().checked_add(remaining)
+                };
+                self.wait_requested = Some(Wait::Futex {
+                    address,
+                    mask,
+                    deadline,
+                });
+                self.yield_to_threads(uc);
+                0
+            }
+            1 | 10 => {
+                let count = self.wake(value, |wait| {
+                    matches!(wait, Wait::Futex { address: addr, mask: bits, .. } if addr == address && bits & mask != 0)
+                });
+                if count != 0 {
+                    self.yield_to_threads(uc);
+                }
+                i64::from(count)
+            }
+            _ => -38,
+        }
+    }
+
+    fn finish(&mut self, thread: &GuestThread, value: u64) {
+        let handle = thread.handle();
+        if !self.detached.remove(&handle) {
+            self.completed.insert(handle, value);
+            self.wake(
+                1,
+                |wait| matches!(wait, Wait::Join(target) if target == handle),
+            );
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.tasks
+            .iter()
+            .filter_map(|thread| thread.wait?.deadline())
+            .chain(self.caller_wait.and_then(Wait::deadline))
+            .min()
+    }
+}
+
+impl<B: JniBridge> Arm64Emulator<B> {
+    pub(super) fn execute_guest_call(&mut self, mut pc: u64) -> Result<()> {
+        loop {
+            self.ctx.threads.yield_requested = false;
+            self.uc.emu_start(pc, CALL_RETURN_ADDR, 0, 0)?;
+            if !self.ctx.threads.yield_requested {
+                return Ok(());
+            }
+            pc = self.uc.reg_read_u64(reg::PC)?;
+            self.ctx.threads.caller_wait = self.ctx.threads.wait_requested.take();
+            let result = self.schedule_threads();
+            self.ctx.threads.caller_wait = None;
+            result?;
+        }
+    }
+
+    fn schedule_threads(&mut self) -> Result<()> {
+        let limit = Instant::now() + MAX_WAIT;
+        self.run_threads()?;
+        while let Some(wait) = self.ctx.threads.caller_wait {
+            let now = Instant::now();
+            if now >= limit {
+                return Err(anyhow!("Timed out waiting for guest threads"));
+            }
+            if wait.expired(now) {
+                self.uc.reg_write_u64(reg::X0, (-ETIMEDOUT) as u64)?;
+                break;
+            }
+            if self
+                .ctx
+                .threads
+                .tasks
+                .iter()
+                .all(|thread| thread.wait.is_some())
+            {
+                let deadline = self.ctx.threads.next_deadline().ok_or_else(|| {
+                    anyhow!(
+                        "Guest thread deadlock at PC {:#x}",
+                        self.uc.reg_read_u64(reg::PC).unwrap_or(0)
+                    )
+                })?;
+                std::thread::sleep(deadline.min(limit).saturating_duration_since(now));
+            }
+            self.run_threads()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn run_threads(&mut self) -> Result<()> {
+        let now = Instant::now();
+        if self
+            .ctx
+            .threads
+            .tasks
+            .iter()
+            .all(|task| task.wait.is_some_and(|wait| !wait.expired(now)))
+        {
+            return Ok(());
+        }
+        let caller_cpu = self.uc.save_context()?;
+        let caller_fault = self.ctx.last_mem_fault.take();
+        let caller_stop = self.ctx.syscall.stop_reason.take();
+        let result = self.run_thread_slices();
+        self.ctx.jni_context.jni.select_thread(0);
+        self.ctx.syscall.current_tid = self.ctx.syscall.vfs.pid;
+        self.ctx.syscall.stop_reason = caller_stop;
+        self.ctx.last_mem_fault = caller_fault;
+        result.and(self.uc.context_restore(&caller_cpu))
+    }
+
+    fn run_thread_slices(&mut self) -> Result<()> {
+        for _ in 0..self.ctx.threads.tasks.len() {
+            let mut thread = self.ctx.threads.tasks.pop_front().unwrap();
+            if thread
+                .wait
+                .is_some_and(|wait| !wait.expired(Instant::now()))
+            {
+                self.ctx.threads.tasks.push_back(thread);
+                continue;
+            }
+            let timed_out = thread.wait.take().is_some();
+            let result = self.run_thread(&mut thread, timed_out);
+            if thread.pc == CALL_RETURN_ADDR || result.is_err() {
+                let value = self.uc.reg_read_u64(reg::X0).unwrap_or(0);
+                self.ctx.jni_context.jni.select_thread(0);
+                self.ctx.jni_context.jni.release_thread_refs(thread.tid);
+                self.ctx.threads.finish(&thread, value);
+                self.uc.mem_unmap(thread.region, STACK_SIZE)?;
+            } else {
+                self.ctx.threads.tasks.push_back(thread);
+            }
+            result?;
+        }
+        Ok(())
+    }
+
+    fn run_thread(&mut self, thread: &mut GuestThread, timed_out: bool) -> Result<()> {
+        if let Some(cpu) = &thread.cpu {
+            self.uc.context_restore(cpu)?;
+        } else {
+            self.uc
+                .reg_write_u64(reg::SP, thread.region + STACK_SIZE as u64)?;
+            self.uc.reg_write_u64(reg::TPIDR_EL0, thread.region)?;
+            self.uc.reg_write_u64(reg::X0, thread.argument)?;
+            self.uc.reg_write_u64(reg::LR, CALL_RETURN_ADDR)?;
+        }
+        if timed_out {
+            self.uc.reg_write_u64(reg::X0, (-ETIMEDOUT) as u64)?;
+        }
+        self.ctx.jni_context.jni.select_thread(thread.tid);
+        self.ctx.syscall.current_tid = thread.tid;
+        self.ctx.syscall.stop_reason = None;
+        self.ctx.last_mem_fault = None;
+        self.ctx.threads.yield_requested = false;
+        let result = self
+            .uc
+            .emu_start(thread.pc, CALL_RETURN_ADDR, 0, THREAD_SLICE);
+        thread.pc = self.uc.reg_read_u64(reg::PC)?;
+        thread.wait = self.ctx.threads.wait_requested.take();
+        let place = || self.format_addr(thread.pc);
+        result.with_context(|| format!("Guest thread {} at {}", thread.tid, place()))?;
+        if let Some(reason) = &self.ctx.syscall.stop_reason {
+            return Err(anyhow!(
+                "Guest thread {} stopped at {}: {reason}",
+                thread.tid,
+                place()
+            ));
+        }
+        if thread.pc != CALL_RETURN_ADDR {
+            if let Some(cpu) = &thread.cpu {
+                self.uc.context_save(cpu)?;
+            } else {
+                thread.cpu = Some(self.uc.save_context()?);
+            }
+        }
+        Ok(())
+    }
+}

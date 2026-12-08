@@ -2,7 +2,7 @@ use std::io::Read;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::raw::c_void;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::emu::unicorn::{reg, Unicorn, UC_PROT_ALL, UC_PROT_EXEC, UC_PROT_NONE, UC_PROT_READ, UC_PROT_WRITE};
 use crate::emu::vfs::{OpenFileKind, VirtualFs, EBADF, EINVAL, EIO, ENOENT};
@@ -31,6 +31,8 @@ pub struct SyscallState {
     pub mapped_regions: Vec<MappedHostRegion>,
     pub debug: bool,
     pub stop_reason: Option<String>,
+    pub current_tid: u32,
+    monotonic_start: Instant,
     pub uid: u32,
     pub gid: u32,
 }
@@ -49,6 +51,7 @@ impl Drop for SyscallState {
 
 impl SyscallState {
     pub fn new(vfs: VirtualFs, debug: bool) -> Self {
+        let current_tid = vfs.pid;
         Self {
             vfs,
             brk_start: 0x2000_0000,
@@ -58,8 +61,17 @@ impl SyscallState {
             mapped_regions: Vec::new(),
             debug,
             stop_reason: None,
+            current_tid,
+            monotonic_start: Instant::now(),
             uid: 10281,
             gid: 10281,
+        }
+    }
+
+    pub(super) fn clock_time(&self, clock: u64) -> Duration {
+        match clock {
+            1 | 4 | 6 | 7 => self.monotonic_start.elapsed(),
+            _ => SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default(),
         }
     }
 
@@ -315,25 +327,14 @@ impl SyscallState {
                 0
             }
             // set_tid_address
-            96 => self.vfs.pid as i64,
-            // futex(uaddr, futex_op, val, timeout, uaddr2, val3)
-            98 => {
-                let op = (a1 as u32) & 0x7F;
-                match op {
-                    0 | 9 => 0, // FUTEX_WAIT / FUTEX_WAIT_BITSET -> single-threaded: return immediately
-                    1 | 10 => 1, // FUTEX_WAKE
-                    _ => 0,
-                }
-            }
+            96 => i64::from(self.current_tid),
             // set_robust_list
             99 => 0,
             // nanosleep(req, rem)
             101 => 0,
             // clock_gettime(clk_id, tp)
             113 => {
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default();
+                let now = self.clock_time(a0);
                 let secs = now.as_secs() as i64;
                 let nsecs = now.subsec_nanos() as i64;
                 let mut buf = [0u8; 16];
@@ -389,7 +390,8 @@ impl SyscallState {
                 0
             }
             // getpid / gettid
-            172 | 178 => self.vfs.pid as i64,
+            172 => self.vfs.pid as i64,
+            178 => i64::from(self.current_tid),
             // getppid
             173 => 1180,
             // getuid / geteuid

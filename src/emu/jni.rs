@@ -478,7 +478,10 @@ pub struct JniState {
     /// Registered native methods: (class_name, method_name, sig) -> ARM64 fn_ptr
     pub natives: HashMap<(String, String, String), u64>,
     /// Pending Java exception object handle (0 = none)
-    pub pending_exception: JniHandle,
+    pending_exception: JniHandle,
+    current_thread: u32,
+    thread_exceptions: HashMap<u32, JniHandle>,
+    local_ref_threads: HashMap<JniHandle, u32>,
     /// Guest heap cursor for temporary JNI buffers (GetStringUTFChars, GetByteArrayElements, etc.)
     pub jni_heap_base: u64,
     pub jni_heap_cursor: u64,
@@ -505,6 +508,9 @@ impl JniState {
             field_cache: HashMap::new(),
             natives: HashMap::new(),
             pending_exception: 0,
+            current_thread: 0,
+            thread_exceptions: HashMap::new(),
+            local_ref_threads: HashMap::new(),
             jni_heap_base,
             jni_heap_cursor: jni_heap_base,
             jni_heap_end: jni_heap_base + jni_heap_size,
@@ -528,6 +534,9 @@ impl JniState {
         let h = self.next_handle;
         self.next_handle += 4;
         self.objects.insert(h, obj);
+        if self.current_thread != 0 {
+            self.local_ref_threads.insert(h, self.current_thread);
+        }
         h
     }
 
@@ -544,7 +553,32 @@ impl JniState {
     /// Reclaim any temporary local JNI objects created since `watermark` that were not promoted to global refs.
     pub fn gc_local_refs(&mut self, watermark: JniHandle) {
         self.objects
-            .retain(|&h, obj| h < watermark || self.global_refs.contains(&h) || matches!(obj, DvmObject::Class { .. }));
+            .retain(|&h, _| h < watermark || self.global_refs.contains(&h) || self.local_ref_threads.contains_key(&h));
+    }
+
+    pub(crate) fn select_thread(&mut self, thread: u32) {
+        if self.current_thread == thread {
+            return;
+        }
+        if self.pending_exception != 0 {
+            self.thread_exceptions.insert(self.current_thread, self.pending_exception);
+        }
+        self.current_thread = thread;
+        self.pending_exception = self.thread_exceptions.remove(&thread).unwrap_or(0);
+    }
+
+    pub(crate) fn release_thread_refs(&mut self, thread: u32) {
+        self.thread_exceptions.remove(&thread);
+        self.local_ref_threads.retain(|handle, owner| {
+            if *owner != thread {
+                return true;
+            }
+            if !self.global_refs.contains(handle) {
+                self.objects.remove(handle);
+            }
+            false
+        });
+        self.pinned_arrays.retain(|_, handle| self.objects.contains_key(handle));
     }
 
     pub fn get_or_create_class(&mut self, name: &str) -> JniHandle {
@@ -631,7 +665,13 @@ impl JniState {
                 JNI_OK
             }
             // DetachCurrentThread
-            5 => JNI_OK,
+            5 => {
+                if self.current_thread != 0 {
+                    self.release_thread_refs(self.current_thread);
+                    self.pending_exception = 0;
+                }
+                JNI_OK
+            }
             // GetEnv(vm, p_env, version)
             6 => {
                 if a1 != 0 {
@@ -723,6 +763,7 @@ impl JniState {
                 if a1 != 0 && !self.global_refs.contains(&a1) {
                     if !matches!(self.objects.get(&a1), Some(DvmObject::Class { .. })) {
                         self.objects.remove(&a1);
+                        self.local_ref_threads.remove(&a1);
                     }
                 }
                 0

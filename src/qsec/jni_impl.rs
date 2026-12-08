@@ -35,6 +35,7 @@ pub struct QSecJni {
     pub est_data: Option<Vec<u8>>,
     pub packets: Vec<SsoPacket>,
     pub mmkv: HashMap<String, String>,
+    mmkv_bytes: HashMap<String, Vec<u8>>,
     pub sign_results: HashMap<JniHandle, SignResult>,
     pub list_objects: HashMap<JniHandle, Vec<JniHandle>>,
     pub white_mode: bool,
@@ -142,6 +143,7 @@ impl QSecJni {
             est_data: None,
             packets: Vec::new(),
             mmkv,
+            mmkv_bytes: HashMap::new(),
             sign_results: HashMap::new(),
             list_objects: HashMap::new(),
             white_mode,
@@ -243,6 +245,13 @@ impl QSecJni {
                 String::new()
             }
         }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    pub(crate) fn has_device_id_cache(&self) -> bool {
+        self.mmkv_bytes
+            .get("896202_6FAcBa17D93747A5_k")
+            .is_some_and(|bytes| !bytes.is_empty())
     }
 
     fn system_prop_get(&self, key: &str) -> String {
@@ -500,7 +509,8 @@ impl JniBridge for QSecJni {
                 }
                 JniValue::Void
             }
-            "com/tencent/mobileqq/channel/ChannelProxy->sendMessage(Ljava/lang/String;[BJ)V" => {
+            "com/tencent/mobileqq/channel/ChannelProxy->sendMessage(Ljava/lang/String;[BJ)V"
+            | "com/tencent/mobileqq/channel/ChannelProxy->sendMessageInner(Ljava/lang/String;[BJ)V" => {
                 let cmd = args
                     .first()
                     .and_then(|v| jni.get_string(v.as_handle()))
@@ -695,7 +705,8 @@ impl JniBridge for QSecJni {
     ) -> JniValue {
         let full = format!("{}->{}{}", class_name, name, sig);
         match full.as_str() {
-            "com/tencent/mobileqq/dt/app/Dtc->mmKVValue(Ljava/lang/String;)Ljava/lang/String;" => {
+            "com/tencent/mobileqq/dt/app/Dtc->mmKVValue(Ljava/lang/String;)Ljava/lang/String;"
+            | "com/tencent/mobileqq/dt/app/Dtc->mmQsecKVValue(Ljava/lang/String;)Ljava/lang/String;" => {
                 let key = args
                     .first()
                     .and_then(|v| jni.get_string(v.as_handle()))
@@ -703,7 +714,8 @@ impl JniBridge for QSecJni {
                 let val = self.mmkv_get(key);
                 JniValue::Object(jni.new_string(val))
             }
-            "com/tencent/mobileqq/dt/app/Dtc->mmKVSaveValue(Ljava/lang/String;Ljava/lang/String;)V" => {
+            "com/tencent/mobileqq/dt/app/Dtc->mmKVSaveValue(Ljava/lang/String;Ljava/lang/String;)V"
+            | "com/tencent/mobileqq/dt/app/Dtc->mmKVQsecSaveValue(Ljava/lang/String;Ljava/lang/String;)V" => {
                 let key = args
                     .first()
                     .and_then(|v| jni.get_string(v.as_handle()))
@@ -716,6 +728,26 @@ impl JniBridge for QSecJni {
                     .to_string();
                 if !key.is_empty() {
                     self.mmkv.insert(key, val);
+                }
+                JniValue::Void
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->mmQsecKVValueBytes(Ljava/lang/String;)[B" => {
+                let bytes = args
+                    .first()
+                    .and_then(|key| jni.get_string(key.as_handle()))
+                    .and_then(|key| self.mmkv_bytes.get(key));
+                match bytes {
+                    Some(bytes) => JniValue::Object(jni.new_byte_array(bytes.clone())),
+                    None => JniValue::Null,
+                }
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->mmKVQsecSaveValue(Ljava/lang/String;[B)V" => {
+                if let Some(key) = args.first().and_then(|key| jni.get_string(key.as_handle())) {
+                    if let Some(bytes) = args.get(1).and_then(|bytes| jni.get_bytes(bytes.as_handle())) {
+                        self.mmkv_bytes.insert(key.to_owned(), bytes.to_vec());
+                    } else {
+                        self.mmkv_bytes.remove(key);
+                    }
                 }
                 JniValue::Void
             }

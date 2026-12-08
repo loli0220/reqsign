@@ -72,13 +72,6 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let runtime_dir = QSecVm::resolve_runtime_dir(cli.runtime_dir.as_deref());
 
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    if cli.native_probe {
-        let loader = cli.native_loader.as_deref().unwrap();
-        native::configure_loader(loader, &runtime_dir)?;
-        return native::probe_loader(loader, &runtime_dir);
-    }
-
     if !cli.base_path.is_dir()
         || !cli.base_path.join("libfekit.so").exists()
         || !cli.base_path.join("config.json").exists()
@@ -109,6 +102,12 @@ fn main() -> Result<()> {
     }
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     {
+        if cli.native_probe {
+            let loader = cli.native_loader.as_deref().unwrap();
+            native::configure_loader(loader, &assets.runtime_lib_dir)?;
+            QSecVm::new_native(loader, &assets, sample_env(&cfg))?;
+            return Ok(());
+        }
         if let Some(uin) = cli.native_worker {
             let loader = cli.native_loader.unwrap();
             native::configure_loader(&loader, &assets.runtime_lib_dir)?;
@@ -121,7 +120,7 @@ fn main() -> Result<()> {
             }
             Some(std::path::absolute(path)?)
         } else if cli.backend != Backend::Unicorn {
-            native::find_loader(&assets.runtime_lib_dir, cli.backend == Backend::Native, cli.debug)?
+            native::find_loader(&assets, cli.backend == Backend::Native, cli.debug)?
         } else {
             None
         };
@@ -295,7 +294,15 @@ mod tests {
         )
         .unwrap();
         assert!(!sign.sign.is_empty());
-        assert!(!sign.extra.is_empty());
+        assert!(sign.extra.len() > 30);
+        assert!(!sign.token.is_empty());
+        let packets = vm.drain_packets();
+        let report = packets
+            .iter()
+            .find(|packet| packet.cmd == "trpc.o3.report.Report.SsoReport" && packet.callback_id == 0)
+            .expect("first sign should collect its report callback");
+        let body = hex::decode(&report.body).unwrap();
+        assert!(body.windows(b"./libfekit.so".len()).any(|field| field == b"./libfekit.so"));
 
         let energy = api::dandelion_energy(&mut vm, "810_9", &[1u8; 32]).unwrap();
         assert!(!energy.is_empty());

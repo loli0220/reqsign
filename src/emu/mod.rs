@@ -1,6 +1,7 @@
 pub mod elf;
 pub mod jni;
 pub mod syscall;
+mod thread;
 pub mod unicorn;
 pub mod vfs;
 
@@ -13,6 +14,7 @@ use std::sync::Arc;
 use crate::emu::elf::{map_and_relocate, parse_elf64_aarch64, LoadedModule};
 use crate::emu::jni::{JniBridge, JniContext, JniState};
 use crate::emu::syscall::SyscallState;
+use crate::emu::thread::GuestThreads;
 use crate::emu::unicorn::{
     reg, uc_engine, Unicorn, UC_HOOK_INTR, UC_HOOK_MEM_INVALID, UC_PROT_ALL,
 };
@@ -88,7 +90,7 @@ pub struct EmuContext<B: JniBridge> {
     pub next_prop_handle: u64,
     pub dl_scratch_addr: u64,
     pub passwd_struct_addr: u64,
-    pub next_pthread_id: u64,
+    threads: GuestThreads,
     pub debug: bool,
     pub last_mem_fault: Option<String>,
 }
@@ -242,7 +244,7 @@ impl<B: JniBridge> Arm64Emulator<B> {
             next_prop_handle: 0x6000_0000,
             dl_scratch_addr,
             passwd_struct_addr,
-            next_pthread_id: 0x1000,
+            threads: GuestThreads::new(pid),
             debug,
             last_mem_fault: None,
         });
@@ -345,7 +347,7 @@ impl<B: JniBridge> Arm64Emulator<B> {
         // Resolve symbols during relocation
         let uc_ref = &*self.uc;
         let ctx = &mut *self.ctx;
-        let module = map_and_relocate(uc_ref, path, bytes, &parsed, load_base, |sym_name, is_weak| {
+        let mut module = map_and_relocate(uc_ref, path, bytes, &parsed, load_base, |sym_name, is_weak| {
             if let Some(&addr) = ctx.symbol_overrides.get(sym_name) {
                 return addr;
             }
@@ -369,6 +371,10 @@ impl<B: JniBridge> Arm64Emulator<B> {
             }
             addr
         })?;
+        if !path.starts_with(&self.runtime_lib_dir) {
+            // Match native linker reports without exposing the host asset directory.
+            module.path = format!("./{}", module.name);
+        }
 
         let init_fn = module.init_fn;
         let init_array = module.init_array.clone();
@@ -439,7 +445,7 @@ impl<B: JniBridge> Arm64Emulator<B> {
         }
         self.uc.reg_write_u64(reg::LR, CALL_RETURN_ADDR)?;
 
-        let res = self.uc.emu_start(addr, CALL_RETURN_ADDR, 0, 0);
+        let res = self.execute_guest_call(addr);
         let ret_x0 = self.uc.reg_read_u64(reg::X0).unwrap_or(0);
         let pc_after = self.uc.reg_read_u64(reg::PC).unwrap_or(0);
         let lr_after = self.uc.reg_read_u64(reg::LR).unwrap_or(0);
@@ -481,6 +487,7 @@ impl<B: JniBridge> Arm64Emulator<B> {
             );
         }
 
+        self.run_threads()?;
         Ok(ret_x0)
     }
 
@@ -706,7 +713,12 @@ unsafe extern "C" fn intr_hook_trampoline<B: JniBridge>(
     let imm16 = ((insn >> 5) & 0xFFFF) as u16;
 
     if imm16 == 0 {
-        ctx.syscall.handle_syscall(uc);
+        if uc.reg_read_u64(reg::X8).ok() == Some(98) {
+            let result = ctx.threads.futex(&ctx.syscall, uc);
+            let _ = uc.reg_write_u64(reg::X0, result as u64);
+        } else {
+            ctx.syscall.handle_syscall(uc);
+        }
         return;
     }
 
@@ -780,7 +792,7 @@ fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Unicorn, svc_i
             }
             let _ = uc.reg_write_u64(reg::X0, addr);
         }
-        SVC_DLCLOSE | SVC_DLERROR | SVC_SET_ABORT_MSG | SVC_PTHREAD_JOIN | SVC_PTHREAD_DETACH
+        SVC_DLCLOSE | SVC_DLERROR | SVC_SET_ABORT_MSG
         | SVC_POPEN | SVC_PCLOSE | SVC_NOOP_ZERO => {
             let _ = uc.reg_write_u64(reg::X0, 0);
         }
@@ -880,17 +892,13 @@ fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Unicorn, svc_i
                 let _ = uc.reg_write_u64(reg::X0, 0);
             }
         }
-        SVC_PTHREAD_CREATE => {
-            // Stubbed cleanly: write fake thread id into *thread and return 0
-            let tid = ctx.next_pthread_id;
-            ctx.next_pthread_id += 1;
-            if a0 != 0 {
-                let _ = uc.write_u64(a0, tid);
-            }
-            if ctx.debug {
-                eprintln!("[pthread] pthread_create(start=0x{:x}, arg=0x{:x}) -> tid={}", a2, uc.reg_read_u64(reg::X3).unwrap_or(0), tid);
-            }
-            let _ = uc.reg_write_u64(reg::X0, 0);
+        SVC_PTHREAD_CREATE | SVC_PTHREAD_JOIN | SVC_PTHREAD_DETACH => {
+            let status = match svc_id {
+                SVC_PTHREAD_CREATE => ctx.threads.create(uc, &ctx.syscall, a0, a2),
+                SVC_PTHREAD_JOIN => ctx.threads.join(uc, a0, a1),
+                _ => ctx.threads.detach(uc, a0),
+            };
+            let _ = uc.reg_write_u64(reg::X0, status as u64);
         }
         SVC_GETPWUID => {
             let _ = uc.reg_write_u64(reg::X0, ctx.passwd_struct_addr);

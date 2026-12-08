@@ -154,6 +154,14 @@ pub struct Unicorn {
     hooks: Vec<uc_hook>,
 }
 
+pub(super) struct CpuContext(*mut uc_context);
+
+impl Drop for CpuContext {
+    fn drop(&mut self) {
+        unsafe { uc_context_free(self.0) };
+    }
+}
+
 // Each Unicorn instance is owned exclusively by one session/worker at a time.
 unsafe impl Send for Unicorn {}
 
@@ -362,27 +370,25 @@ impl Unicorn {
         Ok(hh)
     }
 
-    pub fn context_alloc(&self) -> Result<*mut uc_context> {
+    pub(super) fn save_context(&self) -> Result<CpuContext> {
         let mut ctx: *mut uc_context = std::ptr::null_mut();
         let err = unsafe { uc_context_alloc(self.uc, &mut ctx) };
         self.check(err, "uc_context_alloc")?;
+        let ctx = CpuContext(ctx);
+        self.context_save(&ctx)?;
         Ok(ctx)
     }
 
-    pub fn context_save(&self, ctx: *mut uc_context) -> Result<()> {
-        let err = unsafe { uc_context_save(self.uc, ctx) };
+    pub(super) fn context_save(&self, ctx: &CpuContext) -> Result<()> {
+        let err = unsafe { uc_context_save(self.uc, ctx.0) };
         self.check(err, "uc_context_save")
     }
 
-    pub fn context_restore(&self, ctx: *mut uc_context) -> Result<()> {
-        let err = unsafe { uc_context_restore(self.uc, ctx) };
+    pub(super) fn context_restore(&self, ctx: &CpuContext) -> Result<()> {
+        let err = unsafe { uc_context_restore(self.uc, ctx.0) };
         self.check(err, "uc_context_restore")
     }
 
-    pub fn context_free(&self, ctx: *mut uc_context) -> Result<()> {
-        let err = unsafe { uc_context_free(ctx) };
-        self.check(err, "uc_context_free")
-    }
 }
 
 impl Drop for Unicorn {
