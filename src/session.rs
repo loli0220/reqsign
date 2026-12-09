@@ -142,7 +142,7 @@ impl SessionManager {
     }
 
     fn build(config: QSignConfig, assets: SharedVmAssets) -> Self {
-        let blacklist = config.blacklist_set();
+        let blacklist = config.service.blacklist_set();
         Self {
             config,
             assets: Arc::new(assets),
@@ -163,7 +163,7 @@ impl SessionManager {
         assets: SharedVmAssets,
         loader: PathBuf,
     ) -> Self {
-        config.share_token = false;
+        config.service.share_token = false;
         let mut manager = Self::build(config, assets);
         manager.native_loader = Some(loader);
         manager
@@ -176,9 +176,9 @@ impl SessionManager {
 
     fn start_periodic_reload(self: &Arc<Self>) {
         // Optional background periodic pool reload (matches unidbg-fetch-qsign 40-min reload)
-        if self.config.share_token && self.config.reload_interval > 0 {
+        if self.config.service.share_token && self.config.service.reload_interval > 0 {
             let weak = Arc::downgrade(self);
-            let interval = Duration::from_secs(self.config.reload_interval * 60);
+            let interval = Duration::from_secs(self.config.service.reload_interval * 60);
             std::thread::Builder::new()
                 .name("reqsign-reload".into())
                 .spawn(move || loop {
@@ -223,11 +223,11 @@ impl SessionManager {
         }
         registry.env_by_uin.insert(uin, env_data.clone());
 
-        if self.config.share_token {
+        if self.config.service.share_token {
             registry
                 .pools
                 .entry(0)
-                .or_insert_with(|| Arc::new(VmPool::new(env_data, self.config.count)));
+                .or_insert_with(|| Arc::new(VmPool::new(env_data, self.config.service.count)));
         } else {
             // Signing and its callbacks must reuse the same FEKit state for this UIN.
             let previous = registry.pools.insert(uin, Arc::new(VmPool::new(env_data, 1)));
@@ -242,7 +242,7 @@ impl SessionManager {
     pub fn close(&self, uin: i64) -> bool {
         let mut registry = self.registry.lock().unwrap();
         let removed = registry.env_by_uin.remove(&uin).is_some();
-        if !self.config.share_token {
+        if !self.config.service.share_token {
             let pool = registry.pools.remove(&uin);
             drop(registry);
             if let Some(pool) = pool {
@@ -256,7 +256,7 @@ impl SessionManager {
         let (env_data, pool) = {
             let registry = self.registry.lock().unwrap();
             let env_data = registry.env_by_uin.get(&uin).cloned().ok_or(SessionError::NotFound)?;
-            let pool_key = if self.config.share_token { 0 } else { uin };
+            let pool_key = if self.config.service.share_token { 0 } else { uin };
             let pool = registry.pools.get(&pool_key).cloned().ok_or(SessionError::NotFound)?;
             (env_data, pool)
         };
@@ -313,7 +313,7 @@ impl SessionManager {
         }
 
         let mut vm = vm_opt.expect("VM must be available");
-        if self.config.share_token {
+        if self.config.service.share_token {
             vm.update_env(&env_data)?;
         }
 
@@ -335,7 +335,7 @@ impl SessionManager {
         match self.borrow(uin) {
             Ok(guard) => Ok(guard),
             Err(SessionError::NotFound) => {
-                if !self.config.auto_register {
+                if !self.config.service.auto_register {
                     return Err(SessionError::NotFound);
                 }
                 if android_id.is_empty() || guid.is_empty() {

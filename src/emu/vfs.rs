@@ -72,7 +72,7 @@ impl OpenFileKind {
 }
 
 pub struct VirtualFs {
-    pub base_path: PathBuf,
+    apk_path: PathBuf,
     pub package_name: String,
     pub pid: u32,
     pub boot_id: String,
@@ -85,7 +85,7 @@ pub struct VirtualFs {
 
 impl VirtualFs {
     pub fn new(
-        base_path: PathBuf,
+        apk_path: PathBuf,
         package_name: String,
         pid: u32,
         fekit_bytes: Arc<Vec<u8>>,
@@ -112,7 +112,7 @@ impl VirtualFs {
         mem_files.insert(".system_android_l2".to_string(), default_l2);
 
         Self {
-            base_path,
+            apk_path,
             package_name,
             pid,
             boot_id,
@@ -369,8 +369,7 @@ impl VirtualFs {
         }
 
         if path.ends_with("/base.apk") {
-            let apk = self.base_path.join("QQ.apk");
-            if let Ok(bytes) = std::fs::read(&apk) {
+            if let Ok(bytes) = std::fs::read(&self.apk_path) {
                 return Ok(OpenFileKind::Memory {
                     data: bytes,
                     pos: 0,

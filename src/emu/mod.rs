@@ -108,7 +108,7 @@ unsafe impl<B: JniBridge + Send> Send for Arm64Emulator<B> {}
 impl<B: JniBridge> Arm64Emulator<B> {
     pub fn new(
         runtime_lib_dir: PathBuf,
-        base_path: PathBuf,
+        apk_path: PathBuf,
         package_name: String,
         fekit_bytes: Arc<Vec<u8>>,
         sys_props: HashMap<String, String>,
@@ -226,7 +226,7 @@ impl<B: JniBridge> Arm64Emulator<B> {
         symbol_overrides.insert("syslog".into(), stub_addr(SVC_NOOP_ZERO));
         symbol_overrides.insert("memset".into(), stub_addr(SVC_MEMSET));
 
-        let vfs = VirtualFs::new(base_path, package_name, pid, fekit_bytes);
+        let vfs = VirtualFs::new(apk_path, package_name, pid, fekit_bytes);
         let syscall = SyscallState::new(vfs, debug);
         let jni = JniState::new(javavm_ptr, jnienv_ptr, JNI_HEAP_BASE, JNI_HEAP_SIZE, debug);
 

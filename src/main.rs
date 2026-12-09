@@ -1,3 +1,4 @@
+mod apk;
 mod config;
 mod crypto;
 mod emu;
@@ -7,14 +8,14 @@ mod qsec;
 mod server;
 mod session;
 
-use anyhow::{bail, Result};
-use clap::{Parser, ValueEnum};
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use crate::config::{EnvData, QSignConfig};
+use crate::config::{EnvData, QSignConfig, QqConfig};
 use crate::crypto::hex;
-use crate::qsec::{api, QSecVm, SharedVmAssets};
+use crate::qsec::{QSecVm, SharedVmAssets, api};
 use crate::session::SessionManager;
 
 const DEFAULT_BASE_PATH: &str = "txlib/9.3.90";
@@ -27,15 +28,30 @@ enum Backend {
 }
 
 #[derive(Parser, Debug)]
-#[command(
-    name = "reqsign",
-    version,
-    about = "Rust QSign server for QQ 9.x"
-)]
+#[command(name = "reqsign", version, about = "Rust QSign server for QQ 9.x")]
 struct Cli {
-    /// Directory containing the QQ 9.x libfekit.so, config.json, and dtconfig.json
-    #[arg(long = "basePath", alias = "base-path", default_value = DEFAULT_BASE_PATH)]
-    base_path: PathBuf,
+    #[command(subcommand)]
+    command: Option<Action>,
+
+    /// Directory containing extracted QQ assets (default: txlib/9.3.90)
+    #[arg(long = "basePath", alias = "base-path", conflicts_with = "apk")]
+    base_path: Option<PathBuf>,
+
+    /// Read QQ assets and protocol metadata directly from an APK
+    #[arg(long)]
+    apk: Option<PathBuf>,
+
+    /// Service configuration file (default: ./config.toml when present)
+    #[arg(long)]
+    config: Option<PathBuf>,
+
+    /// QQ profile TOML (overrides qq.toml or the profile extracted from the APK)
+    #[arg(long)]
+    qq_config: Option<PathBuf>,
+
+    /// Override the FEBound tables used with --apk
+    #[arg(long, requires = "apk")]
+    dtconfig: Option<PathBuf>,
 
     /// Optional override for Android ARM64 runtime sysroot directory (libc.so, libm.so, etc.)
     #[arg(long)]
@@ -49,13 +65,21 @@ struct Cli {
     #[arg(long, value_name = "LIBHYBRIS")]
     native_loader: Option<PathBuf>,
 
-    #[arg(long, hide = true, requires = "native_loader", conflicts_with = "native_probe")]
+    #[arg(
+        long,
+        hide = true,
+        requires = "native_loader",
+        conflicts_with = "native_probe"
+    )]
     native_worker: Option<i64>,
 
     #[arg(long, hide = true, requires = "native_loader")]
     native_probe: bool,
 
-    /// Optional port override (overrides config.json server.port)
+    #[arg(long, hide = true, requires = "native_loader")]
+    apk_source: Option<PathBuf>,
+
+    /// Optional port override (overrides config.toml server.port)
     #[arg(long)]
     port: Option<u16>,
 
@@ -68,30 +92,37 @@ struct Cli {
     smoke_test: bool,
 }
 
+#[derive(Debug, Subcommand)]
+enum Action {
+    /// Extract QQ 9.x ARM64 libraries, dtconfig.toml, and qq.toml from an APK
+    Dump {
+        #[arg(long)]
+        apk: PathBuf,
+        /// Destination directory, which must not already exist
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Supply a QQ profile instead of deriving it from the APK
+        #[arg(long)]
+        qq_config: Option<PathBuf>,
+        /// Supply FEBound tables instead of deriving them from the APK
+        #[arg(long)]
+        dtconfig: Option<PathBuf>,
+    },
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let runtime_dir = QSecVm::resolve_runtime_dir(cli.runtime_dir.as_deref());
-
-    if !cli.base_path.is_dir()
-        || !cli.base_path.join("libfekit.so").exists()
-        || !cli.base_path.join("config.json").exists()
-        || !cli.base_path.join("dtconfig.json").exists()
+    if let Some(Action::Dump {
+        apk: source,
+        output,
+        qq_config,
+        dtconfig,
+    }) = cli.command
     {
-        bail!(
-            "Invalid basePath '{}': must be a directory containing libfekit.so, config.json, and dtconfig.json",
-            cli.base_path.display()
-        );
+        apk::dump(&source, &output, qq_config.as_deref(), dtconfig.as_deref())?;
+        println!("Extracted QQ assets to {}", output.display());
+        return Ok(());
     }
-
-    let mut cfg = QSignConfig::load(&cli.base_path.join("config.json"))?;
-    if cli.debug {
-        cfg.unidbg.debug = true;
-    }
-    if let Some(p) = cli.port {
-        cfg.server.port = p;
-    }
-
-    let assets = SharedVmAssets::load(runtime_dir, cli.base_path.clone(), &cfg)?;
 
     if cli.backend == Backend::Unicorn && cli.native_loader.is_some() {
         bail!("--native-loader requires --backend=auto or --backend=native");
@@ -100,27 +131,76 @@ fn main() -> Result<()> {
     if cli.backend == Backend::Native || cli.native_loader.is_some() {
         bail!("The native backend requires ARM64 Linux");
     }
+
+    let runtime_dir = QSecVm::resolve_runtime_dir(cli.runtime_dir.as_deref());
+    let base_path = cli
+        .base_path
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_BASE_PATH));
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     {
         if cli.native_probe {
             let loader = cli.native_loader.as_deref().unwrap();
+            let cfg: QSignConfig = serde_json::from_reader(std::io::stdin().lock())?;
+            let assets = SharedVmAssets::load(runtime_dir, base_path, cli.apk_source, &cfg)?;
             native::configure_loader(loader, &assets.runtime_lib_dir)?;
             QSecVm::new_native(loader, &assets, sample_env(&cfg))?;
             return Ok(());
         }
         if let Some(uin) = cli.native_worker {
             let loader = cli.native_loader.unwrap();
-            native::configure_loader(&loader, &assets.runtime_lib_dir)?;
-            let mgr = SessionManager::new_native_worker(cfg, assets, loader);
-            return server::native_worker::run_worker(mgr, uin);
+            native::configure_loader(&loader, &runtime_dir)?;
+            return server::native_worker::run_worker(
+                runtime_dir,
+                base_path,
+                cli.apk_source,
+                loader,
+                uin,
+            );
         }
+    }
+
+    let mut service = config::load_service(cli.config.as_deref())?;
+    service.debug |= cli.debug;
+    if let Some(port) = cli.port {
+        service.server.port = port;
+    }
+    service.validate()?;
+
+    // Keep APK assets alive for the server and all account workers.
+    let source_apk = cli
+        .apk
+        .map(|path| {
+            path.canonicalize()
+                .with_context(|| format!("Resolve APK {}", path.display()))
+        })
+        .transpose()?;
+    let extracted;
+    let (base_path, qq) = if let Some(source) = &source_apk {
+        extracted = tempfile::Builder::new().prefix("reqsign-apk-").tempdir()?;
+        let qq = apk::extract(
+            source,
+            extracted.path(),
+            cli.qq_config.as_deref(),
+            cli.dtconfig.as_deref(),
+        )?;
+        (extracted.path().to_path_buf(), qq)
+    } else {
+        let profile = base_path.join("qq.toml");
+        let qq = QqConfig::load(cli.qq_config.as_deref().unwrap_or(&profile))?;
+        (base_path, qq)
+    };
+    let cfg = QSignConfig { service, qq };
+    let assets = SharedVmAssets::load(runtime_dir, base_path, source_apk, &cfg)?;
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    {
         let loader = if let Some(path) = &cli.native_loader {
             if !path.is_file() {
                 bail!("Native loader {} is not a file", path.display());
             }
             Some(std::path::absolute(path)?)
         } else if cli.backend != Backend::Unicorn {
-            native::find_loader(&assets, cli.backend == Backend::Native, cli.debug)?
+            native::find_loader(&assets, &cfg, cli.backend == Backend::Native)?
         } else {
             None
         };
@@ -132,7 +212,8 @@ fn main() -> Result<()> {
                 let vm = QSecVm::new_native(&loader, &assets, sample_env(&cfg))?;
                 return run_smoke_test(&cfg, vm, start);
             }
-            cfg.share_token = false;
+            let mut cfg = cfg;
+            cfg.service.share_token = false;
             return server::native_worker::run_server(SessionManager::new(cfg, assets), loader);
         }
     }
@@ -141,7 +222,10 @@ fn main() -> Result<()> {
     println!("FEBound sum = {}", assets.febound.checksum());
     println!(
         "Load Package = {} (version={} code={} qua={})",
-        cfg.protocol.package_name, cfg.protocol.version, cfg.protocol.code, cfg.protocol.qua
+        cfg.qq.protocol.package_name,
+        cfg.qq.protocol.version,
+        cfg.qq.protocol.code,
+        cfg.qq.protocol.qua
     );
 
     if cli.smoke_test {
@@ -176,7 +260,14 @@ fn run_smoke_test(cfg: &QSignConfig, mut vm: QSecVm, start: Instant) -> Result<(
 
     let payload = [0x02u8, 0x03, 0x48, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
     let t2 = Instant::now();
-    let res1 = api::get_sign(&mut vm, &cfg.protocol.qua, "wtlogin.login", &payload, 2333, "114514")?;
+    let res1 = api::get_sign(
+        &mut vm,
+        &cfg.qq.protocol.qua,
+        "wtlogin.login",
+        &payload,
+        2333,
+        "114514",
+    )?;
     println!(
         "[smoke] getSign #1 (cold): {:?} | sign={}B extra={}B token={}B packets={}",
         t2.elapsed(),
@@ -191,7 +282,7 @@ fn run_smoke_test(cfg: &QSignConfig, mut vm: QSecVm, start: Instant) -> Result<(
         let tw = Instant::now();
         let r = api::get_sign(
             &mut vm,
-            &cfg.protocol.qua,
+            &cfg.qq.protocol.qua,
             "MessageSvc.PbSendMsg",
             &payload,
             2334 + i,
@@ -257,26 +348,38 @@ mod tests {
 
     #[test]
     fn test_config_parses() {
-        let config = QSignConfig::load(Path::new("txlib/9.x-template/config.json")).unwrap();
+        let config = QqConfig::load(Path::new("txlib/9.x-template/qq.toml")).unwrap();
         assert!(config.protocol.version.starts_with("9."));
         assert_eq!(config.device.sdk_int, 33);
-        assert!(config.unidbg.white_mode);
+        assert!(config.emulator.white_mode);
         assert!(!config.protocol.cmd_whitelist.is_empty());
+        let service: config::ServiceConfig =
+            config::read_toml(Path::new("config.example.toml")).unwrap();
+        service.validate().unwrap();
     }
 
     #[test]
     #[ignore = "requires the local QQ 9.3.90 fixture"]
     fn test_vm_sign_and_energy() {
-        let base_path = PathBuf::from(DEFAULT_BASE_PATH);
-        let cfg = QSignConfig::load(&base_path.join("config.json")).unwrap();
+        let source = PathBuf::from(DEFAULT_BASE_PATH)
+            .join("QQ.apk")
+            .canonicalize()
+            .unwrap();
+        let assets_dir = tempfile::tempdir().unwrap();
+        let cfg = QSignConfig {
+            service: config::ServiceConfig::default(),
+            qq: apk::extract(&source, assets_dir.path(), None, None).unwrap(),
+        };
         let runtime_dir = QSecVm::resolve_runtime_dir(None);
-        let assets = SharedVmAssets::load(runtime_dir, base_path, &cfg).unwrap();
+        let assets =
+            SharedVmAssets::load(runtime_dir, assets_dir.path().into(), Some(source), &cfg)
+                .unwrap();
         let mut vm = QSecVm::new(&assets, sample_env(&cfg)).unwrap();
         vm.init_fekit().unwrap();
 
         let sign = api::get_sign(
             &mut vm,
-            &cfg.protocol.qua,
+            &cfg.qq.protocol.qua,
             "wtlogin.login",
             &[0x02, 0x03, 0x48, 0x01, 0x02, 0x03],
             1001,
@@ -289,10 +392,15 @@ mod tests {
         let packets = vm.drain_packets();
         let report = packets
             .iter()
-            .find(|packet| packet.cmd == "trpc.o3.report.Report.SsoReport" && packet.callback_id == 0)
+            .find(|packet| {
+                packet.cmd == "trpc.o3.report.Report.SsoReport" && packet.callback_id == 0
+            })
             .expect("first sign should collect its report callback");
         let body = hex::decode(&report.body).unwrap();
-        assert!(body.windows(b"./libfekit.so".len()).any(|field| field == b"./libfekit.so"));
+        assert!(
+            body.windows(b"./libfekit.so".len())
+                .any(|field| field == b"./libfekit.so")
+        );
 
         let energy = api::dandelion_energy(&mut vm, "810_9", &[1u8; 32]).unwrap();
         assert!(!energy.is_empty());

@@ -5,12 +5,12 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::config::EnvData;
+use crate::config::{EnvData, QSignConfig};
 use crate::emu::jni::{JniCallFrame, JniContext, JniState};
 use crate::emu::unicorn::reg;
 use crate::qsec::SharedVmAssets;
@@ -291,8 +291,8 @@ unsafe extern "C" fn guest_access(path: *const c_char, mode: c_int) -> c_int {
 
 pub(crate) fn find_loader(
     assets: &SharedVmAssets,
+    config: &QSignConfig,
     required: bool,
-    debug: bool,
 ) -> Result<Option<PathBuf>> {
     const NAMES: [&str; 2] = ["libhybris-common.so.1", "libhybris-common.so"];
     let executable = std::env::current_exe()?;
@@ -305,23 +305,31 @@ pub(crate) fn find_loader(
 
     for path in candidates {
         // libhybris can exit the process when its Android linker plugin fails to load.
-        let probe = Command::new(&executable)
+        let mut probe = Command::new(&executable)
             .arg("--native-probe")
             .arg("--native-loader")
             .arg(&path)
             .arg("--basePath")
             .arg(&assets.base_path)
+            .arg("--apk-source")
+            .arg(&assets.apk_path)
             .arg("--runtime-dir")
             .arg(&assets.runtime_lib_dir)
-            .output()?;
-        if probe.status.success() {
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let sent = serde_json::to_writer(probe.stdin.take().context("Open native probe input")?, config);
+        let output = probe.wait_with_output()?;
+        if output.status.success() {
+            sent?;
             return Ok(Some(path));
         }
-        if debug || required {
+        if config.service.debug || required {
             eprintln!(
                 "Native loader {}: {}",
                 path.display(),
-                String::from_utf8_lossy(&probe.stderr).trim()
+                String::from_utf8_lossy(&output.stderr).trim()
             );
         }
     }

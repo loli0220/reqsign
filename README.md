@@ -7,7 +7,7 @@
 - **Zero JVM / Single-Binary Static Unicorn 2**: Built directly on the official `unicorn-engine` (Unicorn 2.1.5, `arch_aarch64`-only) crate statically compiled into a single ~4.9 MB stripped binary — no external `libunicorn.so`, no JVM/Gradle/Netty.
 - Native Rust `memset` acceleration, host page reclamation with `madvise(MADV_DONTNEED)`, and automatic JNI local-reference collection.
 - **QQ 9.x & Modern Protocol Adaptation**:
-  - Automatic companion library loading (`libQSec.so` + `unidbg.extra_libs` in `config.json`).
+  - Automatic companion library loading (`libQSec.so` and `emulator.extra_libs` in the QQ profile).
   - JNI class whitelist (`white_mode`).
   - Full `DeviceConfig` device fingerprint consistency across both JNI (`Dtc.getPropSafe`, `Build`, `QSecConfig`, `QsecEst`) and native Bionic properties.
   - Extended `Dtc` MMKV keys (`kO3WhiteCmdListKey`, `kO3SecSwitchKey`, `o3_xwid_switch`, `DeviceToken-*`, read-after-write persistence).
@@ -19,10 +19,11 @@
 reqsign/
 ├── Cargo.toml
 ├── build.rs
+├── config.example.toml              # Global service settings
 ├── runtime/
 │   └── android/arm64/*.so            # Android ARM64 Bionic sysroot (libc, libm, libc++, libz, ...)
 ├── txlib/
-│   ├── 9.x-template/config.json      # QQ 9.x config template
+│   ├── 9.x-template/qq.toml          # QQ 9.x profile template
 │   └── 9.3.90/                      # Default directory for local QQ assets
 └── src/
     ├── main.rs                       # CLI (--basePath, --port, --debug, --smoke-test)
@@ -36,21 +37,31 @@ reqsign/
 
 ## Build & Run
 
-Place a matching `config.json`, `libfekit.so`, and `dtconfig.json` in `txlib/9.3.90/`. Include `libQSec.so` when available. Use `--basePath` to select another QQ 9.x asset directory. The `protocol.version` field must identify a QQ 9.x release.
-
 ```bash
-# Release build
 cargo build --release
+cp config.example.toml config.toml
 
-# Start the server with the default QQ 9.3.90 assets
-./target/release/reqsign
+# Run directly from the original APK
+./target/release/reqsign --apk /path/to/QQ.apk
 
-# Local self-test & benchmark
-./target/release/reqsign --smoke-test
+# Extract the signing libraries, dtconfig.toml, and qq.toml for later use
+./target/release/reqsign dump --apk /path/to/QQ.apk --output txlib/9.3.90
+./target/release/reqsign --basePath=txlib/9.3.90
+
+# Local self-test and benchmark
+./target/release/reqsign --apk /path/to/QQ.apk --smoke-test
 
 # Runtime integration test with the local QQ 9.3.90 assets
 cargo test --release test_vm_sign_and_energy -- --ignored
 ```
+
+`config.toml` contains service settings such as the bind address, API key, account restrictions, logging, and worker pools. Use `--config PATH` to select a different service file. In directory mode, reqsign looks for `qq.toml` alongside `libfekit.so` and `dtconfig.toml`. Re-run `dump` into a new directory to generate TOML assets from an APK.
+
+`dump` and direct APK mode extract `libfekit.so`, `libQSec.so` when present, and any libraries named in `emulator.extra_libs`.
+
+Direct APK mode extracts the libraries into a temporary directory. The QQ profile uses the protocol version and build code from `assets/qua.ini`, the package and target SDK from the Android manifest, and the certificate MD5 from the APK v2/v3 signing block. The generated profile also includes reqsign's defaults for device properties, FEKit report version, and command whitelist. Use `--qq-config PATH` or `--dtconfig PATH` to supply overrides for a particular APK. Extracted directories can optionally include the original APK as `QQ.apk`.
+
+The `en` and `de` tables in `dtconfig.toml` correspond to FEBound modes 1 and 2. Each table has 32 rows, with one permutation of 0–15 per row. Reqsign extracts the DEX defaults by field name and follows the mode passed by `libfekit.so` to the JNI callback. In QQ 9.3.90, `JNI_OnLoad` calls both modes independently on the same 256-byte input and combines their output nibbles into a 512-byte table inside the library. O3 channel establishment can also call mode 1 on its own.
 
 ## Native ARM64 Linux
 

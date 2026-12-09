@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
     #[serde(default = "default_host")]
     pub host: String,
@@ -13,8 +13,18 @@ pub struct ServerConfig {
     pub workers: usize,
 }
 
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: default_host(),
+            port: default_port(),
+            workers: default_http_workers(),
+        }
+    }
+}
+
 fn default_host() -> String {
-    "0.0.0.0".to_string()
+    "127.0.0.1".to_string()
 }
 
 fn default_port() -> u16 {
@@ -49,7 +59,7 @@ fn default_package_name() -> String {
     "com.tencent.mobileqq".to_string()
 }
 
-fn default_fe_version() -> String {
+pub(crate) fn default_fe_version() -> String {
     "6.100.248".to_string()
 }
 
@@ -58,7 +68,7 @@ fn default_apk_sig_md5() -> String {
 }
 
 /// Android device profile for QQ 9.x Dtc, QSecEst, and ChannelManager.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceConfig {
     #[serde(default = "default_brand")]
     pub brand: String,
@@ -139,10 +149,8 @@ fn default_screen_size() -> String { "[1440,3200]".into() }
 fn default_density() -> String { "3.5".into() }
 fn default_font_dpi() -> String { "3.5".into() }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmulatorConfig {
-    #[serde(default)]
-    pub debug: bool,
     /// Enable the QQ 9.x JNI class whitelist.
     #[serde(default = "default_true")]
     pub white_mode: bool,
@@ -154,7 +162,6 @@ pub struct EmulatorConfig {
 impl Default for EmulatorConfig {
     fn default() -> Self {
         Self {
-            debug: false,
             white_mode: true,
             extra_libs: Vec::new(),
         }
@@ -173,18 +180,14 @@ fn default_reload_interval() -> u64 {
     40
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct QSignConfig {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceConfig {
+    #[serde(default)]
     pub server: ServerConfig,
     #[serde(default)]
     pub key: String,
     #[serde(default = "default_true", alias = "autoRegister")]
     pub auto_register: bool,
-    pub protocol: ProtocolConfig,
-    #[serde(default)]
-    pub device: DeviceConfig,
-    #[serde(default, alias = "emulator")]
-    pub unidbg: EmulatorConfig,
     #[serde(default, alias = "blackList")]
     pub black_list: Vec<i64>,
     #[serde(default = "default_count")]
@@ -194,25 +197,27 @@ pub struct QSignConfig {
     /// Periodic pool reload interval in minutes (0 = disabled)
     #[serde(default = "default_reload_interval", alias = "reloadInterval")]
     pub reload_interval: u64,
+    #[serde(default)]
+    pub debug: bool,
 }
 
-impl QSignConfig {
-    pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read config: {}", path.display()))?;
-        let cfg: Self = serde_json::from_str(&text)
-            .with_context(|| format!("Failed to parse config JSON: {}", path.display()))?;
-        cfg.validate()?;
-        Ok(cfg)
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        if !self.protocol.version.starts_with("9.") {
-            bail!(
-                "Unsupported QQ version '{}'. Set protocol.version to a QQ 9.x version.",
-                self.protocol.version
-            );
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self {
+            server: ServerConfig::default(),
+            key: String::new(),
+            auto_register: true,
+            black_list: Vec::new(),
+            count: default_count(),
+            share_token: false,
+            reload_interval: default_reload_interval(),
+            debug: false,
         }
+    }
+}
+
+impl ServiceConfig {
+    pub fn validate(&self) -> Result<()> {
         if self.server.port == 0 {
             bail!("Port is out of range (must be 1..=65535)");
         }
@@ -225,6 +230,61 @@ impl QSignConfig {
     pub fn blacklist_set(&self) -> HashSet<i64> {
         self.black_list.iter().copied().collect()
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QqConfig {
+    pub protocol: ProtocolConfig,
+    #[serde(default)]
+    pub device: DeviceConfig,
+    #[serde(default, alias = "unidbg")]
+    pub emulator: EmulatorConfig,
+}
+
+impl QqConfig {
+    pub(crate) fn load(path: &Path) -> Result<Self> {
+        let config: Self = read_toml(path)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !self.protocol.version.starts_with("9.") {
+            bail!(
+                "Unsupported QQ version '{}'. Set protocol.version to a QQ 9.x version.",
+                self.protocol.version
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QSignConfig {
+    pub service: ServiceConfig,
+    pub qq: QqConfig,
+}
+
+pub(crate) fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("Failed to read config {}", path.display()))?;
+    toml::from_str(&text).map_err(|error| {
+        let line = error.span().map_or(1, |span| {
+            text.bytes().take(span.start).filter(|&byte| byte == b'\n').count() + 1
+        });
+        anyhow::anyhow!("Parse TOML config {} at line {line}: {}", path.display(), error.message())
+    })
+}
+
+pub(crate) fn load_service(path: Option<&Path>) -> Result<ServiceConfig> {
+    if let Some(path) = path {
+        return read_toml(path);
+    }
+    let global = Path::new("config.toml");
+    if global.try_exists()? {
+        return read_toml(global);
+    }
+    Ok(ServiceConfig::default())
 }
 
 #[derive(Debug, Clone)]
@@ -260,15 +320,15 @@ impl EnvData {
             android_id: android_id.to_lowercase(),
             guid: guid.to_lowercase(),
             qimei36: qimei36.to_lowercase(),
-            qua: qua.filter(|s| !s.is_empty()).unwrap_or_else(|| cfg.protocol.qua.clone()),
-            version: version.filter(|s| !s.is_empty()).unwrap_or_else(|| cfg.protocol.version.clone()),
-            code: code.filter(|s| !s.is_empty()).unwrap_or_else(|| cfg.protocol.code.clone()),
-            package_name: cfg.protocol.package_name.clone(),
+            qua: qua.filter(|s| !s.is_empty()).unwrap_or_else(|| cfg.qq.protocol.qua.clone()),
+            version: version.filter(|s| !s.is_empty()).unwrap_or_else(|| cfg.qq.protocol.version.clone()),
+            code: code.filter(|s| !s.is_empty()).unwrap_or_else(|| cfg.qq.protocol.code.clone()),
+            package_name: cfg.qq.protocol.package_name.clone(),
             o3did: String::new(),
             seed: String::new(),
-            device: cfg.device.clone(),
-            fe_version: cfg.protocol.fe_version.clone(),
-            apk_signature_md5: cfg.protocol.apk_signature_md5.clone(),
+            device: cfg.qq.device.clone(),
+            fe_version: cfg.qq.protocol.fe_version.clone(),
+            apk_signature_md5: cfg.qq.protocol.apk_signature_md5.clone(),
         }
     }
 }

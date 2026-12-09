@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::{HttpRequest, err_json, ok_json, route_params, serve, server_info};
+use crate::config::QSignConfig;
+use crate::qsec::SharedVmAssets;
 use crate::session::SessionManager;
 
 const FRAME_LIMIT: u64 = 64 * 1024 * 1024;
@@ -50,9 +52,18 @@ fn write_frame(stream: &mut UnixStream, frame: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn run_worker(mgr: SessionManager, uin: i64) -> Result<()> {
+pub(crate) fn run_worker(
+    runtime_dir: PathBuf,
+    base_path: PathBuf,
+    apk_path: Option<PathBuf>,
+    loader: PathBuf,
+    uin: i64,
+) -> Result<()> {
     // The parent passes one end of a full-duplex Unix socket as stdin.
     let mut stream = BufReader::new(unsafe { UnixStream::from_raw_fd(libc::STDIN_FILENO) });
+    let cfg: QSignConfig = read_frame(&mut stream)?.context("Missing native worker configuration")?;
+    let assets = SharedVmAssets::load(runtime_dir, base_path, apk_path, &cfg)?;
+    let mgr = SessionManager::new_native_worker(cfg, assets, loader);
     while let Some(request) = read_frame::<Request>(&mut stream)? {
         let request_uin = request
             .params
@@ -105,17 +116,18 @@ impl Worker {
             .arg(uin.to_string())
             .arg("--basePath")
             .arg(&mgr.assets.base_path)
+            .arg("--apk-source")
+            .arg(&mgr.assets.apk_path)
             .arg("--runtime-dir")
             .arg(&mgr.assets.runtime_lib_dir)
             .stdin(Stdio::from(remote))
             .stdout(Stdio::null());
-        if mgr.config.unidbg.debug {
-            command.arg("--debug");
-        }
-        Ok(Self {
+        let mut worker = Self {
             child: command.spawn()?,
             stream: BufReader::new(local),
-        })
+        };
+        write_frame(worker.stream.get_mut(), &mgr.config)?;
+        Ok(worker)
     }
 
     fn request(&mut self, request: &Request) -> Result<Reply> {
@@ -176,7 +188,7 @@ impl Router {
                 "GET" | "POST",
                 "/sign" | "/energy" | "/custom_energy" | "/get_byte" | "/lite_sign" | "/attach",
             )
-            | ("GET", "/est" | "/friend_sign" | "/group_sign") => mgr.config.auto_register,
+            | ("GET", "/est" | "/friend_sign" | "/group_sign") => mgr.config.service.auto_register,
             ("GET" | "POST", "/destroy" | "/submit" | "/request_token")
             | ("GET", "/cmd_whitelist") => false,
             _ => return route_params(method, path, &params, mgr),

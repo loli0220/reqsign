@@ -828,19 +828,16 @@ impl JniBridge for QSecJni {
                 JniValue::Void
             }
             "com/tencent/mobileqq/dt/model/FEBound->transform(I[B)[B" => {
-                let mode = args.first().map(|v| v.as_int()).unwrap_or(1);
-                let data = args
+                let mode = args.first().map(|v| v.as_int()).unwrap_or_default();
+                let Some(data) = args
                     .get(1)
                     .and_then(|v| jni.get_bytes(v.as_handle()))
-                    .unwrap_or(&[]);
+                else {
+                    return JniValue::Null;
+                };
                 let result = self.febound.transform(mode, data);
-                if self.debug && mode == 1 {
-                    eprintln!(
-                        "[FEBound] transform(mode={}, len={}) => {}",
-                        mode,
-                        data.len(),
-                        hex::encode_lower(&result)
-                    );
+                if self.debug {
+                    eprintln!("[FEBound] transform(mode={mode}, len={})", data.len());
                 }
                 JniValue::Object(jni.new_byte_array(result))
             }

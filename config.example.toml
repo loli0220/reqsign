@@ -1,0 +1,12 @@
+key = ""
+auto_register = true
+black_list = []
+share_token = false
+count = 4
+reload_interval = 40
+debug = false
+
+[server]
+host = "127.0.0.1"
+port = 8080
+workers = 16

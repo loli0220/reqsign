@@ -18,6 +18,7 @@ use crate::qsec::jni_impl::{build_system_props, QSecJni, SsoPacket};
 pub struct SharedVmAssets {
     pub runtime_lib_dir: PathBuf,
     pub base_path: PathBuf,
+    pub apk_path: PathBuf,
     pub fekit_bytes: Arc<Vec<u8>>,
     pub companion_libs: Vec<(PathBuf, Arc<Vec<u8>>)>,
     pub febound: Arc<FeBound>,
@@ -29,7 +30,13 @@ pub struct SharedVmAssets {
 }
 
 impl SharedVmAssets {
-    pub fn load(runtime_lib_dir: PathBuf, base_path: PathBuf, cfg: &QSignConfig) -> Result<Self> {
+    pub fn load(
+        runtime_lib_dir: PathBuf,
+        base_path: PathBuf,
+        apk_path: Option<PathBuf>,
+        cfg: &QSignConfig,
+    ) -> Result<Self> {
+        let apk_path = apk_path.unwrap_or_else(|| base_path.join("QQ.apk"));
         let fekit_path = base_path.join("libfekit.so");
         let fekit_bytes = Arc::new(
             std::fs::read(&fekit_path)
@@ -44,7 +51,7 @@ impl SharedVmAssets {
                 companion_names.push(name.to_string());
             }
         }
-        for name in &cfg.unidbg.extra_libs {
+        for name in &cfg.qq.emulator.extra_libs {
             if !companion_names.contains(name) && base_path.join(name).exists() {
                 companion_names.push(name.clone());
             }
@@ -63,14 +70,15 @@ impl SharedVmAssets {
         Ok(Self {
             runtime_lib_dir,
             base_path,
+            apk_path,
             fekit_bytes,
             companion_libs,
             febound,
-            white_mode: cfg.unidbg.white_mode,
-            debug: cfg.unidbg.debug,
-            default_cmd_whitelist: cfg.protocol.cmd_whitelist.clone(),
+            white_mode: cfg.qq.emulator.white_mode,
+            debug: cfg.service.debug,
+            default_cmd_whitelist: cfg.qq.protocol.cmd_whitelist.clone(),
             #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-            qq_version: cfg.protocol.version.clone(),
+            qq_version: cfg.qq.protocol.version.clone(),
         })
     }
 }
@@ -174,7 +182,7 @@ impl QSecVm {
 
         let mut emu = Arm64Emulator::new(
             assets.runtime_lib_dir.clone(),
-            assets.base_path.clone(),
+            assets.apk_path.clone(),
             package_name,
             Arc::clone(&assets.fekit_bytes),
             sys_props,

@@ -96,18 +96,18 @@ fn serve(
     mgr: Arc<SessionManager>,
     route: impl Fn(&HttpRequest, &SessionManager) -> (u16, Vec<u8>) + Send + Sync + 'static,
 ) -> Result<()> {
-    let bind_addr = format!("{}:{}", mgr.config.server.host, mgr.config.server.port);
+    let bind_addr = format!("{}:{}", mgr.config.service.server.host, mgr.config.service.server.port);
     let listener = TcpListener::bind(&bind_addr)?;
-    let num_workers = mgr.config.server.workers.max(4);
+    let num_workers = mgr.config.service.server.workers.max(4);
 
     println!(
         "reqsign v{} listening on http://{} (workers={}, vm_pool={}, share_token={}, white_mode={})",
         env!("CARGO_PKG_VERSION"),
         bind_addr,
         num_workers,
-        mgr.config.count,
-        mgr.config.share_token,
-        mgr.config.unidbg.white_mode
+        mgr.config.service.count,
+        mgr.config.service.share_token,
+        mgr.config.qq.emulator.white_mode
     );
 
     let queue = Arc::new((Mutex::new(std::collections::VecDeque::<TcpStream>::new()), Condvar::new()));
@@ -382,7 +382,7 @@ fn server_info(mgr: &SessionManager, engine: &str, registered: usize, active: us
     let info = ApiInfo {
         version: env!("CARGO_PKG_VERSION"),
         engine,
-        protocol: &mgr.config.protocol,
+        protocol: &mgr.config.qq.protocol,
         pid: std::process::id(),
         uptime_secs: mgr.start_time.elapsed().as_secs(),
         registered_uins: registered,
@@ -400,7 +400,7 @@ fn route_params(method: &str, path: &str, params: &HashMap<String, String>, mgr:
             ok_json("ok", json!({"status": "healthy", "rss_kb": read_self_rss_kb()}))
         }
         ("GET", "/ver") => {
-            let protocol = &mgr.config.protocol;
+            let protocol = &mgr.config.qq.protocol;
             ok_json("success", HashMap::from([(&protocol.package_name, [&protocol.version])]))
         }
         ("GET" | "POST", "/register") => handle_register(params, mgr),
@@ -453,7 +453,7 @@ fn handle_register(params: &HashMap<String, String>, mgr: &SessionManager) -> (u
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
     let key = params.get("key").map(|s| s.as_str()).unwrap_or("");
-    if !mgr.config.key.is_empty() && key != mgr.config.key {
+    if !mgr.config.service.key.is_empty() && key != mgr.config.service.key {
         return map_session_err(SessionError::WrongKey);
     }
 
@@ -487,7 +487,7 @@ fn handle_destroy(params: &HashMap<String, String>, mgr: &SessionManager) -> (u1
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
     let key = params.get("key").map(|s| s.as_str()).unwrap_or("");
-    if !mgr.config.key.is_empty() && key != mgr.config.key {
+    if !mgr.config.service.key.is_empty() && key != mgr.config.service.key {
         return map_session_err(SessionError::WrongKey);
     }
     if mgr.close(uin) {
@@ -527,7 +527,7 @@ fn handle_sign(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, 
         .get("qua")
         .filter(|s| !s.is_empty())
         .cloned()
-        .unwrap_or_else(|| mgr.config.protocol.qua.clone());
+        .unwrap_or_else(|| mgr.config.qq.protocol.qua.clone());
     let qimei36 = params
         .get("qimei36")
         .or_else(|| params.get("q36"))
@@ -896,7 +896,7 @@ fn handle_cmd_whitelist(params: &HashMap<String, String>, mgr: &SessionManager) 
             }
         }
     }
-    ok_json("success", json!({ "list": mgr.config.protocol.cmd_whitelist }))
+    ok_json("success", json!({ "list": mgr.config.qq.protocol.cmd_whitelist }))
 }
 
 fn handle_est(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
