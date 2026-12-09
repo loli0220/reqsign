@@ -11,13 +11,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::{HttpRequest, err_json, ok_json, route_params, serve, server_info};
+use super::{err_json, ok_json, route_params, server_info};
 use crate::config::QSignConfig;
 use crate::qsec::SharedVmAssets;
 use crate::session::SessionManager;
 
 const FRAME_LIMIT: u64 = 64 * 1024 * 1024;
-const ENGINE: &str = "reqsign-rust-native-arm64";
+pub(super) const ENGINE: &str = "reqsign-rust-native-arm64";
 type Response = (u16, Vec<u8>);
 
 #[derive(Deserialize, Serialize)]
@@ -157,18 +157,36 @@ impl Account {
     }
 }
 
-struct Router {
+pub(super) struct Router {
     program: PathBuf,
     loader: PathBuf,
     accounts: Mutex<HashMap<i64, Arc<Account>>>,
 }
 
 impl Router {
-    fn route(&self, request: &HttpRequest, mgr: &SessionManager) -> Response {
-        let method = request.method.as_str();
-        let path = request.path.as_str();
-        let params = request.merged_params();
+    pub(super) fn new(loader: PathBuf) -> Result<Self> {
+        Ok(Self {
+            program: std::env::current_exe()?,
+            loader,
+            accounts: Mutex::new(HashMap::new()),
+        })
+    }
 
+    pub(super) fn is_registered(&self, uin: i64) -> bool {
+        self.accounts
+            .lock()
+            .unwrap()
+            .get(&uin)
+            .is_some_and(|account| account.registered.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn route(
+        &self,
+        method: &str,
+        path: &str,
+        params: HashMap<String, String>,
+        mgr: &SessionManager,
+    ) -> Response {
         if (method, path) == ("GET", "/") {
             let accounts = self.accounts.lock().unwrap();
             let registered = accounts
@@ -274,13 +292,4 @@ impl Router {
             }
         }
     }
-}
-
-pub(crate) fn run_server(mgr: Arc<SessionManager>, loader: PathBuf) -> Result<()> {
-    let router = Router {
-        program: std::env::current_exe()?,
-        loader,
-        accounts: Mutex::new(HashMap::new()),
-    };
-    serve(mgr, move |request, mgr| router.route(request, mgr))
 }

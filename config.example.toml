@@ -10,3 +10,12 @@ debug = false
 host = "127.0.0.1"
 port = 8080
 workers = 16
+
+# Add one entry per QQ build. Paths are relative to this file.
+# [[instances]]
+# name = "9.3.90"
+# apk = "apks/QQ-9.3.90.apk"
+#
+# [[instances]]
+# name = "9.3.60"
+# base_path = "txlib/9.3.60"

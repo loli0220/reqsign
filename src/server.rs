@@ -2,13 +2,13 @@ use anyhow::{bail, Result};
 use percent_encoding::percent_decode_str;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::config::{EnvData, ProtocolConfig};
+use crate::config::{EnvData, ProtocolConfig, ServerConfig};
 use crate::crypto::{crypt, hex};
 use crate::qsec::api;
 use crate::qsec::jni_impl::SsoPacket;
@@ -88,26 +88,93 @@ impl HttpRequest {
     }
 }
 
-pub fn run_server(mgr: Arc<SessionManager>) -> Result<()> {
-    serve(mgr, route_request)
+const UNICORN_ENGINE: &str = "reqsign-rust-unicorn-arm64";
+
+pub(crate) struct Instance {
+    name: String,
+    manager: Arc<SessionManager>,
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    native: Option<native_worker::Router>,
+}
+
+impl Instance {
+    pub(crate) fn unicorn(name: String, manager: Arc<SessionManager>) -> Self {
+        Self {
+            name,
+            manager,
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            native: None,
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    pub(crate) fn native(
+        name: String,
+        manager: Arc<SessionManager>,
+        loader: std::path::PathBuf,
+    ) -> Result<Self> {
+        Ok(Self {
+            name,
+            manager,
+            native: Some(native_worker::Router::new(loader)?),
+        })
+    }
+
+    fn protocol(&self) -> &ProtocolConfig {
+        &self.manager.config.qq.protocol
+    }
+
+    fn engine(&self) -> &'static str {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if self.native.is_some() {
+            return native_worker::ENGINE;
+        }
+        UNICORN_ENGINE
+    }
+
+    fn is_registered(&self, uin: i64) -> bool {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(router) = &self.native {
+            return router.is_registered(uin);
+        }
+        self.manager.is_registered(uin)
+    }
+
+    fn route(
+        &self,
+        method: &str,
+        path: &str,
+        params: HashMap<String, String>,
+    ) -> (u16, Vec<u8>) {
+        self.manager.inc_requests();
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(router) = &self.native {
+            return router.route(method, path, params, &self.manager);
+        }
+        route_params(method, path, &params, &self.manager)
+    }
+}
+
+pub(crate) fn run_server(config: &ServerConfig, instances: Vec<Instance>) -> Result<()> {
+    if instances.is_empty() {
+        bail!("No QQ instances configured");
+    }
+    serve(config, move |request| route_request(request, &instances))
 }
 
 fn serve(
-    mgr: Arc<SessionManager>,
-    route: impl Fn(&HttpRequest, &SessionManager) -> (u16, Vec<u8>) + Send + Sync + 'static,
+    config: &ServerConfig,
+    route: impl Fn(&HttpRequest) -> (u16, Vec<u8>) + Send + Sync + 'static,
 ) -> Result<()> {
-    let bind_addr = format!("{}:{}", mgr.config.service.server.host, mgr.config.service.server.port);
+    let bind_addr = format!("{}:{}", config.host, config.port);
     let listener = TcpListener::bind(&bind_addr)?;
-    let num_workers = mgr.config.service.server.workers.max(4);
+    let num_workers = config.workers.max(4);
 
     println!(
-        "reqsign v{} listening on http://{} (workers={}, vm_pool={}, share_token={}, white_mode={})",
+        "reqsign v{} listening on http://{} (workers={})",
         env!("CARGO_PKG_VERSION"),
         bind_addr,
-        num_workers,
-        mgr.config.service.count,
-        mgr.config.service.share_token,
-        mgr.config.qq.emulator.white_mode
+        num_workers
     );
 
     let queue = Arc::new((Mutex::new(std::collections::VecDeque::<TcpStream>::new()), Condvar::new()));
@@ -115,7 +182,6 @@ fn serve(
 
     for i in 0..num_workers {
         let q = Arc::clone(&queue);
-        let m = Arc::clone(&mgr);
         let route = Arc::clone(&route);
         std::thread::Builder::new()
             .name(format!("http-worker-{}", i))
@@ -128,7 +194,7 @@ fn serve(
                     }
                     guard.pop_front().unwrap()
                 };
-                handle_connection(stream, &m, &*route);
+                handle_connection(stream, &*route);
             })?;
     }
 
@@ -153,8 +219,7 @@ fn serve(
 
 fn handle_connection(
     mut stream: TcpStream,
-    mgr: &SessionManager,
-    route: &impl Fn(&HttpRequest, &SessionManager) -> (u16, Vec<u8>),
+    route: &impl Fn(&HttpRequest) -> (u16, Vec<u8>),
 ) {
     let mut read_buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
@@ -179,9 +244,7 @@ fn handle_connection(
         };
 
         let keep_alive = req.keep_alive;
-        mgr.inc_requests();
-
-        let (status, payload) = route(&req, mgr);
+        let (status, payload) = route(&req);
         if write_raw_json_response(&mut stream, status, keep_alive, &payload).is_err() {
             break;
         }
@@ -374,8 +437,120 @@ fn req_param<'a>(params: &'a HashMap<String, String>, key: &str) -> Result<&'a s
         .ok_or_else(|| (-1, format!("lack of {}", key)))
 }
 
-fn route_request(req: &HttpRequest, mgr: &SessionManager) -> (u16, Vec<u8>) {
-    route_params(&req.method, &req.path, &req.merged_params(), mgr)
+fn route_request(req: &HttpRequest, instances: &[Instance]) -> (u16, Vec<u8>) {
+    let method = req.method.as_str();
+    let mut params = req.merged_params();
+    let selector = params.remove("instance");
+    let target = req.path.strip_prefix("/instances/").filter(|p| !p.is_empty());
+    let (prefix, path) = if let Some(target) = target {
+        let (name, path) = target.split_at(target.find('/').unwrap_or(target.len()));
+        (Some(name), if path.is_empty() { "/" } else { path })
+    } else {
+        (None, req.path.as_str())
+    };
+
+    if let Some(name) = prefix.or(selector.as_deref()) {
+        if selector.as_deref().is_some_and(|value| value != name) {
+            return err_json(1, "Conflicting instance selectors.", Value::Null);
+        }
+        return match instances.iter().find(|instance| instance.name == name) {
+            Some(instance) => instance.route(method, path, params),
+            None => (
+                404,
+                err_json(404, format!("Unknown QQ instance {name:?}."), Value::Null).1,
+            ),
+        };
+    }
+
+    if matches!((method, path), ("GET", "/instances" | "/instances/")) {
+        let listing: Vec<_> = instances
+            .iter()
+            .map(|instance| {
+                json!({
+                    "name": instance.name,
+                    "path": format!("/instances/{}/", instance.name),
+                    "engine": instance.engine(),
+                    "protocol": instance.protocol(),
+                })
+            })
+            .collect();
+        return ok_json(
+            "success",
+            json!({ "default": instances[0].name, "instances": listing }),
+        );
+    }
+    if (method, path) == ("GET", "/ver") && instances.len() > 1 {
+        let mut versions: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for instance in instances {
+            let protocol = instance.protocol();
+            let entries = versions.entry(&protocol.package_name).or_default();
+            if !entries.contains(&protocol.version.as_str()) {
+                entries.push(&protocol.version);
+            }
+        }
+        return ok_json("success", versions);
+    }
+
+    let selected = if instances.len() == 1 || matches!(path, "/" | "/health" | "/ping" | "/ver") {
+        Ok(&instances[0])
+    } else {
+        select_instance(instances, path, &params)
+    };
+    match selected {
+        Ok(instance) => instance.route(method, path, params),
+        Err(message) => err_json(1, message, Value::Null),
+    }
+}
+
+fn select_instance<'a>(
+    instances: &'a [Instance],
+    path: &str,
+    params: &HashMap<String, String>,
+) -> Result<&'a Instance, &'static str> {
+    const AMBIGUOUS: &str = "Multiple QQ instances match. Specify an instance.";
+    let field = |key| {
+        params
+            .get(key)
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    // Energy can use "version" as the SDK version and "code" as a receipt key.
+    let uses_protocol_fields = matches!(path, "/register" | "/sign");
+    let hints = [
+        field("qua"),
+        field("ver"),
+        uses_protocol_fields.then(|| field("version")).flatten(),
+        uses_protocol_fields.then(|| field("code")).flatten(),
+    ];
+    if hints.iter().any(Option::is_some) {
+        let mut matches = instances.iter().filter(|instance| {
+            let protocol = instance.protocol();
+            hints
+                .iter()
+                .zip([&protocol.qua, &protocol.version, &protocol.version, &protocol.code])
+                .all(|(hint, expected)| hint.is_none_or(|value| value == expected))
+        });
+        let found = matches
+            .next()
+            .ok_or("No QQ instance matches the supplied protocol metadata.")?;
+        return if matches.next().is_some() {
+            Err(AMBIGUOUS)
+        } else {
+            Ok(found)
+        };
+    }
+
+    if let Some(uin) = field("uin").and_then(|value| value.parse().ok()) {
+        let mut owners = instances.iter().filter(|instance| instance.is_registered(uin));
+        if let Some(owner) = owners.next() {
+            return if owners.next().is_some() {
+                Err(AMBIGUOUS)
+            } else {
+                Ok(owner)
+            };
+        }
+    }
+    Ok(&instances[0])
 }
 
 fn server_info(mgr: &SessionManager, engine: &str, registered: usize, active: usize) -> (u16, Vec<u8>) {
@@ -395,7 +570,7 @@ fn server_info(mgr: &SessionManager, engine: &str, registered: usize, active: us
 
 fn route_params(method: &str, path: &str, params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
     match (method, path) {
-        ("GET", "/") => server_info(mgr, "reqsign-rust-unicorn-arm64", mgr.registered_count(), mgr.active_vm_count()),
+        ("GET", "/") => server_info(mgr, UNICORN_ENGINE, mgr.registered_count(), mgr.active_vm_count()),
         ("GET", "/health" | "/ping") => {
             ok_json("ok", json!({"status": "healthy", "rss_kb": read_self_rss_kb()}))
         }

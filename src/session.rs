@@ -197,6 +197,10 @@ impl SessionManager {
         self.registry.lock().unwrap().env_by_uin.len()
     }
 
+    pub(crate) fn is_registered(&self, uin: i64) -> bool {
+        self.registry.lock().unwrap().env_by_uin.contains_key(&uin)
+    }
+
     pub fn active_vm_count(&self) -> usize {
         self.registry
             .lock()

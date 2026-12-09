@@ -10,10 +10,10 @@ mod session;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::config::{EnvData, QSignConfig, QqConfig};
+use crate::config::{EnvData, InstanceConfig, QSignConfig, QqConfig, ServiceConfig, ServiceFile};
 use crate::crypto::hex;
 use crate::qsec::{QSecVm, SharedVmAssets, api};
 use crate::session::SessionManager;
@@ -135,6 +135,7 @@ fn main() -> Result<()> {
     let runtime_dir = QSecVm::resolve_runtime_dir(cli.runtime_dir.as_deref());
     let base_path = cli
         .base_path
+        .clone()
         .unwrap_or_else(|| PathBuf::from(DEFAULT_BASE_PATH));
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     {
@@ -159,52 +160,56 @@ fn main() -> Result<()> {
         }
     }
 
-    let mut service = config::load_service(cli.config.as_deref())?;
+    let ServiceFile {
+        mut service,
+        mut instances,
+    } = ServiceFile::load(cli.config.as_deref())?;
     service.debug |= cli.debug;
     if let Some(port) = cli.port {
         service.server.port = port;
     }
     service.validate()?;
 
-    // Keep APK assets alive for the server and all account workers.
-    let source_apk = cli
-        .apk
-        .map(|path| {
-            path.canonicalize()
-                .with_context(|| format!("Resolve APK {}", path.display()))
-        })
-        .transpose()?;
-    let extracted;
-    let (base_path, qq) = if let Some(source) = &source_apk {
-        extracted = tempfile::Builder::new().prefix("reqsign-apk-").tempdir()?;
-        let qq = apk::extract(
-            source,
-            extracted.path(),
-            cli.qq_config.as_deref(),
-            cli.dtconfig.as_deref(),
-        )?;
-        (extracted.path().to_path_buf(), qq)
-    } else {
-        let profile = base_path.join("qq.toml");
-        let qq = QqConfig::load(cli.qq_config.as_deref().unwrap_or(&profile))?;
-        (base_path, qq)
-    };
-    let cfg = QSignConfig { service, qq };
-    let assets = SharedVmAssets::load(runtime_dir, base_path, source_apk, &cfg)?;
+    if instances.is_empty() || cli.apk.is_some() || cli.base_path.is_some() {
+        instances = vec![InstanceConfig {
+            name: "default".into(),
+            base_path: cli.apk.is_none().then_some(base_path),
+            apk: cli.apk,
+            qq_config: cli.qq_config,
+            dtconfig: cli.dtconfig,
+        }];
+    } else if cli.qq_config.is_some() {
+        bail!("Use qq_config in the instance definition, or specify --apk or --basePath");
+    }
+    if cli.smoke_test && instances.len() != 1 {
+        bail!("Select one set of assets with --apk or --basePath for --smoke-test");
+    }
+    if instances.len() > 1 && service.share_token {
+        println!("Using per-account sessions for multi-version signing");
+        service.share_token = false;
+    }
 
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    {
-        let loader = if let Some(path) = &cli.native_loader {
-            if !path.is_file() {
-                bail!("Native loader {} is not a file", path.display());
-            }
-            Some(std::path::absolute(path)?)
-        } else if cli.backend != Backend::Unicorn {
-            native::find_loader(&assets, &cfg, cli.backend == Backend::Native)?
-        } else {
-            None
-        };
-        if let Some(loader) = loader {
+    // The parent keeps extracted files available to every account worker.
+    let mut extracted_dirs = Vec::new();
+    let mut running = Vec::with_capacity(instances.len());
+    for instance in instances {
+        let (cfg, assets, extracted) = load_instance(&instance, &runtime_dir, service.clone())
+            .with_context(|| format!("Load QQ instance {:?}", instance.name))?;
+        extracted_dirs.extend(extracted);
+
+        println!(
+            "Instance {}: {} (version={} code={} qua={})",
+            instance.name,
+            cfg.qq.protocol.package_name,
+            cfg.qq.protocol.version,
+            cfg.qq.protocol.code,
+            cfg.qq.protocol.qua
+        );
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(loader) =
+            select_native(cli.backend, cli.native_loader.as_deref(), &assets, &cfg)
+                .with_context(|| format!("Select backend for instance {:?}", instance.name))?
+        {
             println!("Backend = native ARM64 ({})", loader.display());
             if cli.smoke_test {
                 native::configure_loader(&loader, &assets.runtime_lib_dir)?;
@@ -214,28 +219,77 @@ fn main() -> Result<()> {
             }
             let mut cfg = cfg;
             cfg.service.share_token = false;
-            return server::native_worker::run_server(SessionManager::new(cfg, assets), loader);
+            running.push(server::Instance::native(
+                instance.name,
+                SessionManager::new(cfg, assets),
+                loader,
+            )?);
+            continue;
         }
+
+        println!("Backend = Unicorn");
+        println!("FEBound sum = {}", assets.febound.checksum());
+        if cli.smoke_test {
+            let start = Instant::now();
+            let vm = QSecVm::new(&assets, sample_env(&cfg))?;
+            return run_smoke_test(&cfg, vm, start);
+        }
+        running.push(server::Instance::unicorn(
+            instance.name,
+            SessionManager::new(cfg, assets),
+        ));
     }
+    server::run_server(&service.server, running)
+}
 
-    println!("Backend = Unicorn");
-    println!("FEBound sum = {}", assets.febound.checksum());
-    println!(
-        "Load Package = {} (version={} code={} qua={})",
-        cfg.qq.protocol.package_name,
-        cfg.qq.protocol.version,
-        cfg.qq.protocol.code,
-        cfg.qq.protocol.qua
-    );
+fn load_instance(
+    instance: &InstanceConfig,
+    runtime_dir: &Path,
+    service: ServiceConfig,
+) -> Result<(QSignConfig, SharedVmAssets, Option<tempfile::TempDir>)> {
+    let (base_path, source_apk, qq, extracted) = if let Some(path) = &instance.apk {
+        let source = path
+            .canonicalize()
+            .with_context(|| format!("Resolve APK {}", path.display()))?;
+        let dir = tempfile::Builder::new().prefix("reqsign-apk-").tempdir()?;
+        let qq = apk::extract(
+            &source,
+            dir.path(),
+            instance.qq_config.as_deref(),
+            instance.dtconfig.as_deref(),
+        )?;
+        (dir.path().to_path_buf(), Some(source), qq, Some(dir))
+    } else {
+        let directory = instance
+            .base_path
+            .as_ref()
+            .context("Missing QQ asset source")?;
+        let profile = directory.join("qq.toml");
+        let qq = QqConfig::load(instance.qq_config.as_deref().unwrap_or(&profile))?;
+        (directory.clone(), None, qq, None)
+    };
+    let cfg = QSignConfig { service, qq };
+    let assets = SharedVmAssets::load(runtime_dir.to_path_buf(), base_path, source_apk, &cfg)?;
+    Ok((cfg, assets, extracted))
+}
 
-    if cli.smoke_test {
-        let start = Instant::now();
-        let vm = QSecVm::new(&assets, sample_env(&cfg))?;
-        return run_smoke_test(&cfg, vm, start);
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+fn select_native(
+    backend: Backend,
+    loader: Option<&Path>,
+    assets: &SharedVmAssets,
+    cfg: &QSignConfig,
+) -> Result<Option<PathBuf>> {
+    if let Some(path) = loader {
+        if !path.is_file() {
+            bail!("Native loader {} is not a file", path.display());
+        }
+        Ok(Some(std::path::absolute(path)?))
+    } else if backend == Backend::Unicorn {
+        Ok(None)
+    } else {
+        native::find_loader(assets, cfg, backend == Backend::Native)
     }
-
-    let mgr = SessionManager::new(cfg, assets);
-    server::run_server(mgr)
 }
 
 fn sample_env(cfg: &QSignConfig) -> EnvData {

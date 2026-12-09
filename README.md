@@ -63,6 +63,26 @@ Direct APK mode extracts the libraries into a temporary directory. The QQ profil
 
 The `en` and `de` tables in `dtconfig.toml` correspond to FEBound modes 1 and 2. Each table has 32 rows, with one permutation of 0–15 per row. Reqsign extracts the DEX defaults by field name and follows the mode passed by `libfekit.so` to the JNI callback. In QQ 9.3.90, `JNI_OnLoad` calls both modes independently on the same 256-byte input and combines their output nibbles into a 512-byte table inside the library. O3 channel establishment can also call mode 1 on its own.
 
+## Multiple QQ versions
+
+Add an `[[instances]]` entry for each QQ build in `config.toml` and start reqsign with `./target/release/reqsign`. Each entry uses either an APK or an extracted directory. Paths are relative to the TOML file. Use `qq_config` for a separate QQ profile and `dtconfig` for an APK table override.
+
+```toml
+[[instances]]
+name = "9.3.90"
+apk = "apks/QQ-9.3.90.apk"
+
+[[instances]]
+name = "9.3.60"
+base_path = "txlib/9.3.60"
+```
+
+Set icqq's signing service URL to `http://127.0.0.1:8080/instances/9.3.90/` for the first instance. Keep the trailing slash so icqq can append endpoint names. Every endpoint is available under this URL, including registration, signing, token requests, and SSO callbacks. HTTP callers can also send the `instance` parameter.
+
+With multiple instances configured, unprefixed requests can select a build by the client fields `ver` and `qua`. The `/register` and `/sign` endpoints also recognize protocol `version` and `code` for routing. A request with no selector follows the UIN's registered instance when there is exactly one, or uses the first configured instance for a new UIN. An ambiguous request requires an explicit instance. Use an instance URL throughout the session when signing for the same UIN on multiple builds.
+
+Instance assets, account registrations, and FEKit state are isolated. Multi-version mode keeps one session per UIN per instance. The backend is selected for each build using the normal automatic detection. `--apk` and `--basePath` select a single session service from the command line.
+
 ## Native ARM64 Linux
 
 On ARM64 Linux, reqsign automatically uses libhybris when a compatible loader is available. Otherwise it starts with Unicorn. Install libhybris with its Android API 23 `mm.so` linker plugin, or place `libhybris-common.so.1` and `mm.so` beside the reqsign executable. [libhybris build guide](https://github.com/libhybris/libhybris/wiki/building)
@@ -84,7 +104,8 @@ The default configuration gives each registered account one FEKit instance. Sign
 | `/` | `GET` | Server info, protocol config, PID, active VMs, uptime, RSS |
 | `/health` | `GET` | Lightweight health & memory check |
 | `/ping` | `GET` | icqq health check |
-| `/ver` | `GET` | Loaded QQ version keyed by Android package name |
+| `/ver` | `GET` | Loaded QQ versions keyed by Android package name. An instance URL reports its own version |
+| `/instances` | `GET` | Instance URLs, QQ profiles, selected backends, and the default instance |
 | `/register` | `GET`, `POST` | Register UIN (`uin`, `android_id`, `guid`, `qimei36`, `key`, optional `qua`/`version`/`code`/`o3did`) |
 | `/destroy` | `GET`, `POST` | Destroy UIN session (`uin`, `key`) |
 | `/sign` | `GET`, `POST` (form/JSON) | Compute `sign`, `extra`, `token`, `o3did`, `requestCallback` (`uin`, `cmd`, `seq`, `buffer`/`src`, optional `qua`/`qimei36`/`android_id`/`guid`) |

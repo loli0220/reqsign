@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
@@ -276,15 +276,66 @@ pub(crate) fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T
     })
 }
 
-pub(crate) fn load_service(path: Option<&Path>) -> Result<ServiceConfig> {
-    if let Some(path) = path {
-        return read_toml(path);
+#[derive(Default, Deserialize)]
+pub(crate) struct ServiceFile {
+    #[serde(flatten)]
+    pub service: ServiceConfig,
+    #[serde(default)]
+    pub instances: Vec<InstanceConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InstanceConfig {
+    pub name: String,
+    pub apk: Option<PathBuf>,
+    pub base_path: Option<PathBuf>,
+    pub qq_config: Option<PathBuf>,
+    pub dtconfig: Option<PathBuf>,
+}
+
+impl ServiceFile {
+    pub(crate) fn load(path: Option<&Path>) -> Result<Self> {
+        let global = Path::new("config.toml");
+        let path = match path {
+            Some(path) => path,
+            None if global.try_exists()? => global,
+            None => return Ok(Self::default()),
+        };
+        let mut file: Self = read_toml(path)?;
+        let base = path.parent().unwrap_or(Path::new(""));
+        let mut names = HashSet::new();
+        for instance in &mut file.instances {
+            let name = &instance.name;
+            if name.is_empty()
+                || matches!(name.as_str(), "." | "..")
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            {
+                bail!("Invalid instance name {name:?} in {}", path.display());
+            }
+            if !names.insert(name) {
+                bail!("Duplicate instance name {name:?} in {}", path.display());
+            }
+            if instance.apk.is_some() == instance.base_path.is_some() {
+                bail!("Instance {name:?} requires exactly one of apk and base_path");
+            }
+            if instance.dtconfig.is_some() && instance.apk.is_none() {
+                bail!("Instance {name:?} requires apk to override dtconfig");
+            }
+            for asset in [
+                &mut instance.apk,
+                &mut instance.base_path,
+                &mut instance.qq_config,
+                &mut instance.dtconfig,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                *asset = base.join(&*asset);
+            }
+        }
+        Ok(file)
     }
-    let global = Path::new("config.toml");
-    if global.try_exists()? {
-        return read_toml(global);
-    }
-    Ok(ServiceConfig::default())
 }
 
 #[derive(Debug, Clone)]
