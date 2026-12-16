@@ -38,7 +38,7 @@ const DEFAULT_BASE_PATH: &str = "txlib/9.3.90";
 enum Backend {
     Auto,
     Native,
-    Unicorn,
+    Dynarmic,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -90,30 +90,14 @@ struct Cli {
     #[arg(long)]
     dtconfig: Option<PathBuf>,
 
-    /// Optional override for the Android runtime directory (libc.so, libm.so, etc.)
-    #[arg(long)]
-    runtime_dir: Option<PathBuf>,
-
-    /// Execution backend (auto prefers native on ARM64 Linux when available)
+    /// Execution backend (auto prefers native on ARM64 Linux for ARM64 Android libraries)
     #[arg(long, value_enum, default_value = "auto")]
     backend: Backend,
 
-    /// Override the native libhybris-common.so path
-    #[arg(long, value_name = "LIBHYBRIS")]
-    native_loader: Option<PathBuf>,
-
-    #[arg(
-        long,
-        hide = true,
-        requires = "native_loader",
-        conflicts_with = "native_probe"
-    )]
+    #[arg(long, hide = true)]
     native_worker: Option<i64>,
 
-    #[arg(long, hide = true, requires = "native_loader")]
-    native_probe: bool,
-
-    #[arg(long, hide = true, requires = "native_loader")]
+    #[arg(long, hide = true, requires = "native_worker")]
     apk_source: Option<PathBuf>,
 
     /// Optional port override (overrides config.toml server.port)
@@ -196,41 +180,19 @@ fn main() -> Result<()> {
         None => {}
     }
 
-    if cli.backend == Backend::Unicorn && cli.native_loader.is_some() {
-        bail!("--native-loader requires --backend=auto or --backend=native");
-    }
     #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
-    if cli.backend == Backend::Native || cli.native_loader.is_some() {
+    if cli.backend == Backend::Native {
         bail!("The native backend requires ARM64 Linux");
     }
 
-    let runtime_dir = QSecVm::resolve_runtime_dir(cli.runtime_dir.as_deref());
     let first_base_path = cli
         .base_paths
         .first()
         .cloned()
         .unwrap_or_else(|| PathBuf::from(DEFAULT_BASE_PATH));
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    {
-        if cli.native_probe {
-            let loader = cli.native_loader.as_deref().unwrap();
-            let cfg: QSignConfig = serde_json::from_reader(std::io::stdin().lock())?;
-            let assets = SharedVmAssets::load(runtime_dir, first_base_path, cli.apk_source, &cfg)?;
-            native::configure_loader(loader, &assets.runtime_lib_dir)?;
-            QSecVm::new_native(loader, &assets, sample_env(&cfg))?;
-            return Ok(());
-        }
-        if let Some(uin) = cli.native_worker {
-            let loader = cli.native_loader.unwrap();
-            native::configure_loader(&loader, &runtime_dir)?;
-            return server::native_worker::run_worker(
-                runtime_dir,
-                first_base_path,
-                cli.apk_source,
-                loader,
-                uin,
-            );
-        }
+    if let Some(uin) = cli.native_worker {
+        return server::native_worker::run_worker(first_base_path, cli.apk_source, uin);
     }
 
     let ServiceFile {
@@ -345,9 +307,7 @@ fn main() -> Result<()> {
         && (!has_cli_assets
             || cli.smoke_test
             || cli.qq_config.is_some()
-            || cli.runtime_dir.is_some()
-            || cli.backend != Backend::Auto
-            || cli.native_loader.is_some());
+            || cli.backend != Backend::Auto);
     if use_default_android {
         instances.push(InstanceConfig {
             name: "default".into(),
@@ -490,26 +450,24 @@ fn main() -> Result<()> {
             .or(instance.base_path.as_ref())
             .map(|p| p.display().to_string())
             .unwrap_or_default();
-        let (cfg, assets, extracted) = load_instance(&instance, &runtime_dir, service.clone())
+        let (cfg, assets, extracted) = load_instance(&instance, service.clone())
             .with_context(|| format!("Load Android QQ instance {:?}", instance.name))?;
         extracted_dirs.extend(extracted);
         let name = registry.unique_name(&instance.name);
 
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-        if let Some(loader) =
-            select_native(cli.backend, cli.native_loader.as_deref(), &assets, &cfg)
-                .with_context(|| format!("Select backend for instance {:?}", name))?
+        if select_native(cli.backend, &assets)
+            .with_context(|| format!("Select backend for instance {:?}", name))?
         {
             if cli.smoke_test {
-                native::configure_loader(&loader, &assets.runtime_lib_dir)?;
                 let start = Instant::now();
-                let vm = QSecVm::new_native(&loader, &assets, sample_env(&cfg))?;
+                let vm = QSecVm::new_native(&assets, sample_env(&cfg))?;
                 return run_smoke_test(&cfg, vm, start);
             }
             let mut cfg = cfg;
             cfg.service.share_token = false;
             let backend =
-                AndroidBackend::native(name, SessionManager::new(cfg, assets), loader, source_label)?;
+                AndroidBackend::native(name, SessionManager::new(cfg, assets), source_label)?;
             print_registered_backend(backend.as_ref());
             registry.register(backend)?;
             continue;
@@ -520,7 +478,7 @@ fn main() -> Result<()> {
             let vm = QSecVm::new(&assets, sample_env(&cfg))?;
             return run_smoke_test(&cfg, vm, start);
         }
-        let backend = AndroidBackend::unicorn(name, SessionManager::new(cfg, assets), source_label);
+        let backend = AndroidBackend::dynarmic(name, SessionManager::new(cfg, assets), source_label);
         print_registered_backend(backend.as_ref());
         registry.register(backend)?;
     }
@@ -682,7 +640,6 @@ fn register_legacy_pc_backend(
 
 fn load_instance(
     instance: &InstanceConfig,
-    runtime_dir: &Path,
     service: ServiceConfig,
 ) -> Result<(QSignConfig, SharedVmAssets, Option<tempfile::TempDir>)> {
     let (base_path, source_apk, qq, extracted) = if let Some(path) = &instance.apk {
@@ -707,35 +664,21 @@ fn load_instance(
         (directory.clone(), None, qq, None)
     };
     let cfg = QSignConfig { service, qq };
-    let assets = SharedVmAssets::load(runtime_dir.to_path_buf(), base_path, source_apk, &cfg)?;
+    let assets = SharedVmAssets::load(base_path, source_apk, &cfg)?;
     Ok((cfg, assets, extracted))
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-fn select_native(
-    backend: Backend,
-    loader: Option<&Path>,
-    assets: &SharedVmAssets,
-    cfg: &QSignConfig,
-) -> Result<Option<PathBuf>> {
+fn select_native(backend: Backend, assets: &SharedVmAssets) -> Result<bool> {
     if assets.abi == emu::elf::ArmAbi::Arm32 {
-        if backend == Backend::Native || loader.is_some() {
+        if backend == Backend::Native {
             bail!(
-                "ARM32 Android libraries use Unicorn. Select --backend=auto or --backend=unicorn."
+                "ARM32 Android libraries use Dynarmic. Select --backend=auto or --backend=dynarmic."
             );
         }
-        return Ok(None);
+        return Ok(false);
     }
-    if let Some(path) = loader {
-        if !path.is_file() {
-            bail!("Native loader {} is not a file", path.display());
-        }
-        Ok(Some(std::path::absolute(path)?))
-    } else if backend == Backend::Unicorn {
-        Ok(None)
-    } else {
-        native::find_loader(assets, cfg, backend == Backend::Native)
-    }
+    Ok(backend != Backend::Dynarmic)
 }
 
 fn sample_env(cfg: &QSignConfig) -> EnvData {
@@ -1006,10 +949,8 @@ mod tests {
             service: config::ServiceConfig::default(),
             qq: apk::extract(&source, assets_dir.path(), None, None).unwrap(),
         };
-        let runtime_dir = QSecVm::resolve_runtime_dir(None);
         let assets =
-            SharedVmAssets::load(runtime_dir, assets_dir.path().into(), Some(source), &cfg)
-                .unwrap();
+            SharedVmAssets::load(assets_dir.path().into(), Some(source), &cfg).unwrap();
         let mut vm = QSecVm::new(&assets, sample_env(&cfg)).unwrap();
         vm.init_fekit().unwrap();
 

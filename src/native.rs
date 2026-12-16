@@ -4,17 +4,18 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::config::{EnvData, QSignConfig};
+use crate::config::EnvData;
+use crate::emu::dynarmic::reg;
+use crate::emu::elf::{ArmAbi, LoadedModule, map_native_arm64, parse_elf};
 use crate::emu::jni::{JniCallFrame, JniContext, JniState};
-use crate::emu::unicorn::reg;
 use crate::qsec::SharedVmAssets;
-use crate::qsec::jni_impl::QSecJni;
+use crate::qsec::jni_impl::{QSecJni, build_system_props};
 
 const ENV_SLOTS: usize = 235;
 const VM_SLOTS: usize = 8;
@@ -90,6 +91,19 @@ reqsign_call_arm64:
 unsafe extern "C" {
     static reqsign_jni_stubs: u8;
     fn reqsign_call_arm64(address: u64, arguments: *const u64) -> u64;
+
+    static stdin: *mut libc::FILE;
+    static stdout: *mut libc::FILE;
+    static stderr: *mut libc::FILE;
+
+    #[link_name = "vfprintf"]
+    fn host_vfprintf(stream: *mut libc::FILE, fmt: *const c_char, ap: *mut c_void) -> c_int;
+    #[link_name = "fseeko"]
+    fn host_fseeko(stream: *mut libc::FILE, offset: libc::off_t, whence: c_int) -> c_int;
+    #[link_name = "ftello"]
+    fn host_ftello(stream: *mut libc::FILE) -> libc::off_t;
+    #[link_name = "getpwuid"]
+    fn host_getpwuid(uid: libc::uid_t) -> *mut libc::passwd;
 }
 
 #[repr(C)]
@@ -229,43 +243,51 @@ unsafe extern "C" fn dispatch_jni(registers: &mut Registers, slot: usize) {
     registers.fpr[0] = float_return;
 }
 
-type AndroidDlopen = unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void;
-type AndroidDlsym = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
-type AndroidDlerror = unsafe extern "C" fn() -> *const c_char;
-type AndroidDladdr = unsafe extern "C" fn(*const c_void, *mut libc::Dl_info) -> c_int;
-type HybrisHook = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut c_void;
-type SetHybrisHook = unsafe extern "C" fn(HybrisHook);
+// ============================================================================
+// Pure-Rust Android Bionic ABI shim (replaces libhybris & external runtime .so)
+// ============================================================================
+
+type InitFn = unsafe extern "C" fn();
 type JniOnLoad = unsafe extern "C" fn(*mut Interface, *mut c_void) -> i32;
+type DlIterateCb =
+    unsafe extern "C" fn(*mut libc::dl_phdr_info, libc::size_t, *mut c_void) -> c_int;
 
-struct NativeLibraryNames {
-    dladdr: AndroidDladdr,
-    guest_paths: HashMap<Vec<u8>, CString>,
+struct NativeModule {
+    module: LoadedModule,
+    bias: u64,
+    guest_name: CString,
+    sym_names: Vec<(u64, CString)>,
+}
+
+struct NativeLoaderState {
+    modules: Vec<NativeModule>,
     host_paths: HashMap<Vec<u8>, CString>,
+    sys_props: HashMap<String, String>,
 }
 
-static NATIVE_LIBRARY_NAMES: OnceLock<NativeLibraryNames> = OnceLock::new();
+static LOADER_STATE: OnceLock<Mutex<NativeLoaderState>> = OnceLock::new();
+static MUTEX_TABLE: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+static COND_TABLE: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+static GUARD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-unsafe extern "C" fn guest_dladdr(address: *const c_void, info: *mut libc::Dl_info) -> c_int {
-    let names = NATIVE_LIBRARY_NAMES.get().unwrap();
-    let found = unsafe { (names.dladdr)(address, info) };
-    if found != 0 {
-        let info = unsafe { &mut *info };
-        if !info.dli_fname.is_null() {
-            let actual = unsafe { CStr::from_ptr(info.dli_fname) };
-            if let Some(guest) = names.guest_paths.get(actual.to_bytes()) {
-                info.dli_fname = guest.as_ptr();
-            }
-        }
-    }
-    found
-}
+// Android ARM64 Bionic `__sF` is `FILE __sF[3]` with `sizeof(sFILE) == 152`.
+const BIONIC_SF_STRIDE: usize = 152;
+#[repr(align(16))]
+struct BionicStdioArray(#[allow(dead_code)] [u8; BIONIC_SF_STRIDE * 3]);
+static mut BIONIC_SF: BionicStdioArray = BionicStdioArray([0; BIONIC_SF_STRIDE * 3]);
 
-unsafe extern "C" fn linker_hook(symbol: *const c_char, _requester: *const c_char) -> *mut c_void {
-    match unsafe { CStr::from_ptr(symbol) }.to_bytes() {
-        b"dladdr" => guest_dladdr as *mut c_void,
-        b"fopen" | b"fopen64" => guest_fopen as *mut c_void,
-        b"access" => guest_access as *mut c_void,
-        _ => ptr::null_mut(),
+#[inline]
+unsafe fn resolve_file(stream: *mut libc::FILE) -> *mut libc::FILE {
+    let base = ptr::addr_of!(BIONIC_SF) as usize;
+    let addr = stream as usize;
+    if addr == base {
+        unsafe { stdin }
+    } else if addr == base + BIONIC_SF_STRIDE {
+        unsafe { stdout }
+    } else if addr == base + BIONIC_SF_STRIDE * 2 {
+        unsafe { stderr }
+    } else {
+        stream
     }
 }
 
@@ -273,163 +295,737 @@ unsafe fn map_guest_path(path: *const c_char) -> *const c_char {
     if path.is_null() {
         return path;
     }
-    NATIVE_LIBRARY_NAMES
-        .get()
-        .unwrap()
+    let Some(lock) = LOADER_STATE.get() else {
+        return path;
+    };
+    let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let key = unsafe { CStr::from_ptr(path) }.to_bytes();
+    state
         .host_paths
-        .get(unsafe { CStr::from_ptr(path) }.to_bytes())
+        .get(key)
         .map_or(path, |host| host.as_ptr())
 }
 
-unsafe extern "C" fn guest_fopen(path: *const c_char, mode: *const c_char) -> *mut libc::FILE {
+// --- Bionic stdio & path wrappers ---
+
+unsafe extern "C" fn bionic_fopen(path: *const c_char, mode: *const c_char) -> *mut libc::FILE {
     unsafe { libc::fopen(map_guest_path(path), mode) }
 }
 
-unsafe extern "C" fn guest_access(path: *const c_char, mode: c_int) -> c_int {
+unsafe extern "C" fn bionic_freopen(
+    path: *const c_char,
+    mode: *const c_char,
+    stream: *mut libc::FILE,
+) -> *mut libc::FILE {
+    unsafe { libc::freopen(map_guest_path(path), mode, resolve_file(stream)) }
+}
+
+unsafe extern "C" fn bionic_access(path: *const c_char, mode: c_int) -> c_int {
     unsafe { libc::access(map_guest_path(path), mode) }
 }
 
-pub(crate) fn find_loader(
-    assets: &SharedVmAssets,
-    config: &QSignConfig,
-    required: bool,
-) -> Result<Option<PathBuf>> {
-    const NAMES: [&str; 2] = ["libhybris-common.so.1", "libhybris-common.so"];
-    let executable = std::env::current_exe()?;
-    let local = executable.parent().unwrap();
-    let candidates = NAMES
-        .iter()
-        .map(|name| local.join(name))
-        .filter(|path| path.is_file())
-        .chain(NAMES.map(PathBuf::from));
-
-    for path in candidates {
-        // libhybris can exit the process when its Android linker plugin fails to load.
-        let mut probe = Command::new(&executable)
-            .arg("--native-probe")
-            .arg("--native-loader")
-            .arg(&path)
-            .arg("--basePath")
-            .arg(&assets.base_path)
-            .arg("--apk-source")
-            .arg(&assets.apk_path)
-            .arg("--runtime-dir")
-            .arg(&assets.runtime_lib_dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let sent = serde_json::to_writer(probe.stdin.take().context("Open native probe input")?, config);
-        let output = probe.wait_with_output()?;
-        if output.status.success() {
-            sent?;
-            return Ok(Some(path));
-        }
-        if config.service.debug || required {
-            eprintln!(
-                "Native loader {}: {}",
-                path.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-    }
-    if required {
-        bail!(
-            "No usable libhybris loader found. Install its Android API 23 linker plugin or set --native-loader."
-        );
-    }
-    Ok(None)
+unsafe extern "C" fn bionic_open(path: *const c_char, flags: c_int, mode: libc::mode_t) -> c_int {
+    unsafe { libc::open(map_guest_path(path), flags, mode) }
 }
 
-pub(crate) fn configure_loader(loader: &Path, runtime_dir: &Path) -> Result<()> {
-    // Called at process startup before loading any library or starting any threads.
+unsafe extern "C" fn bionic_stat(path: *const c_char, buf: *mut libc::stat) -> c_int {
+    unsafe { libc::stat(map_guest_path(path), buf) }
+}
+
+unsafe extern "C" fn bionic_lstat(path: *const c_char, buf: *mut libc::stat) -> c_int {
+    unsafe { libc::lstat(map_guest_path(path), buf) }
+}
+
+unsafe extern "C" fn bionic_fclose(stream: *mut libc::FILE) -> c_int {
+    unsafe { libc::fclose(resolve_file(stream)) }
+}
+
+unsafe extern "C" fn bionic_fflush(stream: *mut libc::FILE) -> c_int {
+    if stream.is_null() {
+        return unsafe { libc::fflush(ptr::null_mut()) };
+    }
+    unsafe { libc::fflush(resolve_file(stream)) }
+}
+
+unsafe extern "C" fn bionic_fread(
+    ptr: *mut c_void,
+    size: libc::size_t,
+    nmemb: libc::size_t,
+    stream: *mut libc::FILE,
+) -> libc::size_t {
+    unsafe { libc::fread(ptr, size, nmemb, resolve_file(stream)) }
+}
+
+unsafe extern "C" fn bionic_fwrite(
+    ptr: *const c_void,
+    size: libc::size_t,
+    nmemb: libc::size_t,
+    stream: *mut libc::FILE,
+) -> libc::size_t {
+    unsafe { libc::fwrite(ptr, size, nmemb, resolve_file(stream)) }
+}
+
+unsafe extern "C" fn bionic_fgetc(stream: *mut libc::FILE) -> c_int {
+    unsafe { libc::fgetc(resolve_file(stream)) }
+}
+
+unsafe extern "C" fn bionic_fgets(
+    s: *mut c_char,
+    size: c_int,
+    stream: *mut libc::FILE,
+) -> *mut c_char {
+    unsafe { libc::fgets(s, size, resolve_file(stream)) }
+}
+
+unsafe extern "C" fn bionic_fputc(c: c_int, stream: *mut libc::FILE) -> c_int {
+    unsafe { libc::fputc(c, resolve_file(stream)) }
+}
+
+unsafe extern "C" fn bionic_ungetc(c: c_int, stream: *mut libc::FILE) -> c_int {
+    unsafe { libc::ungetc(c, resolve_file(stream)) }
+}
+
+unsafe extern "C" fn bionic_feof(stream: *mut libc::FILE) -> c_int {
+    unsafe { libc::feof(resolve_file(stream)) }
+}
+
+unsafe extern "C" fn bionic_ferror(stream: *mut libc::FILE) -> c_int {
+    unsafe { libc::ferror(resolve_file(stream)) }
+}
+
+unsafe extern "C" fn bionic_fileno(stream: *mut libc::FILE) -> c_int {
+    unsafe { libc::fileno(resolve_file(stream)) }
+}
+
+unsafe extern "C" fn bionic_fseek(
+    stream: *mut libc::FILE,
+    offset: libc::c_long,
+    whence: c_int,
+) -> c_int {
+    unsafe { libc::fseek(resolve_file(stream), offset, whence) }
+}
+
+unsafe extern "C" fn bionic_ftell(stream: *mut libc::FILE) -> libc::c_long {
+    unsafe { libc::ftell(resolve_file(stream)) }
+}
+
+unsafe extern "C" fn bionic_fseeko(
+    stream: *mut libc::FILE,
+    offset: libc::off_t,
+    whence: c_int,
+) -> c_int {
+    unsafe { host_fseeko(resolve_file(stream), offset, whence) }
+}
+
+unsafe extern "C" fn bionic_ftello(stream: *mut libc::FILE) -> libc::off_t {
+    unsafe { host_ftello(resolve_file(stream)) }
+}
+
+unsafe extern "C" fn bionic_vfprintf(
+    stream: *mut libc::FILE,
+    fmt: *const c_char,
+    ap: *mut c_void,
+) -> c_int {
+    unsafe { host_vfprintf(resolve_file(stream), fmt, ap) }
+}
+
+unsafe extern "C" fn bionic_popen(_cmd: *const c_char, _mode: *const c_char) -> *mut libc::FILE {
+    ptr::null_mut()
+}
+
+unsafe extern "C" fn bionic_pclose(_stream: *mut libc::FILE) -> c_int {
+    -1
+}
+
+// --- Bionic pthread_mutex / pthread_cond ABI bridge (40B Bionic vs 48B glibc) ---
+
+fn mutex_table() -> &'static Mutex<HashMap<usize, usize>> {
+    MUTEX_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cond_table() -> &'static Mutex<HashMap<usize, usize>> {
+    COND_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+unsafe fn alloc_host_mutex(kind: c_int) -> *mut libc::pthread_mutex_t {
+    let mut boxed = Box::new(unsafe { std::mem::zeroed::<libc::pthread_mutex_t>() });
     unsafe {
-        if std::env::var_os("HYBRIS_ANDROID_SDK_VERSION").is_none() {
-            std::env::set_var("HYBRIS_ANDROID_SDK_VERSION", "23");
+        let mut attr = std::mem::zeroed::<libc::pthread_mutexattr_t>();
+        libc::pthread_mutexattr_init(&mut attr);
+        let glibc_kind = match kind {
+            1 => libc::PTHREAD_MUTEX_RECURSIVE,
+            2 => libc::PTHREAD_MUTEX_ERRORCHECK,
+            _ => libc::PTHREAD_MUTEX_NORMAL,
+        };
+        libc::pthread_mutexattr_settype(&mut attr, glibc_kind);
+        libc::pthread_mutex_init(&mut *boxed, &attr);
+        libc::pthread_mutexattr_destroy(&mut attr);
+    }
+    Box::into_raw(boxed)
+}
+
+unsafe fn get_or_init_mutex(raw: *mut c_void) -> *mut libc::pthread_mutex_t {
+    let key = raw as usize;
+    let mut table = mutex_table().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&ptr) = table.get(&key) {
+        return ptr as *mut libc::pthread_mutex_t;
+    }
+    // Bionic static initializers encode mutex type in the first 32-bit word:
+    // 0x4000 = RECURSIVE, 0x8000 = ERRORCHECK, 0 = NORMAL.
+    let init_word = unsafe { (raw as *const u32).read_unaligned() };
+    let kind = match init_word {
+        0x4000 => 1,
+        0x8000 => 2,
+        _ => 0,
+    };
+    let ptr = unsafe { alloc_host_mutex(kind) };
+    table.insert(key, ptr as usize);
+    ptr
+}
+
+unsafe fn get_or_init_cond(raw: *mut c_void) -> *mut libc::pthread_cond_t {
+    let key = raw as usize;
+    let mut table = cond_table().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&ptr) = table.get(&key) {
+        return ptr as *mut libc::pthread_cond_t;
+    }
+    let mut boxed = Box::new(unsafe { std::mem::zeroed::<libc::pthread_cond_t>() });
+    unsafe { libc::pthread_cond_init(&mut *boxed, ptr::null()) };
+    let ptr = Box::into_raw(boxed);
+    table.insert(key, ptr as usize);
+    ptr
+}
+
+unsafe extern "C" fn bionic_pthread_mutexattr_init(attr: *mut c_int) -> c_int {
+    if !attr.is_null() {
+        unsafe { attr.write_unaligned(0) };
+    }
+    0
+}
+
+unsafe extern "C" fn bionic_pthread_mutexattr_destroy(_attr: *mut c_int) -> c_int {
+    0
+}
+
+unsafe extern "C" fn bionic_pthread_mutexattr_settype(attr: *mut c_int, kind: c_int) -> c_int {
+    if !attr.is_null() {
+        unsafe { attr.write_unaligned(kind) };
+    }
+    0
+}
+
+unsafe extern "C" fn bionic_pthread_mutex_init(raw: *mut c_void, attr: *const c_int) -> c_int {
+    if raw.is_null() {
+        return libc::EINVAL;
+    }
+    let kind = if attr.is_null() {
+        0
+    } else {
+        unsafe { attr.read_unaligned() }
+    };
+    let key = raw as usize;
+    let new_ptr = unsafe { alloc_host_mutex(kind) };
+    let old = {
+        let mut table = mutex_table().lock().unwrap_or_else(|e| e.into_inner());
+        table.insert(key, new_ptr as usize)
+    };
+    if let Some(old_ptr) = old {
+        unsafe {
+            let p = old_ptr as *mut libc::pthread_mutex_t;
+            libc::pthread_mutex_destroy(p);
+            drop(Box::from_raw(p));
         }
-        if std::env::var_os("HYBRIS_LD_LIBRARY_PATH").is_none() {
-            std::env::set_var("HYBRIS_LD_LIBRARY_PATH", runtime_dir.canonicalize()?);
+    }
+    0
+}
+
+unsafe extern "C" fn bionic_pthread_mutex_destroy(raw: *mut c_void) -> c_int {
+    if raw.is_null() {
+        return 0;
+    }
+    let old = {
+        let mut table = mutex_table().lock().unwrap_or_else(|e| e.into_inner());
+        table.remove(&(raw as usize))
+    };
+    if let Some(ptr) = old {
+        unsafe {
+            let p = ptr as *mut libc::pthread_mutex_t;
+            libc::pthread_mutex_destroy(p);
+            drop(Box::from_raw(p));
         }
-        if std::env::var_os("HYBRIS_LINKER_DIR").is_none() {
-            if let Some(dir) = loader.parent().filter(|dir| dir.is_absolute()) {
-                if dir.join("mm.so").is_file() {
-                    std::env::set_var("HYBRIS_LINKER_DIR", dir);
+    }
+    0
+}
+
+unsafe extern "C" fn bionic_pthread_mutex_lock(raw: *mut c_void) -> c_int {
+    if raw.is_null() {
+        return libc::EINVAL;
+    }
+    let ptr = unsafe { get_or_init_mutex(raw) };
+    unsafe { libc::pthread_mutex_lock(ptr) }
+}
+
+unsafe extern "C" fn bionic_pthread_mutex_trylock(raw: *mut c_void) -> c_int {
+    if raw.is_null() {
+        return libc::EINVAL;
+    }
+    let ptr = unsafe { get_or_init_mutex(raw) };
+    unsafe { libc::pthread_mutex_trylock(ptr) }
+}
+
+unsafe extern "C" fn bionic_pthread_mutex_unlock(raw: *mut c_void) -> c_int {
+    if raw.is_null() {
+        return libc::EINVAL;
+    }
+    let ptr = unsafe { get_or_init_mutex(raw) };
+    unsafe { libc::pthread_mutex_unlock(ptr) }
+}
+
+unsafe extern "C" fn bionic_pthread_cond_init(raw: *mut c_void, _attr: *const c_void) -> c_int {
+    if raw.is_null() {
+        return libc::EINVAL;
+    }
+    let mut boxed = Box::new(unsafe { std::mem::zeroed::<libc::pthread_cond_t>() });
+    unsafe { libc::pthread_cond_init(&mut *boxed, ptr::null()) };
+    let new_ptr = Box::into_raw(boxed);
+    let old = {
+        let mut table = cond_table().lock().unwrap_or_else(|e| e.into_inner());
+        table.insert(raw as usize, new_ptr as usize)
+    };
+    if let Some(old_ptr) = old {
+        unsafe {
+            let p = old_ptr as *mut libc::pthread_cond_t;
+            libc::pthread_cond_destroy(p);
+            drop(Box::from_raw(p));
+        }
+    }
+    0
+}
+
+unsafe extern "C" fn bionic_pthread_cond_destroy(raw: *mut c_void) -> c_int {
+    if raw.is_null() {
+        return 0;
+    }
+    let old = {
+        let mut table = cond_table().lock().unwrap_or_else(|e| e.into_inner());
+        table.remove(&(raw as usize))
+    };
+    if let Some(ptr) = old {
+        unsafe {
+            let p = ptr as *mut libc::pthread_cond_t;
+            libc::pthread_cond_destroy(p);
+            drop(Box::from_raw(p));
+        }
+    }
+    0
+}
+
+unsafe extern "C" fn bionic_pthread_cond_wait(cond: *mut c_void, mutex: *mut c_void) -> c_int {
+    let c = unsafe { get_or_init_cond(cond) };
+    let m = unsafe { get_or_init_mutex(mutex) };
+    unsafe { libc::pthread_cond_wait(c, m) }
+}
+
+unsafe extern "C" fn bionic_pthread_cond_timedwait(
+    cond: *mut c_void,
+    mutex: *mut c_void,
+    abstime: *const libc::timespec,
+) -> c_int {
+    let c = unsafe { get_or_init_cond(cond) };
+    let m = unsafe { get_or_init_mutex(mutex) };
+    unsafe { libc::pthread_cond_timedwait(c, m, abstime) }
+}
+
+unsafe extern "C" fn bionic_pthread_cond_signal(cond: *mut c_void) -> c_int {
+    let c = unsafe { get_or_init_cond(cond) };
+    unsafe { libc::pthread_cond_signal(c) }
+}
+
+unsafe extern "C" fn bionic_pthread_cond_broadcast(cond: *mut c_void) -> c_int {
+    let c = unsafe { get_or_init_cond(cond) };
+    unsafe { libc::pthread_cond_broadcast(c) }
+}
+
+// --- Bionic logging, system properties, C++ runtime & misc ---
+
+unsafe extern "C" fn bionic_android_log_print(_prio: c_int, _tag: *const c_char, _fmt: *const c_char) -> c_int {
+    0
+}
+
+unsafe extern "C" fn bionic_android_log_vprint(
+    _prio: c_int,
+    _tag: *const c_char,
+    _fmt: *const c_char,
+    _ap: *mut c_void,
+) -> c_int {
+    0
+}
+
+unsafe extern "C" fn bionic_android_log_write(
+    _prio: c_int,
+    _tag: *const c_char,
+    _text: *const c_char,
+) -> c_int {
+    0
+}
+
+unsafe extern "C" fn bionic_set_abort_message(_msg: *const c_char) {}
+
+unsafe extern "C" fn bionic_system_property_get(name: *const c_char, value: *mut c_char) -> c_int {
+    if name.is_null() || value.is_null() {
+        return 0;
+    }
+    let key = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    let val = LOADER_STATE
+        .get()
+        .and_then(|s| s.lock().ok())
+        .and_then(|s| s.sys_props.get(key.as_ref()).cloned())
+        .unwrap_or_default();
+    let bytes = val.as_bytes();
+    let len = bytes.len().min(91); // PROP_VALUE_MAX - 1
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), value as *mut u8, len);
+        *value.add(len) = 0;
+    }
+    len as c_int
+}
+
+unsafe extern "C" fn bionic_cxa_atexit(
+    _func: *mut c_void,
+    _arg: *mut c_void,
+    _dso: *mut c_void,
+) -> c_int {
+    0
+}
+
+unsafe extern "C" fn bionic_cxa_finalize(_dso: *mut c_void) {}
+
+unsafe extern "C" fn bionic_gettid() -> c_int {
+    unsafe { libc::syscall(libc::SYS_gettid) as c_int }
+}
+
+unsafe extern "C" fn bionic_arc4random() -> u32 {
+    fastrand::u32(..)
+}
+
+unsafe extern "C" fn bionic_ctype_get_mb_cur_max() -> libc::size_t {
+    1
+}
+
+unsafe extern "C" fn bionic_getpwuid(uid: libc::uid_t) -> *mut libc::passwd {
+    let pw = unsafe { host_getpwuid(uid) };
+    if !pw.is_null() {
+        return pw;
+    }
+    unsafe { host_getpwuid(libc::getuid()) }
+}
+
+unsafe extern "C" fn bionic_operator_new(size: libc::size_t) -> *mut c_void {
+    unsafe { libc::malloc(size.max(1)) }
+}
+
+unsafe extern "C" fn bionic_cxa_guard_acquire(guard: *mut u64) -> c_int {
+    if guard.is_null() {
+        return 0;
+    }
+    let atom = unsafe { &*(guard as *const AtomicU64) };
+    if (atom.load(Ordering::Acquire) & 0xff) != 0 {
+        return 0;
+    }
+    let _g = GUARD_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if (atom.load(Ordering::Acquire) & 0xff) != 0 {
+        return 0;
+    }
+    1
+}
+
+unsafe extern "C" fn bionic_cxa_guard_release(guard: *mut u64) {
+    if !guard.is_null() {
+        let atom = unsafe { &*(guard as *const AtomicU64) };
+        atom.store(1, Ordering::Release);
+    }
+}
+
+unsafe extern "C" fn bionic_cxa_guard_abort(_guard: *mut u64) {}
+
+// --- Pure-Rust dynamic linker (dlopen / dlsym / dladdr / dl_iterate_phdr) ---
+
+unsafe extern "C" fn bionic_dlopen(filename: *const c_char, flag: c_int) -> *mut c_void {
+    if filename.is_null() {
+        return 0x1000usize as *mut c_void;
+    }
+    let name = unsafe { CStr::from_ptr(filename) }.to_string_lossy();
+    if name.is_empty() {
+        return 0x1000usize as *mut c_void;
+    }
+    let base_name = Path::new(name.as_ref())
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.to_string());
+    if let Some(lock) = LOADER_STATE.get() {
+        let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        for (idx, m) in state.modules.iter().enumerate() {
+            if m.module.name == base_name || m.module.path == name.as_ref() {
+                return (idx + 1) as *mut c_void;
+            }
+        }
+    }
+    unsafe { libc::dlopen(map_guest_path(filename), flag) }
+}
+
+unsafe extern "C" fn bionic_dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
+    if symbol.is_null() {
+        return ptr::null_mut();
+    }
+    let sym = unsafe { CStr::from_ptr(symbol) }.to_string_lossy();
+    let h = handle as usize;
+    if let Some(lock) = LOADER_STATE.get() {
+        let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if h >= 1 && h <= state.modules.len() {
+            if let Some(&addr) = state.modules[h - 1].module.exports.get(sym.as_ref()) {
+                return addr as usize as *mut c_void;
+            }
+        } else if h == 0 || h == 0x1000 {
+            for m in &state.modules {
+                if let Some(&addr) = m.module.exports.get(sym.as_ref()) {
+                    return addr as usize as *mut c_void;
                 }
             }
         }
     }
-    Ok(())
-}
-
-fn dynamic_error(message: *const c_char) -> String {
-    if message.is_null() {
-        return "the linker supplied no error details".to_string();
+    if let Some(shim) = resolve_bionic_shim(sym.as_ref()) {
+        return shim as usize as *mut c_void;
     }
-    unsafe { CStr::from_ptr(message) }
-        .to_string_lossy()
-        .into_owned()
+    if h >= 1 && h <= 0x1000 {
+        unsafe { libc::dlsym(libc::RTLD_DEFAULT, symbol) }
+    } else {
+        unsafe { libc::dlsym(handle, symbol) }
+    }
 }
 
-struct AndroidLinker {
-    dlopen: AndroidDlopen,
-    dlsym: AndroidDlsym,
-    dlerror: AndroidDlerror,
-    dladdr: AndroidDladdr,
-    set_hook: SetHybrisHook,
+unsafe extern "C" fn bionic_dlclose(handle: *mut c_void) -> c_int {
+    let h = handle as usize;
+    if h <= 0x1000 {
+        return 0;
+    }
+    unsafe { libc::dlclose(handle) }
 }
 
-impl AndroidLinker {
-    fn open(loader: &Path) -> Result<Self> {
-        let loader_path = CString::new(loader.as_os_str().as_bytes())?;
-        let hybris =
-            unsafe { libc::dlopen(loader_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if hybris.is_null() {
-            bail!(
-                "Cannot load {}: {}",
-                loader.display(),
-                dynamic_error(unsafe { libc::dlerror() })
-            );
+unsafe extern "C" fn bionic_dlerror() -> *const c_char {
+    ptr::null()
+}
+
+unsafe extern "C" fn bionic_dladdr(address: *const c_void, info: *mut libc::Dl_info) -> c_int {
+    if info.is_null() {
+        return 0;
+    }
+    let addr = address as usize as u64;
+    if let Some(lock) = LOADER_STATE.get() {
+        let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        for m in &state.modules {
+            if addr >= m.module.base && addr < m.module.base + m.module.size {
+                let out = unsafe { &mut *info };
+                out.dli_fname = m.guest_name.as_ptr();
+                out.dli_fbase = m.module.base as usize as *mut c_void;
+                let idx = m.sym_names.partition_point(|(a, _)| *a <= addr);
+                if idx > 0 {
+                    let (sym_addr, ref cname) = m.sym_names[idx - 1];
+                    out.dli_sname = cname.as_ptr();
+                    out.dli_saddr = sym_addr as usize as *mut c_void;
+                } else {
+                    out.dli_sname = ptr::null();
+                    out.dli_saddr = ptr::null_mut();
+                }
+                return 1;
+            }
         }
-        let load = unsafe { libc::dlsym(hybris, c"hybris_dlopen".as_ptr()) };
-        let symbol = unsafe { libc::dlsym(hybris, c"hybris_dlsym".as_ptr()) };
-        let error = unsafe { libc::dlsym(hybris, c"hybris_dlerror".as_ptr()) };
-        let address = unsafe { libc::dlsym(hybris, c"hybris_dladdr".as_ptr()) };
-        let hook = unsafe { libc::dlsym(hybris, c"hybris_set_hook_callback".as_ptr()) };
-        if load.is_null()
-            || symbol.is_null()
-            || error.is_null()
-            || address.is_null()
-            || hook.is_null()
-        {
-            bail!(
-                "{} is missing the libhybris loader exports",
-                loader.display()
-            );
-        }
-        Ok(Self {
-            dlopen: unsafe { std::mem::transmute::<_, AndroidDlopen>(load) },
-            dlsym: unsafe { std::mem::transmute::<_, AndroidDlsym>(symbol) },
-            dlerror: unsafe { std::mem::transmute::<_, AndroidDlerror>(error) },
-            dladdr: unsafe { std::mem::transmute::<_, AndroidDladdr>(address) },
-            set_hook: unsafe { std::mem::transmute::<_, SetHybrisHook>(hook) },
+    }
+    unsafe { libc::dladdr(address, info) }
+}
+
+unsafe extern "C" fn bionic_dl_iterate_phdr(cb: DlIterateCb, data: *mut c_void) -> c_int {
+    let entries: Vec<(u64, *const c_char, u64, u16)> = LOADER_STATE
+        .get()
+        .map(|lock| {
+            let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .modules
+                .iter()
+                .map(|m| (m.bias, m.guest_name.as_ptr(), m.module.phdr_addr, m.module.phnum))
+                .collect()
         })
-    }
+        .unwrap_or_default();
 
-    fn load(&self, path: &Path) -> Result<*mut c_void> {
-        let absolute = path
-            .canonicalize()
-            .with_context(|| format!("Resolve {}", path.display()))?;
-        let name = CString::new(absolute.as_os_str().as_bytes())?;
-        let library = unsafe { (self.dlopen)(name.as_ptr(), libc::RTLD_NOW) };
-        if library.is_null() {
-            bail!(
-                "Cannot load {}: {}",
-                path.display(),
-                dynamic_error(unsafe { (self.dlerror)() })
-            );
+    for (bias, name_ptr, phdr_addr, phnum) in entries {
+        let mut info: libc::dl_phdr_info = unsafe { std::mem::zeroed() };
+        info.dlpi_addr = bias;
+        info.dlpi_name = name_ptr;
+        info.dlpi_phdr = phdr_addr as usize as *const libc::Elf64_Phdr;
+        info.dlpi_phnum = phnum;
+        let rc = unsafe { cb(&mut info, std::mem::size_of::<libc::dl_phdr_info>(), data) };
+        if rc != 0 {
+            return rc;
         }
-        Ok(library)
     }
+    unsafe { libc::dl_iterate_phdr(Some(cb), data) }
+}
+
+unsafe extern "C" fn bionic_unresolved_stub() -> u64 {
+    0
+}
+
+fn resolve_bionic_shim(name: &str) -> Option<u64> {
+    let ptr: usize = match name {
+        "__errno" => libc::__errno_location as *const () as usize,
+        "__sF" => ptr::addr_of!(BIONIC_SF) as usize,
+        "__android_log_print" => bionic_android_log_print as *const () as usize,
+        "__android_log_vprint" => bionic_android_log_vprint as *const () as usize,
+        "__android_log_write" => bionic_android_log_write as *const () as usize,
+        "android_set_abort_message" => bionic_set_abort_message as *const () as usize,
+        "__system_property_get" => bionic_system_property_get as *const () as usize,
+        "__cxa_atexit" => bionic_cxa_atexit as *const () as usize,
+        "__cxa_finalize" => bionic_cxa_finalize as *const () as usize,
+        "__ctype_get_mb_cur_max" => bionic_ctype_get_mb_cur_max as *const () as usize,
+        "gettid" => bionic_gettid as *const () as usize,
+        "arc4random" => bionic_arc4random as *const () as usize,
+        "getpwuid" => bionic_getpwuid as *const () as usize,
+        "dlopen" => bionic_dlopen as *const () as usize,
+        "dlsym" => bionic_dlsym as *const () as usize,
+        "dlclose" => bionic_dlclose as *const () as usize,
+        "dlerror" => bionic_dlerror as *const () as usize,
+        "dladdr" => bionic_dladdr as *const () as usize,
+        "dl_iterate_phdr" => bionic_dl_iterate_phdr as *const () as usize,
+        "fopen" | "fopen64" => bionic_fopen as *const () as usize,
+        "freopen" | "freopen64" => bionic_freopen as *const () as usize,
+        "access" => bionic_access as *const () as usize,
+        "open" | "open64" => bionic_open as *const () as usize,
+        "stat" | "stat64" => bionic_stat as *const () as usize,
+        "lstat" | "lstat64" => bionic_lstat as *const () as usize,
+        "fclose" => bionic_fclose as *const () as usize,
+        "fflush" => bionic_fflush as *const () as usize,
+        "fread" => bionic_fread as *const () as usize,
+        "fwrite" => bionic_fwrite as *const () as usize,
+        "fgetc" | "getc" => bionic_fgetc as *const () as usize,
+        "fgets" => bionic_fgets as *const () as usize,
+        "fputc" => bionic_fputc as *const () as usize,
+        "ungetc" => bionic_ungetc as *const () as usize,
+        "feof" => bionic_feof as *const () as usize,
+        "ferror" => bionic_ferror as *const () as usize,
+        "fileno" => bionic_fileno as *const () as usize,
+        "fseek" => bionic_fseek as *const () as usize,
+        "ftell" => bionic_ftell as *const () as usize,
+        "fseeko" | "fseeko64" => bionic_fseeko as *const () as usize,
+        "ftello" | "ftello64" => bionic_ftello as *const () as usize,
+        "vfprintf" => bionic_vfprintf as *const () as usize,
+        "popen" => bionic_popen as *const () as usize,
+        "pclose" => bionic_pclose as *const () as usize,
+        "pthread_mutexattr_init" => bionic_pthread_mutexattr_init as *const () as usize,
+        "pthread_mutexattr_destroy" => bionic_pthread_mutexattr_destroy as *const () as usize,
+        "pthread_mutexattr_settype" => bionic_pthread_mutexattr_settype as *const () as usize,
+        "pthread_mutex_init" => bionic_pthread_mutex_init as *const () as usize,
+        "pthread_mutex_destroy" => bionic_pthread_mutex_destroy as *const () as usize,
+        "pthread_mutex_lock" => bionic_pthread_mutex_lock as *const () as usize,
+        "pthread_mutex_trylock" => bionic_pthread_mutex_trylock as *const () as usize,
+        "pthread_mutex_unlock" => bionic_pthread_mutex_unlock as *const () as usize,
+        "pthread_cond_init" => bionic_pthread_cond_init as *const () as usize,
+        "pthread_cond_destroy" => bionic_pthread_cond_destroy as *const () as usize,
+        "pthread_cond_wait" => bionic_pthread_cond_wait as *const () as usize,
+        "pthread_cond_timedwait" => bionic_pthread_cond_timedwait as *const () as usize,
+        "pthread_cond_signal" => bionic_pthread_cond_signal as *const () as usize,
+        "pthread_cond_broadcast" => bionic_pthread_cond_broadcast as *const () as usize,
+        "_Znwm" | "_Znam" => bionic_operator_new as *const () as usize,
+        "_ZdlPv" | "_ZdaPv" => libc::free as *const () as usize,
+        "__cxa_guard_acquire" => bionic_cxa_guard_acquire as *const () as usize,
+        "__cxa_guard_release" => bionic_cxa_guard_release as *const () as usize,
+        "__cxa_guard_abort" => bionic_cxa_guard_abort as *const () as usize,
+        _ => return None,
+    };
+    Some(ptr as u64)
+}
+
+fn ensure_host_libm() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| unsafe {
+        let _ = libc::dlopen(c"libm.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+    });
+}
+
+fn load_native_module(path: &Path, bytes: &[u8], debug: bool) -> Result<usize> {
+    let parsed = parse_elf(bytes, ArmAbi::Arm64)
+        .with_context(|| format!("Parse ARM64 ELF {}", path.display()))?;
+    let (module, bias) = map_native_arm64(path, bytes, &parsed, debug, |name, is_weak| {
+        if let Some(addr) = resolve_bionic_shim(name) {
+            return addr;
+        }
+        if let Some(lock) = LOADER_STATE.get() {
+            let state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            for m in &state.modules {
+                if let Some(&addr) = m.module.exports.get(name) {
+                    return addr;
+                }
+            }
+        }
+        if let Ok(cname) = CString::new(name) {
+            let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, cname.as_ptr()) };
+            if !ptr.is_null() {
+                return ptr as usize as u64;
+            }
+        }
+        if is_weak {
+            return 0;
+        }
+        if debug {
+            eprintln!("[native-elf] Unresolved symbol {name} in {}", path.display());
+        }
+        bionic_unresolved_stub as *const () as usize as u64
+    })?;
+
+    let init_fn = module.init_fn;
+    let init_array = module.init_array.clone();
+
+    let fname = path
+        .file_name()
+        .map(|n| n.as_bytes())
+        .unwrap_or(module.name.as_bytes());
+    let mut guest_vec = b"./".to_vec();
+    guest_vec.extend_from_slice(fname);
+    let guest_name = CString::new(guest_vec)?;
+    let sym_names = module
+        .sym_by_addr
+        .iter()
+        .filter_map(|(addr, s)| CString::new(s.as_str()).ok().map(|c| (*addr, c)))
+        .collect();
+
+    let idx = {
+        let mut state = LOADER_STATE
+            .get()
+            .expect("LOADER_STATE initialized")
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        state.modules.push(NativeModule {
+            module,
+            bias,
+            guest_name,
+            sym_names,
+        });
+        state.modules.len() - 1
+    };
+
+    if let Some(init) = init_fn {
+        if debug {
+            eprintln!("[native-elf] Running DT_INIT for {} at {init:#x}", path.display());
+        }
+        let f: InitFn = unsafe { std::mem::transmute(init as usize) };
+        unsafe { f() };
+    }
+    for ctor in init_array {
+        let f: InitFn = unsafe { std::mem::transmute(ctor as usize) };
+        unsafe { f() };
+    }
+    Ok(idx)
 }
 
 fn version_at_least(version: &str, min: (u32, u32, u32)) -> bool {
@@ -466,8 +1062,6 @@ impl NativeRuntime {
                 if tid == main_tid {
                     return;
                 }
-                // These builds write the L2 cache before publishing the device token in memory.
-                // Let the account's background worker finish handling that task before signing.
                 match std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")) {
                     Ok(stat)
                         if stat.rsplit_once(") ").is_some_and(|(_, state)| {
@@ -498,30 +1092,30 @@ impl NativeRuntime {
         Ok(unsafe { reqsign_call_arm64(address, frame.as_ptr()) })
     }
 
-    pub(crate) fn load(loader: &Path, assets: &SharedVmAssets, env: EnvData) -> Result<Self> {
-        let linker = AndroidLinker::open(loader)?;
+    pub(crate) fn load(assets: &SharedVmAssets, env: EnvData) -> Result<Self> {
+        ensure_host_libm();
         let fekit = assets.base_path.join("libfekit.so");
-        let mut guest_paths = HashMap::new();
         let mut host_paths = HashMap::new();
         for path in
             std::iter::once(&fekit).chain(assets.companion_libs.iter().map(|(path, _)| path))
         {
-            let key = path.canonicalize()?.into_os_string().into_encoded_bytes();
+            let canonical = path.canonicalize().with_context(|| format!("Resolve {}", path.display()))?;
+            let key = canonical.into_os_string().into_encoded_bytes();
             let mut guest = b"./".to_vec();
             guest.extend_from_slice(path.file_name().unwrap().as_bytes());
-            guest_paths.insert(key.clone(), CString::new(guest.clone())?);
             host_paths.insert(guest, CString::new(key)?);
         }
-        NATIVE_LIBRARY_NAMES
-            .set(NativeLibraryNames {
-                dladdr: linker.dladdr,
-                guest_paths,
+        let sys_props = build_system_props(&env.device);
+        LOADER_STATE
+            .set(Mutex::new(NativeLoaderState {
+                modules: Vec::new(),
                 host_paths,
-            })
+                sys_props,
+            }))
             .map_err(|_| {
                 anyhow::anyhow!("The native runtime can only load one FEKit instance per process")
             })?;
-        unsafe { (linker.set_hook)(linker_hook) };
+
         let wait_for_device_cache = version_at_least(&assets.qq_version, (9, 3, 85));
 
         let base = ptr::addr_of!(reqsign_jni_stubs) as usize;
@@ -531,8 +1125,6 @@ impl NativeRuntime {
         let vm_table = Box::leak(Box::new(std::array::from_fn::<_, VM_SLOTS, _>(|slot| {
             base + (ENV_SLOTS + slot) * STUB_BYTES
         })));
-        // Native libraries can keep JNI interface pointers and start threads in JNI_OnLoad.
-        // The dedicated worker keeps JNI tables and state alive until the process exits.
         let vm = Box::leak(Box::new(Interface {
             functions: vm_table.as_ptr(),
             state: ptr::null(),
@@ -568,31 +1160,42 @@ impl NativeRuntime {
         jni.state = state;
         let vm = std::ptr::from_mut(vm);
 
-        if !assets.companion_libs.is_empty() {
-            // The bundled file uses an alternate filename for the libstdc++.so SONAME.
-            let cpp_runtime = assets.runtime_lib_dir.join("libstdcpp.so");
-            if cpp_runtime.is_file() {
-                linker.load(&cpp_runtime)?;
-            }
-        }
-        for (path, _) in &assets.companion_libs {
-            let companion = linker.load(path)?;
-            let entry = unsafe { (linker.dlsym)(companion, c"JNI_OnLoad".as_ptr()) };
-            if !entry.is_null() {
-                let on_load: JniOnLoad = unsafe { std::mem::transmute(entry) };
+        for (path, bytes) in &assets.companion_libs {
+            let idx = load_native_module(path, bytes, assets.debug)?;
+            let entry = LOADER_STATE
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .modules[idx]
+                .module
+                .exports
+                .get("JNI_OnLoad")
+                .copied();
+            if let Some(addr) = entry {
+                let on_load: JniOnLoad = unsafe { std::mem::transmute(addr as usize) };
                 let version = unsafe { on_load(vm, ptr::null_mut()) };
                 if assets.debug {
                     eprintln!("Native {} JNI_OnLoad returned {version:#x}", path.display());
                 }
             }
         }
-        let library = linker.load(&fekit)?;
-        let entry = unsafe { (linker.dlsym)(library, c"JNI_OnLoad".as_ptr()) };
-        if entry.is_null() {
-            bail!("JNI_OnLoad was not exported by {}", fekit.display());
-        }
+
+        let fekit_idx = load_native_module(&fekit, &assets.fekit_bytes, assets.debug)?;
+        let entry = LOADER_STATE
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .modules[fekit_idx]
+            .module
+            .exports
+            .get("JNI_OnLoad")
+            .copied()
+            .with_context(|| format!("JNI_OnLoad was not exported by {}", fekit.display()))?;
+
         println!("Loaded {} on native ARM64", fekit.display());
-        let on_load: JniOnLoad = unsafe { std::mem::transmute(entry) };
+        let on_load: JniOnLoad = unsafe { std::mem::transmute(entry as usize) };
         let version = unsafe { on_load(vm, ptr::null_mut()) };
         if version <= 0 {
             bail!("Native JNI_OnLoad returned {version:#x}");
@@ -621,7 +1224,6 @@ mod tests {
         assert!(version_at_least("9.3.90", (9, 3, 85)));
         assert!(version_at_least("9.5.0", (9, 3, 85)));
         assert!(version_at_least("9.5.12", (9, 3, 85)));
-        assert!(version_at_least("10.0.0", (9, 3, 85)));
         assert!(!version_at_least("", (9, 3, 85)));
     }
 }

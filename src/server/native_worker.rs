@@ -53,17 +53,15 @@ fn write_frame(stream: &mut UnixStream, frame: &impl Serialize) -> Result<()> {
 }
 
 pub(crate) fn run_worker(
-    runtime_dir: PathBuf,
     base_path: PathBuf,
     apk_path: Option<PathBuf>,
-    loader: PathBuf,
     uin: i64,
 ) -> Result<()> {
     // The parent passes one end of a full-duplex Unix socket as stdin.
     let mut stream = BufReader::new(unsafe { UnixStream::from_raw_fd(libc::STDIN_FILENO) });
     let cfg: QSignConfig = read_frame(&mut stream)?.context("Missing native worker configuration")?;
-    let assets = SharedVmAssets::load(runtime_dir, base_path, apk_path, &cfg)?;
-    let mgr = Arc::new(SessionManager::new_native_worker(cfg, assets, loader));
+    let assets = SharedVmAssets::load(base_path, apk_path, &cfg)?;
+    let mgr = Arc::new(SessionManager::new_native_worker(cfg, assets));
     while let Some(request) = read_frame::<Request>(&mut stream)? {
         let request_uin = request
             .params
@@ -102,7 +100,7 @@ struct Worker {
 }
 
 impl Worker {
-    fn spawn(program: &Path, loader: &Path, mgr: &SessionManager, uin: i64) -> Result<Self> {
+    fn spawn(program: &Path, mgr: &SessionManager, uin: i64) -> Result<Self> {
         let (local, remote) = UnixStream::pair()?;
         let timeout = Some(Duration::from_secs(60));
         local.set_read_timeout(timeout)?;
@@ -110,16 +108,12 @@ impl Worker {
         let remote: OwnedFd = remote.into();
         let mut command = Command::new(program);
         command
-            .arg("--native-loader")
-            .arg(loader)
             .arg("--native-worker")
             .arg(uin.to_string())
             .arg("--basePath")
             .arg(&mgr.assets.base_path)
             .arg("--apk-source")
             .arg(&mgr.assets.apk_path)
-            .arg("--runtime-dir")
-            .arg(&mgr.assets.runtime_lib_dir)
             .stdin(Stdio::from(remote))
             .stdout(Stdio::null());
         let mut worker = Self {
@@ -159,15 +153,13 @@ impl Account {
 
 pub(crate) struct Router {
     program: PathBuf,
-    loader: PathBuf,
     accounts: Mutex<HashMap<i64, Arc<Account>>>,
 }
 
 impl Router {
-    pub(crate) fn new(loader: PathBuf) -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         Ok(Self {
             program: std::env::current_exe()?,
-            loader,
             accounts: Mutex::new(HashMap::new()),
         })
     }
@@ -239,7 +231,7 @@ impl Router {
         let mut worker = account.worker.lock().unwrap();
         let result = if request.path == "/register" && worker.is_some() {
             // A new process resets library state. Keep the previous one until registration succeeds.
-            Worker::spawn(&self.program, &self.loader, mgr, uin).and_then(|mut replacement| {
+            Worker::spawn(&self.program, mgr, uin).and_then(|mut replacement| {
                 let reply = replacement.request(&request)?;
                 if reply.registered {
                     *worker = Some(replacement);
@@ -281,7 +273,7 @@ impl Router {
         uin: i64,
     ) -> Result<Reply> {
         if worker.is_none() {
-            *worker = Some(Worker::spawn(&self.program, &self.loader, mgr, uin)?);
+            *worker = Some(Worker::spawn(&self.program, mgr, uin)?);
         }
         match worker.as_mut().unwrap().request(request) {
             Ok(reply) => {

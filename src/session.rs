@@ -1,8 +1,6 @@
 use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-use std::path::PathBuf;
-#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -127,7 +125,7 @@ pub struct SessionManager {
     pub start_time: Instant,
     pub total_requests: AtomicU64,
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    native_loader: Option<PathBuf>,
+    native_mode: bool,
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     native_init_failed: AtomicBool,
 }
@@ -149,21 +147,17 @@ impl SessionManager {
             start_time: Instant::now(),
             total_requests: AtomicU64::new(0),
             #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-            native_loader: None,
+            native_mode: false,
             #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
             native_init_failed: AtomicBool::new(false),
         }
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    pub(crate) fn new_native_worker(
-        mut config: QSignConfig,
-        assets: SharedVmAssets,
-        loader: PathBuf,
-    ) -> Self {
+    pub(crate) fn new_native_worker(mut config: QSignConfig, assets: SharedVmAssets) -> Self {
         config.service.share_token = false;
         let mut manager = Self::build(config, assets);
-        manager.native_loader = Some(loader);
+        manager.native_mode = true;
         manager
     }
 
@@ -303,7 +297,7 @@ impl SessionManager {
                 Ok(vm) => vm_opt = Some(vm),
                 Err(e) => {
                     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-                    if self.native_loader.is_some() {
+                    if self.native_mode {
                         self.native_init_failed.store(true, Ordering::Relaxed);
                     }
                     let mut g = pool.inner.lock().unwrap();
@@ -379,8 +373,8 @@ impl SessionManager {
 
     fn create_vm(&self, env_data: EnvData) -> Result<QSecVm> {
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-        if let Some(loader) = &self.native_loader {
-            return QSecVm::new_native(loader, &self.assets, env_data);
+        if self.native_mode {
+            return QSecVm::new_native(&self.assets, env_data);
         }
         QSecVm::new(&self.assets, env_data)
     }

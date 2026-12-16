@@ -3,9 +3,8 @@ pub mod jni_impl;
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::io::Read;
 use std::ops::{Deref, DerefMut};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::config::{EnvData, QSignConfig};
@@ -19,7 +18,6 @@ use crate::qsec::jni_impl::{build_system_props, QSecJni, SsoPacket};
 
 pub struct SharedVmAssets {
     pub abi: ArmAbi,
-    pub runtime_lib_dir: PathBuf,
     pub base_path: PathBuf,
     pub apk_path: PathBuf,
     pub fekit_bytes: Arc<Vec<u8>>,
@@ -34,7 +32,6 @@ pub struct SharedVmAssets {
 
 impl SharedVmAssets {
     pub fn load(
-        runtime_lib_dir: PathBuf,
         base_path: PathBuf,
         apk_path: Option<PathBuf>,
         cfg: &QSignConfig,
@@ -47,32 +44,6 @@ impl SharedVmAssets {
         );
         let abi = ArmAbi::from_elf(&fekit_bytes)
             .with_context(|| format!("Check {}", fekit_path.display()))?;
-        let arch_dir = match abi {
-            ArmAbi::Arm32 => "arm",
-            ArmAbi::Arm64 => "arm64",
-        };
-        let subdir = runtime_lib_dir.join(arch_dir);
-        let runtime_lib_dir = if subdir.join("libc.so").is_file() {
-            subdir
-        } else if abi == ArmAbi::Arm32 && runtime_lib_dir.ends_with("arm64") {
-            runtime_lib_dir.with_file_name(arch_dir)
-        } else {
-            runtime_lib_dir
-        };
-        if abi == ArmAbi::Arm32 {
-            for name in ["libc.so", "libm.so"] {
-                let path = runtime_lib_dir.join(name);
-                let mut header = [0u8; 20];
-                std::fs::File::open(&path)
-                    .and_then(|mut file| file.read_exact(&mut header))
-                    .with_context(|| format!("Read ARM32 Android runtime library {}. Supply an ARM32 Bionic directory with --runtime-dir.", path.display()))?;
-                anyhow::ensure!(
-                    ArmAbi::from_elf(&header).ok() == Some(abi),
-                    "Expected an ARM32 Android runtime library at {}",
-                    path.display()
-                );
-            }
-        }
         let febound = Arc::new(FeBound::load_from_dir(&base_path)?);
 
         // Automatically preload QQ 9.x companion libs if present (e.g. libQSec.so) + configured extra_libs
@@ -100,7 +71,6 @@ impl SharedVmAssets {
 
         Ok(Self {
             abi,
-            runtime_lib_dir,
             base_path,
             apk_path,
             fekit_bytes,
@@ -213,7 +183,6 @@ impl QSecVm {
 
         let mut emu = AndroidEmulator::new(
             assets.abi,
-            assets.runtime_lib_dir.clone(),
             assets.apk_path.clone(),
             package_name,
             Arc::clone(&assets.fekit_bytes),
@@ -244,17 +213,13 @@ impl QSecVm {
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    pub(crate) fn new_native(
-        loader: &Path,
-        assets: &SharedVmAssets,
-        env_data: EnvData,
-    ) -> Result<Self> {
+    pub(crate) fn new_native(assets: &SharedVmAssets, env_data: EnvData) -> Result<Self> {
         anyhow::ensure!(
             assets.abi == ArmAbi::Arm64,
             "The native backend requires an ARM64 Android library"
         );
         Ok(Self {
-            emu: Runtime::Native(NativeRuntime::load(loader, assets, env_data)?),
+            emu: Runtime::Native(NativeRuntime::load(assets, env_data)?),
             initialized: false,
             unique_instances: HashMap::new(),
         })
@@ -327,38 +292,5 @@ impl QSecVm {
 
     pub fn env_data(&self) -> EnvData {
         self.emu.ctx().bridge.env_data.clone()
-    }
-
-    pub fn resolve_runtime_dir(explicit: Option<&Path>) -> PathBuf {
-        if let Some(p) = explicit {
-            return p.to_path_buf();
-        }
-        if let Ok(env_p) = std::env::var("QSIGN_RUNTIME_DIR") {
-            let p = PathBuf::from(env_p);
-            if p.join("libc.so").exists() {
-                return p;
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let c1 = dir.join("runtime/android/arm64");
-                if c1.join("libc.so").exists() {
-                    return c1;
-                }
-                if let Some(p) = dir.parent() {
-                    let c2 = p.join("runtime/android/arm64");
-                    if c2.join("libc.so").exists() {
-                        return c2;
-                    }
-                    if let Some(gp) = p.parent() {
-                        let c3 = gp.join("runtime/android/arm64");
-                        if c3.join("libc.so").exists() {
-                            return c3;
-                        }
-                    }
-                }
-            }
-        }
-        PathBuf::from("runtime/android/arm64")
     }
 }
