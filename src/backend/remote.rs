@@ -289,10 +289,13 @@ impl SignBackend for RemoteProxyBackend {
             .with_config()
             .limit(RESPONSE_LIMIT)
             .read_to_vec()
-            .map_err(|_| BackendError::BadGateway("Failed to read remote backend response".into()))?;
+            .map_err(|_| {
+                BackendError::BadGateway("Failed to read remote backend response".into())
+            })?;
 
-        let reply: BackendReply = serde_json::from_slice(&raw)
-            .map_err(|_| BackendError::BadGateway("Invalid JSON from remote signing backend".into()))?;
+        let reply: BackendReply = serde_json::from_slice(&raw).map_err(|_| {
+            BackendError::BadGateway("Invalid JSON from remote signing backend".into())
+        })?;
         if !reply.matches_profile(&qua) {
             return Err(BackendError::BadGateway(
                 "Remote signing backend reported a different protocol".into(),

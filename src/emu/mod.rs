@@ -6,18 +6,18 @@ pub mod syscall;
 mod thread;
 pub mod vfs;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashMap;
 use std::os::raw::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::emu::dynarmic::{Dynarmic, PROT_ALL, reg};
 use crate::emu::elf::{ArmAbi, LoadedModule, map_and_relocate, parse_elf};
 use crate::emu::jni::{JniBridge, JniContext, JniState};
 use crate::emu::libc::{LibcState, SVC_LIBC_BASE, SVC_LIBC_END, dispatch_libc_svc};
 use crate::emu::syscall::SyscallState;
 use crate::emu::thread::GuestThreads;
-use crate::emu::dynarmic::{Dynarmic, PROT_ALL, reg};
 use crate::emu::vfs::VirtualFs;
 
 const MODULE_LOAD_BASE: u64 = 0x0400_0000;
@@ -224,7 +224,10 @@ impl<B: JniBridge> AndroidEmulator<B> {
         symbol_overrides.insert("__android_log_vprint".into(), stub_addr(SVC_LOG_VPRINT));
         symbol_overrides.insert("__android_log_write".into(), stub_addr(SVC_LOG_WRITE));
         symbol_overrides.insert("__android_log_assert".into(), stub_addr(SVC_LOG_ASSERT));
-        symbol_overrides.insert("android_set_abort_message".into(), stub_addr(SVC_SET_ABORT_MSG));
+        symbol_overrides.insert(
+            "android_set_abort_message".into(),
+            stub_addr(SVC_SET_ABORT_MSG),
+        );
         symbol_overrides.insert("__system_property_get".into(), stub_addr(SVC_PROP_GET));
         symbol_overrides.insert("__system_property_find".into(), stub_addr(SVC_PROP_FIND));
         symbol_overrides.insert("__system_property_read".into(), stub_addr(SVC_PROP_READ));
@@ -292,7 +295,12 @@ impl<B: JniBridge> AndroidEmulator<B> {
         &mut self.ctx
     }
 
-    pub fn load_library_bytes(&mut self, path: &Path, bytes: &[u8], run_init: bool) -> Result<usize> {
+    pub fn load_library_bytes(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        run_init: bool,
+    ) -> Result<usize> {
         self.load_elf_bytes(path, bytes, run_init)
     }
 
@@ -304,18 +312,24 @@ impl<B: JniBridge> AndroidEmulator<B> {
         for dep in &parsed.needed {
             if matches!(
                 dep.as_str(),
-                "libc.so" | "libm.so" | "libdl.so" | "liblog.so" | "libstdc++.so" | "libc++.so" | "libz.so"
+                "libc.so"
+                    | "libm.so"
+                    | "libdl.so"
+                    | "liblog.so"
+                    | "libstdc++.so"
+                    | "libc++.so"
+                    | "libz.so"
             ) {
                 continue;
             }
-            if !self.ctx.modules.iter().any(|m| m.name == *dep) {
-                if let Some(parent) = path.parent() {
-                    let sibling = parent.join(dep);
-                    if sibling.exists() {
-                        if let Ok(b) = std::fs::read(&sibling) {
-                            let _ = self.load_elf_bytes(&sibling, &b, true);
-                        }
-                    }
+            if !self.ctx.modules.iter().any(|m| m.name == *dep)
+                && let Some(parent) = path.parent()
+            {
+                let sibling = parent.join(dep);
+                if sibling.exists()
+                    && let Ok(b) = std::fs::read(&sibling)
+                {
+                    let _ = self.load_elf_bytes(&sibling, &b, true);
                 }
             }
         }
@@ -348,11 +362,22 @@ impl<B: JniBridge> AndroidEmulator<B> {
             let addr = stub_addr(sid);
             ctx.symbol_overrides.insert(sym_name.to_string(), addr);
             if debug {
-                eprintln!("[ELF] Unresolved symbol '{}' -> stub 0x{:x} (svc #{})", sym_name, addr, sid);
+                eprintln!(
+                    "[ELF] Unresolved symbol '{}' -> stub 0x{:x} (svc #{})",
+                    sym_name, addr, sid
+                );
             }
             addr
         };
-        let mut module = map_and_relocate(uc_ref, path, bytes, &parsed, load_base, debug, resolve_symbol)?;
+        let mut module = map_and_relocate(
+            uc_ref,
+            path,
+            bytes,
+            &parsed,
+            load_base,
+            debug,
+            resolve_symbol,
+        )?;
         // Match native linker reports without exposing the host asset directory.
         module.path = format!("./{}", module.name);
 
@@ -480,7 +505,7 @@ impl<B: JniBridge> AndroidEmulator<B> {
                 return format!("{}+0x{:x}", m.name, addr - m.base);
             }
         }
-        if addr >= HOOK_STUB_BASE && addr < HOOK_STUB_BASE + HOOK_STUB_SIZE {
+        if (HOOK_STUB_BASE..HOOK_STUB_BASE + HOOK_STUB_SIZE).contains(&addr) {
             return format!("hook_stub#{}", (addr - HOOK_STUB_BASE) / 8);
         }
         if addr == self.dl_iterate_phdr_addr {
@@ -641,8 +666,8 @@ fn setup_bionic_tls(
     uc.write_c_string(argv0_str, package_name)?;
     uc.write_c_string(env0_str, "ANDROID_DATA=/data")?;
     let rand_bytes: [u8; 16] = [
-        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
-        0x01, 0x02,
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01,
+        0x02,
     ];
     uc.mem_write(rand_bytes_addr, &rand_bytes)?;
 
@@ -713,7 +738,9 @@ extern "C" fn svc_callback_trampoline<B: JniBridge>(swi: u32, user_data: *const 
     }
 
     if (JAVAVM_SVC_BASE..JAVAVM_SVC_BASE + 8).contains(&imm16) {
-        ctx.jni_context.jni.handle_javavm_call(uc, imm16 - JAVAVM_SVC_BASE);
+        ctx.jni_context
+            .jni
+            .handle_javavm_call(uc, imm16 - JAVAVM_SVC_BASE);
         return;
     }
 
@@ -787,8 +814,7 @@ fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Dynarmic, svc_
             }
             let _ = uc.reg_write_u64(reg::X0, addr);
         }
-        SVC_DLCLOSE | SVC_DLERROR | SVC_SET_ABORT_MSG
-        | SVC_POPEN | SVC_PCLOSE | SVC_NOOP_ZERO => {
+        SVC_DLCLOSE | SVC_DLERROR | SVC_SET_ABORT_MSG | SVC_POPEN | SVC_PCLOSE | SVC_NOOP_ZERO => {
             let _ = uc.reg_write_u64(reg::X0, 0);
         }
         SVC_DLADDR => {
@@ -905,19 +931,17 @@ fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Dynarmic, svc_
             let dst = a0;
             let byte = (a1 & 0xFF) as u8;
             let len = a2 as usize;
-            if len > 0 {
-                if !ctx.syscall.host_memset(dst, byte, len) {
-                    let chunk = [byte; 4096];
-                    let mut rem = len;
-                    let mut cur = dst;
-                    while rem > 0 {
-                        let n = rem.min(chunk.len());
-                        if uc.mem_write(cur, &chunk[..n]).is_err() {
-                            break;
-                        }
-                        cur += n as u64;
-                        rem -= n;
+            if len > 0 && !ctx.syscall.host_memset(dst, byte, len) {
+                let chunk = [byte; 4096];
+                let mut rem = len;
+                let mut cur = dst;
+                while rem > 0 {
+                    let n = rem.min(chunk.len());
+                    if uc.mem_write(cur, &chunk[..n]).is_err() {
+                        break;
                     }
+                    cur += n as u64;
+                    rem -= n;
                 }
             }
             let _ = uc.reg_write_u64(reg::X0, dst);
@@ -925,7 +949,10 @@ fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Dynarmic, svc_
         other => {
             if let Some(name) = ctx.unimpl_symbols.get(&other) {
                 if ctx.debug {
-                    eprintln!("[ELF] Called unresolved symbol stub: {} (svc #{})", name, other);
+                    eprintln!(
+                        "[ELF] Called unresolved symbol stub: {} (svc #{})",
+                        name, other
+                    );
                 }
             } else if ctx.debug {
                 eprintln!("[EMU] Unknown SVC #{}", other);

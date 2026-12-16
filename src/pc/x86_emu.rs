@@ -52,13 +52,7 @@ unsafe extern "C" {
     fn uc_strerror(err: uc_error) -> *const c_char;
     fn uc_open(arch: Arch, mode: Mode, uc: *mut UcHandle) -> uc_error;
     fn uc_close(uc: UcHandle) -> uc_error;
-    fn uc_emu_start(
-        uc: UcHandle,
-        begin: u64,
-        until: u64,
-        timeout: u64,
-        count: usize,
-    ) -> uc_error;
+    fn uc_emu_start(uc: UcHandle, begin: u64, until: u64, timeout: u64, count: usize) -> uc_error;
     fn uc_emu_stop(uc: UcHandle) -> uc_error;
     fn uc_mem_map(uc: UcHandle, address: u64, size: usize, perms: u32) -> uc_error;
     fn uc_mem_map_ptr(
@@ -124,7 +118,10 @@ impl HostMmap {
             )
         };
         if ptr == libc::MAP_FAILED {
-            bail!("mmap({aligned}) failed: {}", std::io::Error::last_os_error());
+            bail!(
+                "mmap({aligned}) failed: {}",
+                std::io::Error::last_os_error()
+            );
         }
         Ok(Self {
             ptr: ptr.cast(),
@@ -452,10 +449,10 @@ impl GuestHeap {
     }
 
     pub fn free(&mut self, addr: u64) {
-        if let Some(cap) = self.allocs.remove(&addr) {
-            if self.free_list.len() < 4096 {
-                self.free_list.push((addr, cap));
-            }
+        if let Some(cap) = self.allocs.remove(&addr)
+            && self.free_list.len() < 4096
+        {
+            self.free_list.push((addr, cap));
         }
     }
 

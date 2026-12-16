@@ -50,6 +50,7 @@ impl FeBound {
         })
     }
 
+    #[cfg(test)]
     pub fn checksum(&self) -> i32 {
         let sum_en: i32 = self
             .encode_table

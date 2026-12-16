@@ -193,7 +193,13 @@ impl SignBackend for AndroidBackend {
         };
         let mut guard = self
             .manager
-            .borrow_or_auto_register(req.uin, android_id, &req.guid, &req.qimei36, Some(qua.clone()))
+            .borrow_or_auto_register(
+                req.uin,
+                android_id,
+                &req.guid,
+                &req.qimei36,
+                Some(qua.clone()),
+            )
             .map_err(map_session_err)?;
         let vm = guard.vm_mut();
         vm.set_qimei36(&req.qimei36);
@@ -264,10 +270,10 @@ impl SignBackend for AndroidBackend {
     }
 
     fn cmd_whitelist(&self, uin: Option<i64>) -> std::result::Result<Vec<String>, BackendError> {
-        if let Some(uin) = uin {
-            if let Ok(mut guard) = self.manager.borrow(uin) {
-                return Ok(api::get_cmd_whitelist(guard.vm_mut()));
-            }
+        if let Some(uin) = uin
+            && let Ok(mut guard) = self.manager.borrow(uin)
+        {
+            return Ok(api::get_cmd_whitelist(guard.vm_mut()));
         }
         Ok(self.manager.config.qq.protocol.cmd_whitelist.clone())
     }

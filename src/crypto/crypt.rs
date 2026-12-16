@@ -229,14 +229,10 @@ fn encipher(block: &[u8; 8], k: &[u32; 4]) -> [u8; 8] {
     for _ in 0..16 {
         sum = sum.wrapping_add(DELTA);
         y = y.wrapping_add(
-            ((z << 4).wrapping_add(k[0]))
-                ^ (z.wrapping_add(sum))
-                ^ ((z >> 5).wrapping_add(k[1])),
+            ((z << 4).wrapping_add(k[0])) ^ (z.wrapping_add(sum)) ^ ((z >> 5).wrapping_add(k[1])),
         );
         z = z.wrapping_add(
-            ((y << 4).wrapping_add(k[2]))
-                ^ (y.wrapping_add(sum))
-                ^ ((y >> 5).wrapping_add(k[3])),
+            ((y << 4).wrapping_add(k[2])) ^ (y.wrapping_add(sum)) ^ ((y >> 5).wrapping_add(k[3])),
         );
     }
 
@@ -256,14 +252,10 @@ fn decipher(block: &[u8], k: &[u32; 4]) -> [u8; 8] {
 
     for _ in 0..16 {
         z = z.wrapping_sub(
-            ((y << 4).wrapping_add(k[2]))
-                ^ (y.wrapping_add(sum))
-                ^ ((y >> 5).wrapping_add(k[3])),
+            ((y << 4).wrapping_add(k[2])) ^ (y.wrapping_add(sum)) ^ ((y >> 5).wrapping_add(k[3])),
         );
         y = y.wrapping_sub(
-            ((z << 4).wrapping_add(k[0]))
-                ^ (z.wrapping_add(sum))
-                ^ ((z >> 5).wrapping_add(k[1])),
+            ((z << 4).wrapping_add(k[0])) ^ (z.wrapping_add(sum)) ^ ((z >> 5).wrapping_add(k[1])),
         );
         sum = sum.wrapping_sub(DELTA);
     }

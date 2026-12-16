@@ -323,19 +323,17 @@ pub fn parse_elf(bytes: &[u8], abi: ArmAbi) -> Result<ParsedElf> {
 
     // Determine dynamic symbol count
     let mut sym_count = 0usize;
-    if let Some(hva) = hash_va {
-        if let Some(hoff) = vaddr_to_offset(&loads, hva) {
-            if hoff + 8 <= bytes.len() {
-                sym_count = u32_le(bytes, hoff + 4) as usize;
-            }
-        }
+    if let Some(hva) = hash_va
+        && let Some(hoff) = vaddr_to_offset(&loads, hva)
+        && hoff + 8 <= bytes.len()
+    {
+        sym_count = u32_le(bytes, hoff + 4) as usize;
     }
-    if sym_count == 0 {
-        if let Some(ghva) = gnu_hash_va {
-            if let Some(ghoff) = vaddr_to_offset(&loads, ghva) {
-                sym_count = gnu_hash_sym_count(bytes, ghoff, word);
-            }
-        }
+    if sym_count == 0
+        && let Some(ghva) = gnu_hash_va
+        && let Some(ghoff) = vaddr_to_offset(&loads, ghva)
+    {
+        sym_count = gnu_hash_sym_count(bytes, ghoff, word);
     }
     // Also check max sym_idx referenced by relocations
     let mut relocations = parse_relocations(bytes, &loads, abi, rela_va, relasz, true)?;
@@ -361,24 +359,24 @@ pub fn parse_elf(bytes: &[u8], abi: ArmAbi) -> Result<ParsedElf> {
     }
 
     let mut syms = Vec::new();
-    if let Some(sva) = symtab_va {
-        if let Some(soff) = vaddr_to_offset(&loads, sva) {
-            let (entry_size, value, info, shndx) = match abi {
-                ArmAbi::Arm32 => (16, 4, 12, 14),
-                ArmAbi::Arm64 => (24, 8, 4, 6),
-            };
-            for entry in bytes[soff..].chunks_exact(entry_size).take(sym_count) {
-                let st_name = u32_le(entry, 0) as usize;
-                let st_info = entry[info];
-                let st_shndx = u16_le(entry, shndx);
-                let st_value = abi.read_word(entry, value);
-                syms.push(ElfSym {
-                    name: read_cstr(strtab_slice, st_name),
-                    bind: st_info >> 4,
-                    shndx: st_shndx,
-                    value: st_value,
-                });
-            }
+    if let Some(sva) = symtab_va
+        && let Some(soff) = vaddr_to_offset(&loads, sva)
+    {
+        let (entry_size, value, info, shndx) = match abi {
+            ArmAbi::Arm32 => (16, 4, 12, 14),
+            ArmAbi::Arm64 => (24, 8, 4, 6),
+        };
+        for entry in bytes[soff..].chunks_exact(entry_size).take(sym_count) {
+            let st_name = u32_le(entry, 0) as usize;
+            let st_info = entry[info];
+            let st_shndx = u16_le(entry, shndx);
+            let st_value = abi.read_word(entry, value);
+            syms.push(ElfSym {
+                name: read_cstr(strtab_slice, st_name),
+                bind: st_info >> 4,
+                shndx: st_shndx,
+                value: st_value,
+            });
         }
     }
 
@@ -519,7 +517,7 @@ where
             // CNTVCT_EL0 (0xD53B_E040 | Rt); in Linux EL0 both read the same monotonic counter.
             if parsed.abi == ArmAbi::Arm64 && (ph.flags & PF_X) != 0 {
                 let seg = &bytes[foff..foff + fsz];
-                for (i, chunk) in seg.chunks_exact(4).enumerate() {
+                for (i, chunk) in seg.as_chunks::<4>().0.iter().enumerate() {
                     let insn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     if (insn & 0xFFFF_FFE0) == 0xD53B_E040 {
                         let patched = 0xD53B_E020 | (insn & 0x1F);
@@ -617,7 +615,9 @@ where
     });
 
     // Program header virtual address (assuming phoff is inside first PT_LOAD at offset 0)
-    let phdr_addr = bias.wrapping_add(parsed.min_vaddr).wrapping_add(parsed.phoff);
+    let phdr_addr = bias
+        .wrapping_add(parsed.min_vaddr)
+        .wrapping_add(parsed.phoff);
 
     uc.invalidate_cache_range(load_base, total_size as usize);
 
@@ -799,7 +799,9 @@ where
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "unknown.so".to_string())
     });
-    let phdr_addr = bias.wrapping_add(parsed.min_vaddr).wrapping_add(parsed.phoff);
+    let phdr_addr = bias
+        .wrapping_add(parsed.min_vaddr)
+        .wrapping_add(parsed.phoff);
 
     Ok((
         LoadedModule {

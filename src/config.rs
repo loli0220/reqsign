@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -156,24 +156,54 @@ impl Default for DeviceConfig {
     }
 }
 
-fn default_brand() -> String { "Redmi".into() }
-fn default_model() -> String { "23013RK75C".into() }
-fn default_device() -> String { "mondrian".into() }
-fn default_board() -> String { "taro".into() }
-fn default_manufacturer() -> String { "Xiaomi".into() }
-fn default_hardware() -> String { "qcom".into() }
-fn default_android_os() -> String { "12".into() }
-fn default_sdk_int() -> i32 { 31 }
-fn default_target_sdk() -> i32 { 30 }
-fn default_build_id() -> String { "TKQ1.220905.001".into() }
-fn default_incremental() -> String { "V14.0.18.0.TMNCNXM".into() }
-fn default_security_patch() -> String { "2023-07-01".into() }
+fn default_brand() -> String {
+    "Redmi".into()
+}
+fn default_model() -> String {
+    "23013RK75C".into()
+}
+fn default_device() -> String {
+    "mondrian".into()
+}
+fn default_board() -> String {
+    "taro".into()
+}
+fn default_manufacturer() -> String {
+    "Xiaomi".into()
+}
+fn default_hardware() -> String {
+    "qcom".into()
+}
+fn default_android_os() -> String {
+    "12".into()
+}
+fn default_sdk_int() -> i32 {
+    31
+}
+fn default_target_sdk() -> i32 {
+    30
+}
+fn default_build_id() -> String {
+    "TKQ1.220905.001".into()
+}
+fn default_incremental() -> String {
+    "V14.0.18.0.TMNCNXM".into()
+}
+fn default_security_patch() -> String {
+    "2023-07-01".into()
+}
 fn default_fingerprint() -> String {
     "Redmi/mondrian/mondrian:12/TKQ1.220905.001/V14.0.18.0.TMNCNXM:user/release-keys".into()
 }
-fn default_screen_size() -> String { "[1440,3200]".into() }
-fn default_density() -> String { "3.5".into() }
-fn default_font_dpi() -> String { "3.5".into() }
+fn default_screen_size() -> String {
+    "[1440,3200]".into()
+}
+fn default_density() -> String {
+    "3.5".into()
+}
+fn default_font_dpi() -> String {
+    "3.5".into()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmulatorConfig {
@@ -283,7 +313,9 @@ impl ServiceConfig {
 
 pub(crate) fn validate_secret_token(token: &str, source: &str) -> Result<()> {
     if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
-        bail!("Invalid secret key in {source} (must be non-empty printable ASCII without whitespace)");
+        bail!(
+            "Invalid secret key in {source} (must be non-empty printable ASCII without whitespace)"
+        );
     }
     Ok(())
 }
@@ -292,8 +324,8 @@ pub(crate) fn read_secret_env(name: &str) -> Result<String> {
     if name.is_empty() || name.contains(['=', '\0']) {
         bail!("Invalid secret key environment variable name");
     }
-    let token =
-        std::env::var(name).with_context(|| format!("Read secret key from environment variable {name}"))?;
+    let token = std::env::var(name)
+        .with_context(|| format!("Read secret key from environment variable {name}"))?;
     validate_secret_token(&token, name)?;
     Ok(token)
 }
@@ -336,9 +368,17 @@ pub(crate) fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T
         .with_context(|| format!("Failed to read config {}", path.display()))?;
     toml::from_str(&text).map_err(|error| {
         let line = error.span().map_or(1, |span| {
-            text.bytes().take(span.start).filter(|&byte| byte == b'\n').count() + 1
+            text.bytes()
+                .take(span.start)
+                .filter(|&byte| byte == b'\n')
+                .count()
+                + 1
         });
-        anyhow::anyhow!("Parse TOML config {} at line {line}: {}", path.display(), error.message())
+        anyhow::anyhow!(
+            "Parse TOML config {} at line {line}: {}",
+            path.display(),
+            error.message()
+        )
     })
 }
 
@@ -452,7 +492,9 @@ impl ServiceFile {
             let name = &instance.name;
             if name.is_empty()
                 || matches!(name.as_str(), "." | "..")
-                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
             {
                 bail!("Invalid instance name {name:?} in {source_label}");
             }
@@ -472,7 +514,9 @@ impl ServiceFile {
             if instance.dtconfig.is_some() && instance.apk.is_none() {
                 bail!("Instance {name:?} requires apk to override dtconfig");
             }
-            if instance.qq_config.is_some() && instance.apk.is_none() && instance.base_path.is_none()
+            if instance.qq_config.is_some()
+                && instance.apk.is_none()
+                && instance.base_path.is_none()
             {
                 bail!("Instance {name:?} field `qq_config` only applies to Android apk/base_path");
             }
@@ -538,6 +582,7 @@ pub struct EnvData {
 }
 
 impl EnvData {
+    #[allow(clippy::too_many_arguments)]
     pub fn from_config(
         cfg: &QSignConfig,
         uin: i64,
@@ -553,9 +598,15 @@ impl EnvData {
             android_id: android_id.to_lowercase(),
             guid: guid.to_lowercase(),
             qimei36: qimei36.to_lowercase(),
-            qua: qua.filter(|s| !s.is_empty()).unwrap_or_else(|| cfg.qq.protocol.qua.clone()),
-            version: version.filter(|s| !s.is_empty()).unwrap_or_else(|| cfg.qq.protocol.version.clone()),
-            code: code.filter(|s| !s.is_empty()).unwrap_or_else(|| cfg.qq.protocol.code.clone()),
+            qua: qua
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| cfg.qq.protocol.qua.clone()),
+            version: version
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| cfg.qq.protocol.version.clone()),
+            code: code
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| cfg.qq.protocol.code.clone()),
             package_name: cfg.qq.protocol.package_name.clone(),
             o3did: String::new(),
             seed: String::new(),
@@ -601,7 +652,10 @@ mod tests {
 
         for bad in ["", "has space", "has\nnewline", "has\ttab"] {
             let mut cfg = ServiceConfig::default();
-            assert!(cfg.resolve_key(Some(bad.into())).is_err(), "expected {bad:?} to fail");
+            assert!(
+                cfg.resolve_key(Some(bad.into())).is_err(),
+                "expected {bad:?} to fail"
+            );
         }
     }
 
@@ -727,7 +781,9 @@ wrapper = "wrapper.node"
         for (idx, raw) in invalid_cases.iter().enumerate() {
             let parsed: ServiceFile = toml::from_str(raw).unwrap();
             assert!(
-                parsed.validate_and_resolve(Path::new("."), "invalid.toml").is_err(),
+                parsed
+                    .validate_and_resolve(Path::new("."), "invalid.toml")
+                    .is_err(),
                 "invalid case #{idx} should have been rejected"
             );
         }

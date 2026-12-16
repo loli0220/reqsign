@@ -241,10 +241,10 @@ fn read_app_sub_ids(archive: &mut ZipArchive<File>) -> Result<(u32, u32)> {
             .chars()
             .take_while(|c| c.is_ascii_digit())
             .collect();
-        if let Ok(id) = digits.parse::<u32>() {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
+        if let Ok(id) = digits.parse::<u32>()
+            && !ids.contains(&id)
+        {
+            ids.push(id);
         }
     }
     Ok((
@@ -272,10 +272,9 @@ fn find_wtlogin_sdk_ver_in_bytes(bytes: &[u8]) -> Option<String> {
         if tail.len() >= 4
             && tail[..4].iter().all(|b| b.is_ascii_digit())
             && tail.get(4).is_none_or(|b| !b.is_ascii_digit())
+            && let Ok(s) = std::str::from_utf8(&bytes[pos..pos + 10])
         {
-            if let Ok(s) = std::str::from_utf8(&bytes[pos..pos + 10]) {
-                return Some(s.to_owned());
-            }
+            return Some(s.to_owned());
         }
         i = pos + PREFIX.len();
     }

@@ -35,7 +35,7 @@ pub(super) fn tables(bytes: &[u8]) -> Result<Option<DtConfig>> {
     ensure!(bytes.starts_with(b"dex\n"), "Invalid DEX header");
     let dex = Dex { bytes };
     let classes = dex.table(96, 32)?;
-    for class in classes.chunks_exact(32) {
+    for class in classes.as_chunks::<32>().0 {
         let class_index = le32(class, 0)?;
         if dex.type_name(class_index)? == FEBOUND_CLASS {
             let start = le32(class, 24)? as usize;
@@ -124,7 +124,9 @@ impl<'a> Dex<'a> {
                     .checked_mul(2)
                     .context("Invalid FEBound initializer size")?;
                 return Ok(region(self.bytes, code + 16, size)?
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                     .collect());
             }
@@ -261,7 +263,7 @@ fn read_initializer(dex: &Dex<'_>, class_index: u32, code: Vec<u16>) -> Result<D
                     let Array::Row(row) = &mut arrays[index] else {
                         bail!("Unexpected nested FEBound array payload");
                     };
-                    for (bytes, word) in row.chunks_exact_mut(2).zip(&payload[4..]) {
+                    for (bytes, word) in row.as_chunks_mut::<2>().0.iter_mut().zip(&payload[4..]) {
                         bytes.copy_from_slice(&word.to_le_bytes());
                     }
                 }
@@ -331,10 +333,10 @@ fn read_initializer(dex: &Dex<'_>, class_index: u32, code: Vec<u16>) -> Result<D
             0x6e..=0x72 | 0x74..=0x78 => 3, // method calls outside literal construction
             other => bail!("Unsupported FEBound initializer opcode {other:#04x} at code unit {pc}"),
         };
-        if encode.is_some() && decode.is_some() {
+        if let (Some(en), Some(de)) = (encode.as_ref(), decode.as_ref()) {
             return Ok(DtConfig {
-                en: encode.unwrap(),
-                de: decode.unwrap(),
+                en: en.clone(),
+                de: de.clone(),
             });
         }
     }

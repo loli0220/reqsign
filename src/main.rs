@@ -306,9 +306,7 @@ fn main() -> Result<()> {
         });
     }
 
-    let has_legacy_pc = pc_sign
-        .as_ref()
-        .is_some_and(|pc| !pc.backends.is_empty());
+    let has_legacy_pc = pc_sign.as_ref().is_some_and(|pc| !pc.backends.is_empty());
     let use_default_android = instances.is_empty()
         && !has_legacy_pc
         && (!has_cli_assets
@@ -331,7 +329,9 @@ fn main() -> Result<()> {
         .filter(|i| i.apk.is_some() || i.base_path.is_some())
         .count();
     if cli.smoke_test && total_android_count != 1 {
-        bail!("Select one set of assets with --apk, --basePath, --ipa, or --pc-wrapper for --smoke-test");
+        bail!(
+            "Select one set of assets with --apk, --basePath, --ipa, or --pc-wrapper for --smoke-test"
+        );
     }
     if total_android_count > 1 && service.share_token {
         println!("Using per-account sessions for multi-version signing");
@@ -379,13 +379,9 @@ fn main() -> Result<()> {
             let mut registered_names = Vec::with_capacity(families.len());
             for &family in families {
                 let assets = load_cached_ios_assets(&mut ios_assets_cache, ipa_path)?;
-                let mgr = IosSessionManager::new(
-                    service.clone(),
-                    assets,
-                    family,
-                    instance.qua.clone(),
-                )
-                .with_context(|| format!("Initialize iOS instance {:?}", instance.name))?;
+                let mgr =
+                    IosSessionManager::new(service.clone(), assets, family, instance.qua.clone())
+                        .with_context(|| format!("Initialize iOS instance {:?}", instance.name))?;
                 let family_slug = family.as_str().to_ascii_lowercase();
                 let base_name = if instance.name.is_empty() {
                     format!("{family_slug}-{}", mgr.protocol.version)
@@ -432,10 +428,9 @@ fn main() -> Result<()> {
         }
 
         if let Some(raw_url) = &instance.url {
-            let qua = instance
-                .qua
-                .clone()
-                .with_context(|| format!("Instance {:?} with `url` requires `qua`", instance.name))?;
+            let qua = instance.qua.clone().with_context(|| {
+                format!("Instance {:?} with `url` requires `qua`", instance.name)
+            })?;
             let explicit_name = (!instance.name.is_empty()).then_some(instance.name.clone());
             let backend = RemoteProxyBackend::new(
                 explicit_name,
@@ -485,7 +480,8 @@ fn main() -> Result<()> {
             let vm = QSecVm::new(&assets, sample_env(&cfg))?;
             return run_smoke_test(&cfg, vm, start);
         }
-        let backend = AndroidBackend::dynarmic(name, SessionManager::new(cfg, assets), source_label);
+        let backend =
+            AndroidBackend::dynarmic(name, SessionManager::new(cfg, assets), source_label);
         print_registered_backend(backend.as_ref());
         registry.register(backend)?;
     }
@@ -592,8 +588,9 @@ fn register_legacy_pc_backend(
             bail!("Local iOS ipa backend does not accept `token_env`");
         }
         let family = if let Some(dev) = backend.device.as_deref() {
-            IosDeviceFamily::parse(dev)
-                .with_context(|| format!("Invalid iOS device {dev:?} (expected `iphone` or `ipad`)"))?
+            IosDeviceFamily::parse(dev).with_context(|| {
+                format!("Invalid iOS device {dev:?} (expected `iphone` or `ipad`)")
+            })?
         } else if let Some(q) = backend.qua.as_deref() {
             match Platform::parse_qua(q) {
                 Some((Platform::IPad, _)) => IosDeviceFamily::IPad,
@@ -701,11 +698,7 @@ fn sample_env(cfg: &QSignConfig) -> EnvData {
     )
 }
 
-fn run_pc_smoke_test(
-    wrappers: &[PathBuf],
-    qua_override: Option<&str>,
-    debug: bool,
-) -> Result<()> {
+fn run_pc_smoke_test(wrappers: &[PathBuf], qua_override: Option<&str>, debug: bool) -> Result<()> {
     let payload = [0x02u8, 0x03, 0x48, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
     for wrapper in wrappers {
         let t0 = Instant::now();
@@ -714,9 +707,8 @@ fn run_pc_smoke_test(
         let platform = signer.platform();
         let qua = match qua_override {
             Some(q) => q.to_string(),
-            None => pc::detect_qua_near_wrapper(wrapper, platform).unwrap_or_else(|| {
-                format!("{}0.0.0_0_GW_B", platform.qua_prefix())
-            }),
+            None => pc::detect_qua_near_wrapper(wrapper, platform)
+                .unwrap_or_else(|| format!("{}0.0.0_0_GW_B", platform.qua_prefix())),
         };
         println!(
             "[pc-smoke] loaded {} ({}, qua={}) in {:?}",
@@ -827,11 +819,7 @@ fn run_smoke_test(cfg: &QSignConfig, mut vm: QSecVm, start: Instant) -> Result<(
     Ok(())
 }
 
-fn run_ios_smoke_test(
-    ipa_path: &Path,
-    families: &[IosDeviceFamily],
-    debug: bool,
-) -> Result<()> {
+fn run_ios_smoke_test(ipa_path: &Path, families: &[IosDeviceFamily], debug: bool) -> Result<()> {
     let t_extract = Instant::now();
     let assets = IosAssets::load(ipa_path)
         .with_context(|| format!("Load iOS IPA/binary {}", ipa_path.display()))?;
@@ -914,7 +902,7 @@ mod tests {
             b"0123456789abcdef0123456789abcdef",
         ] {
             let enc = crypt::encrypt(plain, &key);
-            assert!(enc.len() >= 16 && enc.len() % 8 == 0);
+            assert!(enc.len() >= 16 && enc.len().is_multiple_of(8));
             let dec = crypt::decrypt(&enc, &key).expect("TEA decrypt should succeed");
             assert_eq!(dec, plain);
         }
@@ -956,8 +944,7 @@ mod tests {
             service: config::ServiceConfig::default(),
             qq: apk::extract(&source, assets_dir.path(), None, None).unwrap(),
         };
-        let assets =
-            SharedVmAssets::load(assets_dir.path().into(), Some(source), &cfg).unwrap();
+        let assets = SharedVmAssets::load(assets_dir.path().into(), Some(source), &cfg).unwrap();
         let mut vm = QSecVm::new(&assets, sample_env(&cfg)).unwrap();
         vm.init_fekit().unwrap();
 

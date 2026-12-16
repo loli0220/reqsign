@@ -1,8 +1,8 @@
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 
 use crate::emu::jni::JniHandle;
-use crate::qsec::jni_impl::SignResult;
 use crate::qsec::QSecVm;
+use crate::qsec::jni_impl::SignResult;
 
 fn call_native(
     vm: &mut QSecVm,
@@ -42,7 +42,11 @@ pub fn fekit_init(vm: &mut QSecVm, uin: &str) -> Result<()> {
     init_safe_mode(vm, false)?;
     dispatch_event(vm, "Kicked", uin)?;
 
-    let ctx = vm.emu.ctx_mut().jni.new_instance("android/content/Context", None);
+    let ctx = vm
+        .emu
+        .ctx_mut()
+        .jni
+        .new_instance("android/content/Context", None);
     dtn_init_context(vm, ctx)?;
 
     let logger = vm.unique_instance("com/tencent/mobileqq/fe/IFEKitLog");
@@ -174,27 +178,42 @@ pub fn get_sign(
 /// QQ 9.x getCmdWhiteList (returns native whitelist if registered, or MMKV kO3WhiteCmdListKey)
 pub fn get_cmd_whitelist(vm: &mut QSecVm) -> Vec<String> {
     for (class, sig) in [
-        ("com/tencent/mobileqq/channel/ChannelManager", "()Ljava/util/ArrayList;"),
-        ("com/tencent/mobileqq/sign/QQSecuritySign", "()Ljava/util/List;"),
-        ("com/tencent/mobileqq/sign/QQSecuritySign", "()Ljava/util/ArrayList;"),
+        (
+            "com/tencent/mobileqq/channel/ChannelManager",
+            "()Ljava/util/ArrayList;",
+        ),
+        (
+            "com/tencent/mobileqq/sign/QQSecuritySign",
+            "()Ljava/util/List;",
+        ),
+        (
+            "com/tencent/mobileqq/sign/QQSecuritySign",
+            "()Ljava/util/ArrayList;",
+        ),
     ] {
-        if vm.emu.ctx().jni.lookup_native(class, "getCmdWhiteList", sig).is_none() {
+        if vm
+            .emu
+            .ctx()
+            .jni
+            .lookup_native(class, "getCmdWhiteList", sig)
+            .is_none()
+        {
             continue;
         }
         let this = vm.unique_instance(class);
-        if let Ok(list_h) = call_native(vm, class, "getCmdWhiteList", sig, this, &[]) {
-            if list_h != 0 {
-                let ctx = vm.emu.ctx();
-                if let Some(items) = ctx.bridge.list_objects.get(&list_h) {
-                    let mut out = Vec::with_capacity(items.len());
-                    for &h in items {
-                        if let Some(s) = ctx.jni.get_string(h) {
-                            out.push(s.to_string());
-                        }
+        if let Ok(list_h) = call_native(vm, class, "getCmdWhiteList", sig, this, &[])
+            && list_h != 0
+        {
+            let ctx = vm.emu.ctx();
+            if let Some(items) = ctx.bridge.list_objects.get(&list_h) {
+                let mut out = Vec::with_capacity(items.len());
+                for &h in items {
+                    if let Some(s) = ctx.jni.get_string(h) {
+                        out.push(s.to_string());
                     }
-                    if !out.is_empty() {
-                        return out;
-                    }
+                }
+                if !out.is_empty() {
+                    return out;
                 }
             }
         }
@@ -219,11 +238,20 @@ pub fn dtn_init_context(vm: &mut QSecVm, ctx: JniHandle) -> Result<()> {
     const CONTEXT_AND_PATH: &str = "(Landroid/content/Context;Ljava/lang/String;)V";
 
     let this = vm.unique_instance(DTN);
-    if vm.emu.ctx().jni.lookup_native(DTN, "initContext", CONTEXT).is_some() {
+    if vm
+        .emu
+        .ctx()
+        .jni
+        .lookup_native(DTN, "initContext", CONTEXT)
+        .is_some()
+    {
         call_native(vm, DTN, "initContext", CONTEXT, this, &[ctx])?;
         return Ok(());
     }
-    let method = if vm.emu.ctx().jni
+    let method = if vm
+        .emu
+        .ctx()
+        .jni
         .lookup_native(DTN, "initNativeContext", CONTEXT_AND_PATH)
         .is_some()
     {
@@ -253,7 +281,14 @@ pub fn dtn_init_log(vm: &mut QSecVm, ctx: JniHandle, logger: JniHandle) -> Resul
         .lookup_native(DTN, "initNativeLog", CONTEXT_AND_LOGGER)
         .is_some()
     {
-        call_native(vm, DTN, "initNativeLog", CONTEXT_AND_LOGGER, this, &[ctx, logger])?;
+        call_native(
+            vm,
+            DTN,
+            "initNativeLog",
+            CONTEXT_AND_LOGGER,
+            this,
+            &[ctx, logger],
+        )?;
         return Ok(());
     }
     call_native(
@@ -295,7 +330,11 @@ pub fn qsec_do_something(vm: &mut QSecVm, ctx: JniHandle) -> Result<i32> {
 }
 
 pub fn qsec_get_est(vm: &mut QSecVm) -> Result<Vec<u8>> {
-    let ctx = vm.emu.ctx_mut().jni.new_instance("android/content/Context", None);
+    let ctx = vm
+        .emu
+        .ctx_mut()
+        .jni
+        .new_instance("android/content/Context", None);
     let this = vm.unique_instance("com/tencent/mobileqq/qsec/qsecest/QsecEst");
     let guid = vm.env_data().guid.clone();
     let j_guid = vm.emu.ctx_mut().jni.new_string(guid);
@@ -309,13 +348,7 @@ pub fn qsec_get_est(vm: &mut QSecVm) -> Result<Vec<u8>> {
         this,
         &[ctx, j_guid, j_empty],
     )?;
-    let bytes = vm
-        .emu
-        .ctx()
-        .jni
-        .get_bytes(ret_h)
-        .unwrap_or(&[])
-        .to_vec();
+    let bytes = vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec();
     vm.emu.ctx_mut().bridge.est_data = Some(bytes.clone());
     Ok(bytes)
 }
@@ -358,7 +391,11 @@ pub fn qsec_get_fekit_attach(
     cmd: &str,
     sub_cmd: &str,
 ) -> Result<Vec<u8>> {
-    let ctx = vm.emu.ctx_mut().jni.new_instance("android/content/Context", None);
+    let ctx = vm
+        .emu
+        .ctx_mut()
+        .jni
+        .new_instance("android/content/Context", None);
     let this = vm.unique_instance("com/tencent/mobileqq/qsec/qsecurity/QSec");
     let j_uin = vm.emu.ctx_mut().jni.new_string(uin);
     let j_cmd = vm.emu.ctx_mut().jni.new_string(cmd);
@@ -398,14 +435,20 @@ pub fn channel_init_report(vm: &mut QSecVm, qua: &str, version: &str) -> Result<
     const SIX_STRINGS: &str = "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V";
 
     let this = vm.unique_instance(CHANNEL_MANAGER);
-    if vm.emu.ctx().jni
+    if vm
+        .emu
+        .ctx()
+        .jni
         .lookup_native(CHANNEL_MANAGER, "initReport", NO_ARGS)
         .is_some()
     {
         call_native(vm, CHANNEL_MANAGER, "initReport", NO_ARGS, this, &[])?;
         return Ok(());
     }
-    let has_six_args = vm.emu.ctx().jni
+    let has_six_args = vm
+        .emu
+        .ctx()
+        .jni
         .lookup_native(CHANNEL_MANAGER, "initReport", SIX_STRINGS)
         .is_some();
     let device = vm.env_data().device;
@@ -513,7 +556,11 @@ pub fn bytedata_get_byte(
     salt: &[u8],
     guid: &str,
 ) -> Result<Vec<u8>> {
-    let ctx = vm.emu.ctx_mut().jni.new_instance("android/content/Context", None);
+    let ctx = vm
+        .emu
+        .ctx_mut()
+        .jni
+        .new_instance("android/content/Context", None);
     let this = vm.unique_instance("com/tencent/secprotocol/ByteData");
     let proc_name = format!("{}:MSF", vm.env_data().package_name);
     let str_items = ["1", "1", uin, data, guid, "0", "", "init", &proc_name];
@@ -543,10 +590,9 @@ pub fn bytedata_get_byte(
             sig,
             this,
             &[ctx, 1, 0, 0, 0, j_arr, j_empty, j_uin, j_salt],
-        ) {
-            if ret_h != 0 {
-                return Ok(vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec());
-            }
+        ) && ret_h != 0
+        {
+            return Ok(vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec());
         }
     }
     bail!("ByteData.getByte not registered or returned NULL")

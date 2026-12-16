@@ -51,13 +51,7 @@ unsafe extern "C" {
     fn uc_open(arch: Arch, mode: Mode, uc: *mut UcHandle) -> uc_error;
     fn uc_ctl(uc: UcHandle, control: ControlType, ...) -> uc_error;
     fn uc_close(uc: UcHandle) -> uc_error;
-    fn uc_emu_start(
-        uc: UcHandle,
-        begin: u64,
-        until: u64,
-        timeout: u64,
-        count: usize,
-    ) -> uc_error;
+    fn uc_emu_start(uc: UcHandle, begin: u64, until: u64, timeout: u64, count: usize) -> uc_error;
     fn uc_emu_stop(uc: UcHandle) -> uc_error;
     fn uc_mem_map(uc: UcHandle, address: u64, size: usize, perms: u32) -> uc_error;
     fn uc_mem_map_ptr(
@@ -499,8 +493,12 @@ impl DarwinProfile {
         };
         Self {
             bundle_id: bundle.bundle_id.clone(),
-            bundle_path: "/var/containers/Bundle/Application/11223344-5566-4778-899A-AABBCCDDEEFF/QQ.app".into(),
-            exec_path: "/var/containers/Bundle/Application/11223344-5566-4778-899A-AABBCCDDEEFF/QQ.app/QQ".into(),
+            bundle_path:
+                "/var/containers/Bundle/Application/11223344-5566-4778-899A-AABBCCDDEEFF/QQ.app"
+                    .into(),
+            exec_path:
+                "/var/containers/Bundle/Application/11223344-5566-4778-899A-AABBCCDDEEFF/QQ.app/QQ"
+                    .into(),
             short_version: bundle.short_version.clone(),
             bundle_version: bundle.bundle_version.clone(),
             machine: machine.into(),
@@ -630,17 +628,18 @@ impl MacEmuCtx {
         // Check if it's a Mach-O __cfstring constant NSString literal:
         // struct CFConstantString { void* isa; uint64_t flags; const char* data; uint64_t len; }
         let in_cfstring_sect = handle >= self.cfstring_range.0 && handle < self.cfstring_range.1;
-        if in_cfstring_sect || (handle >= self.image_base && handle < self.image_end) {
-            if in_cfstring_sect || uc.read_u64(handle).ok() == Some(self.cfstring_class_addr) {
-                let data_ptr = uc.read_u64(handle + 16).unwrap_or(0);
-                let len = uc.read_u64(handle + 24).unwrap_or(0) as usize;
-                if data_ptr != 0 && len < 65536 {
-                    if let Ok(bytes) = uc.mem_read_vec(data_ptr, len) {
-                        return Some(String::from_utf8_lossy(&bytes).into_owned());
-                    }
-                }
-                return Some(String::new());
+        if (in_cfstring_sect || (handle >= self.image_base && handle < self.image_end))
+            && (in_cfstring_sect || uc.read_u64(handle).ok() == Some(self.cfstring_class_addr))
+        {
+            let data_ptr = uc.read_u64(handle + 16).unwrap_or(0);
+            let len = uc.read_u64(handle + 24).unwrap_or(0) as usize;
+            if data_ptr != 0
+                && len < 65536
+                && let Ok(bytes) = uc.mem_read_vec(data_ptr, len)
+            {
+                return Some(String::from_utf8_lossy(&bytes).into_owned());
             }
+            return Some(String::new());
         }
         None
     }
@@ -779,7 +778,10 @@ impl MacPcSigner {
         if debug {
             eprintln!(
                 "[pc-mac] discovered targets: sign={:#x} init={:?} reg_storage={:?} reg_chan={:?}",
-                targets.sign_va, targets.fekit_init_va, targets.reg_storage_va, targets.reg_channel_va
+                targets.sign_va,
+                targets.fekit_init_va,
+                targets.reg_storage_va,
+                targets.reg_channel_va
             );
         }
 
@@ -880,7 +882,13 @@ impl MacPcSigner {
                 _,
                 _,
             ] = info;
-            apply_dyld_rebase(slice, rebase_off as usize, rebase_sz as usize, &seg_vms, img)?;
+            apply_dyld_rebase(
+                slice,
+                rebase_off as usize,
+                rebase_sz as usize,
+                &seg_vms,
+                img,
+            )?;
 
             let mut resolve_bind = |sym: &str| -> Result<u64> {
                 if let Some(&addr) = ffi_type_addrs.get(sym) {
@@ -900,14 +908,21 @@ impl MacPcSigner {
                         next_dummy_data += 16;
                         Ok(a)
                     }
-                    "___stderrp" | "___stdoutp" | "___stdinp" | "_kCFAllocatorDefault"
-                    | "_kCFBooleanTrue" | "_kCFBooleanFalse" | "_kCFTypeDictionaryKeyCallBacks"
+                    "___stderrp"
+                    | "___stdoutp"
+                    | "___stdinp"
+                    | "_kCFAllocatorDefault"
+                    | "_kCFBooleanTrue"
+                    | "_kCFBooleanFalse"
+                    | "_kCFTypeDictionaryKeyCallBacks"
                     | "_kCFTypeDictionaryValueCallBacks" => {
                         let a = next_dummy_data;
                         next_dummy_data += 16;
                         Ok(a)
                     }
-                    _ if sym.starts_with("_kSec") || sym.starts_with("_NS") && sym.ends_with("Notification") => {
+                    _ if sym.starts_with("_kSec")
+                        || sym.starts_with("_NS") && sym.ends_with("Notification") =>
+                    {
                         Ok(intern_ext(sym))
                     }
                     _ => stubs.intern(&uc, sym),
@@ -954,7 +969,10 @@ impl MacPcSigner {
             )?;
         }
         if debug {
-            eprintln!("[pc-mac] parsed {} internal ObjC classes", int_classes.len());
+            eprintln!(
+                "[pc-mac] parsed {} internal ObjC classes",
+                int_classes.len()
+            );
         }
 
         // Collect FEKit-range __mod_init_func entries (within +/- 0x400000 of sign_va)
@@ -971,7 +989,10 @@ impl MacPcSigner {
             }
         }
         if debug {
-            eprintln!("[pc-mac] found {} FEKit __mod_init_func initializers", fekit_inits.len());
+            eprintln!(
+                "[pc-mac] found {} FEKit __mod_init_func initializers",
+                fekit_inits.len()
+            );
         }
 
         uc.mem_map_host(IMAGE_BASE, image_mem, prot_all)?;
@@ -1207,8 +1228,10 @@ fn extract_arm64_macho_slice(data: &[u8]) -> Result<&[u8]> {
         for i in 0..nfat {
             let off = 8 + i * 20;
             let cputype = u32::from_be_bytes(data[off..off + 4].try_into().unwrap());
-            let slice_off = u32::from_be_bytes(data[off + 8..off + 12].try_into().unwrap()) as usize;
-            let slice_sz = u32::from_be_bytes(data[off + 12..off + 16].try_into().unwrap()) as usize;
+            let slice_off =
+                u32::from_be_bytes(data[off + 8..off + 12].try_into().unwrap()) as usize;
+            let slice_sz =
+                u32::from_be_bytes(data[off + 12..off + 16].try_into().unwrap()) as usize;
             if cputype == CPU_TYPE_ARM64 {
                 return data
                     .get(slice_off..slice_off + slice_sz)
@@ -1348,15 +1371,16 @@ where
     let mut addend = 0i64;
     let mut sym = String::new();
 
-    let mut do_bind = |img: &mut [u8], seg_idx: usize, seg_off: u64, sym: &str, addend: i64| -> Result<()> {
-        let base = seg_vms.get(seg_idx).copied().unwrap_or(0);
-        let addr = (base + seg_off) as usize;
-        if addr + 8 <= img.len() && !sym.is_empty() {
-            let val = resolve(sym)?.wrapping_add(addend as u64);
-            img[addr..addr + 8].copy_from_slice(&val.to_le_bytes());
-        }
-        Ok(())
-    };
+    let mut do_bind =
+        |img: &mut [u8], seg_idx: usize, seg_off: u64, sym: &str, addend: i64| -> Result<()> {
+            let base = seg_vms.get(seg_idx).copied().unwrap_or(0);
+            let addr = (base + seg_off) as usize;
+            if addr + 8 <= img.len() && !sym.is_empty() {
+                let val = resolve(sym)?.wrapping_add(addend as u64);
+                img[addr..addr + 8].copy_from_slice(&val.to_le_bytes());
+            }
+            Ok(())
+        };
 
     while p < end {
         let byte = slice[p];
@@ -1364,7 +1388,7 @@ where
         let op = byte & 0xf0;
         let imm = byte & 0x0f;
         match op {
-            0x00 => {} // DONE (in lazy_bind there are multiple DONE markers)
+            0x00 => {}               // DONE (in lazy_bind there are multiple DONE markers)
             0x10 | 0x30 | 0x50 => {} // dylib ordinal / special / type
             0x20 => {
                 let _ = read_uleb(slice, &mut p);
@@ -1722,18 +1746,18 @@ fn dispatch_mac_stub(
         // --- Our FEKit bridge callbacks ---
         "__reqsign_storage_read" => {
             let key = uc.read_cstr(a[0], 512).unwrap_or_default();
-            if let Some(val) = ctx.kv_store.get(&key).cloned() {
-                if let Some(buf) = ctx.heap.alloc(val.len() + 1, 8) {
-                    let _ = uc.mem_write(buf, &val);
-                    let _ = uc.mem_write(buf + val.len() as u64, &[0]);
-                    if a[1] != 0 {
-                        let _ = uc.write_u64(a[1], buf);
-                    }
-                    if a[2] != 0 {
-                        let _ = uc.write_u64(a[2], val.len() as u64);
-                    }
-                    return 0;
+            if let Some(val) = ctx.kv_store.get(&key).cloned()
+                && let Some(buf) = ctx.heap.alloc(val.len() + 1, 8)
+            {
+                let _ = uc.mem_write(buf, &val);
+                let _ = uc.mem_write(buf + val.len() as u64, &[0]);
+                if a[1] != 0 {
+                    let _ = uc.write_u64(a[1], buf);
                 }
+                if a[2] != 0 {
+                    let _ = uc.write_u64(a[2], val.len() as u64);
+                }
+                return 0;
             }
             1
         }
@@ -1791,11 +1815,15 @@ fn dispatch_mac_stub(
             if target_fn == 0 {
                 return 0;
             }
-            let rdesc = ctx.ffi_types.get(&cif.rtype_addr).copied().unwrap_or(FfiTypeDesc {
-                size: 8,
-                is_float: false,
-                is_signed: false,
-            });
+            let rdesc = ctx
+                .ffi_types
+                .get(&cif.rtype_addr)
+                .copied()
+                .unwrap_or(FfiTypeDesc {
+                    size: 8,
+                    is_float: false,
+                    is_signed: false,
+                });
             let caller_lr = uc.reg_read(reg64::LR).unwrap_or(RET_ADDR);
             let orig_sp = uc.reg_read(reg64::SP).unwrap_or(STACK_TOP);
 
@@ -1820,17 +1848,29 @@ fn dispatch_mac_stub(
                     match desc.size {
                         1 => {
                             let v = uc.read_u8(p).unwrap_or(0);
-                            if desc.is_signed { v as i8 as i64 as u64 } else { v as u64 }
+                            if desc.is_signed {
+                                v as i8 as i64 as u64
+                            } else {
+                                v as u64
+                            }
                         }
                         2 => {
                             let mut b = [0u8; 2];
                             let _ = uc.mem_read(p, &mut b);
                             let v = u16::from_le_bytes(b);
-                            if desc.is_signed { v as i16 as i64 as u64 } else { v as u64 }
+                            if desc.is_signed {
+                                v as i16 as i64 as u64
+                            } else {
+                                v as u64
+                            }
                         }
                         4 => {
                             let v = uc.read_u32(p).unwrap_or(0);
-                            if desc.is_signed { v as i32 as i64 as u64 } else { v as u64 }
+                            if desc.is_signed {
+                                v as i32 as i64 as u64
+                            } else {
+                                v as u64
+                            }
                         }
                         _ => uc.read_u64(p).unwrap_or(0),
                     }
@@ -1867,8 +1907,14 @@ fn dispatch_mac_stub(
             let _ = uc.reg_write(reg64::SP, frame_sp);
 
             let int_regs = [
-                reg64::X0, reg64::X1, reg64::X2, reg64::X3,
-                reg64::X4, reg64::X5, reg64::X6, reg64::X7,
+                reg64::X0,
+                reg64::X1,
+                reg64::X2,
+                reg64::X3,
+                reg64::X4,
+                reg64::X5,
+                reg64::X6,
+                reg64::X7,
             ];
             for (i, &r) in int_regs.iter().enumerate() {
                 if let Some(&v) = int_args.get(i) {
@@ -1957,12 +2003,12 @@ fn dispatch_mac_stub(
             let receiver = uc.read_u64(a[0]).unwrap_or(0);
             let cls = uc.read_u64(a[0] + 8).unwrap_or(0);
             let sel = uc.read_cstr(a[1], 256).unwrap_or_default();
-            if let Some(info) = ctx.int_classes.get(&cls).cloned() {
-                if let Some(imp) = ctx.lookup_internal_imp(info.superclass, &sel, false) {
-                    let _ = uc.reg_write(reg64::X0, receiver);
-                    *tail_call = Some(imp);
-                    return 0;
-                }
+            if let Some(info) = ctx.int_classes.get(&cls).cloned()
+                && let Some(imp) = ctx.lookup_internal_imp(info.superclass, &sel, false)
+            {
+                let _ = uc.reg_write(reg64::X0, receiver);
+                *tail_call = Some(imp);
+                return 0;
             }
             // Default [super init] returns receiver
             if sel == "init" { receiver } else { 0 }
@@ -1978,12 +2024,12 @@ fn dispatch_mac_stub(
                     let zeros = vec![0u8; sz];
                     let _ = uc.mem_write(inst, &zeros);
                     let _ = uc.write_u64(inst, cls);
-                    if name == "_objc_alloc_init" {
-                        if let Some(imp) = ctx.lookup_internal_imp(cls, "init", false) {
-                            let _ = uc.reg_write(reg64::X0, inst);
-                            *tail_call = Some(imp);
-                            return 0;
-                        }
+                    if name == "_objc_alloc_init"
+                        && let Some(imp) = ctx.lookup_internal_imp(cls, "init", false)
+                    {
+                        let _ = uc.reg_write(reg64::X0, inst);
+                        *tail_call = Some(imp);
+                        return 0;
                     }
                     return inst;
                 }
@@ -2052,12 +2098,12 @@ fn dispatch_mac_stub(
             if ctx.int_classes.contains_key(&obj) {
                 return u64::from(ctx.lookup_internal_imp(obj, &sel, true).is_some());
             }
-            if obj >= HEAP_BASE && obj < HEAP_BASE + HEAP_SIZE as u64 {
-                if let Ok(isa) = uc.read_u64(obj) {
-                    if ctx.int_classes.contains_key(&isa) {
-                        return u64::from(ctx.lookup_internal_imp(isa, &sel, false).is_some());
-                    }
-                }
+            if obj >= HEAP_BASE
+                && obj < HEAP_BASE + HEAP_SIZE as u64
+                && let Ok(isa) = uc.read_u64(obj)
+                && ctx.int_classes.contains_key(&isa)
+            {
+                return u64::from(ctx.lookup_internal_imp(isa, &sel, false).is_some());
             }
             0
         }
@@ -2070,10 +2116,18 @@ fn dispatch_mac_stub(
             if let Some(cls_name) = ctx.ext_classes.get(&cls) {
                 if let Some(so) = ctx.synth_objs.get(&obj) {
                     return u64::from(match (so, cls_name.as_str()) {
-                        (SyntheticObj::String(_), "NSString" | "NSMutableString" | "NSObject") => true,
+                        (SyntheticObj::String(_), "NSString" | "NSMutableString" | "NSObject") => {
+                            true
+                        }
                         (SyntheticObj::Data(_), "NSData" | "NSMutableData" | "NSObject") => true,
-                        (SyntheticObj::Array(_), "NSArray" | "NSMutableArray" | "NSSet" | "NSMutableSet" | "NSObject") => true,
-                        (SyntheticObj::Dict(_), "NSDictionary" | "NSMutableDictionary" | "NSObject") => true,
+                        (
+                            SyntheticObj::Array(_),
+                            "NSArray" | "NSMutableArray" | "NSSet" | "NSMutableSet" | "NSObject",
+                        ) => true,
+                        (
+                            SyntheticObj::Dict(_),
+                            "NSDictionary" | "NSMutableDictionary" | "NSObject",
+                        ) => true,
                         (SyntheticObj::Number(_), "NSNumber" | "NSValue" | "NSObject") => true,
                         _ => cls_name == "NSObject",
                     });
@@ -2086,7 +2140,10 @@ fn dispatch_mac_stub(
                     return u64::from(matches!(cls_name.as_str(), "NSString" | "NSObject"));
                 }
                 if obj >= ctx.intobj_range.0 && obj < ctx.intobj_range.1 {
-                    return u64::from(matches!(cls_name.as_str(), "NSNumber" | "NSValue" | "NSObject"));
+                    return u64::from(matches!(
+                        cls_name.as_str(),
+                        "NSNumber" | "NSValue" | "NSObject"
+                    ));
                 }
                 if obj >= ctx.arrayobj_range.0 && obj < ctx.arrayobj_range.1 {
                     return u64::from(matches!(cls_name.as_str(), "NSArray" | "NSObject"));
@@ -2293,10 +2350,10 @@ fn dispatch_mac_stub(
             let Some(new_ptr) = ctx.heap.alloc(new_sz, 16) else {
                 return 0;
             };
-            if old_sz > 0 {
-                if let Ok(data) = uc.mem_read_vec(old, old_sz.min(new_sz)) {
-                    let _ = uc.mem_write(new_ptr, &data);
-                }
+            if old_sz > 0
+                && let Ok(data) = uc.mem_read_vec(old, old_sz.min(new_sz))
+            {
+                let _ = uc.mem_write(new_ptr, &data);
             }
             ctx.heap.free(old);
             new_ptr
@@ -2366,9 +2423,13 @@ fn dispatch_mac_stub(
             libcpp_darwin_string_write(ctx, uc, a[0], &cur);
             a[0]
         }
-        "__ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EEPKS6_RKS9_" => {
+        "__ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EEPKS6_RKS9_" =>
+        {
             // std::string operator+(const char* lhs, const std::string& rhs) -> sret in X8
-            let mut out = uc.read_cstr(a[0], 1024 * 1024).unwrap_or_default().into_bytes();
+            let mut out = uc
+                .read_cstr(a[0], 1024 * 1024)
+                .unwrap_or_default()
+                .into_bytes();
             let rhs = libcpp_darwin_string_read(uc, a[1]);
             out.extend_from_slice(&rhs);
             let out_ptr = uc.reg_read(reg64::X8).unwrap_or(0);
@@ -2406,12 +2467,11 @@ fn dispatch_mac_stub(
         }
         "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev"
         | "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED2Ev" => {
-            if let Ok(b23) = uc.read_u8(a[0] + 23) {
-                if (b23 & 0x80) != 0 {
-                    if let Ok(p) = uc.read_u64(a[0]) {
-                        ctx.heap.free(p);
-                    }
-                }
+            if let Ok(b23) = uc.read_u8(a[0] + 23)
+                && (b23 & 0x80) != 0
+                && let Ok(p) = uc.read_u64(a[0])
+            {
+                ctx.heap.free(p);
             }
             let _ = uc.mem_write(a[0], &[0u8; 24]);
             a[0]
@@ -2541,10 +2601,12 @@ fn dispatch_mac_stub(
         // --- Memory / String ---
         "_memcpy" | "___memcpy_chk" | "_memmove" | "___memmove_chk" => {
             let n = a[2] as usize;
-            if n > 0 && a[0] != 0 && a[1] != 0 {
-                if let Ok(buf) = uc.mem_read_vec(a[1], n) {
-                    let _ = uc.mem_write(a[0], &buf);
-                }
+            if n > 0
+                && a[0] != 0
+                && a[1] != 0
+                && let Ok(buf) = uc.mem_read_vec(a[1], n)
+            {
+                let _ = uc.mem_write(a[0], &buf);
             }
             a[0]
         }
@@ -2574,7 +2636,10 @@ fn dispatch_mac_stub(
                 std::cmp::Ordering::Greater => 1,
             }
         }
-        "_strlen" => uc.read_cstr(a[0], 1024 * 1024).map(|s| s.len() as u64).unwrap_or(0),
+        "_strlen" => uc
+            .read_cstr(a[0], 1024 * 1024)
+            .map(|s| s.len() as u64)
+            .unwrap_or(0),
         "_strcmp" => {
             let s1 = uc.read_cstr(a[0], 65536).unwrap_or_default();
             let s2 = uc.read_cstr(a[1], 65536).unwrap_or_default();
@@ -2723,7 +2788,11 @@ fn dispatch_mac_stub(
             // OR if ffi_prep_cif_var pushed stack args; otherwise read from a[3..8]!
             let lr = uc.reg_read(reg64::LR).unwrap_or(0);
             let mut vargs = Vec::new();
-            if lr == ctx.ffi_ret_stub && a[3] != 0 && uc.read_u64(sp).unwrap_or(0) == ctx.tls_keys.get(&0xffff_ff01).copied().unwrap_or(u64::MAX) {
+            if lr == ctx.ffi_ret_stub
+                && a[3] != 0
+                && uc.read_u64(sp).unwrap_or(0)
+                    == ctx.tls_keys.get(&0xffff_ff01).copied().unwrap_or(u64::MAX)
+            {
                 for &v in &a[3..] {
                     vargs.push(v);
                 }
@@ -2731,7 +2800,10 @@ fn dispatch_mac_stub(
                 // Check if save_base == sp (no stack args were pushed by ffi_call)
                 let depth = ctx.tls_keys.get(&0xffff_ff00).copied().unwrap_or(0);
                 let top_save = if depth > 0 {
-                    ctx.tls_keys.get(&(0xffff_ff01 + depth - 1)).copied().unwrap_or(0)
+                    ctx.tls_keys
+                        .get(&(0xffff_ff01 + depth - 1))
+                        .copied()
+                        .unwrap_or(0)
                 } else {
                     0
                 };
@@ -2863,7 +2935,9 @@ fn dispatch_mac_stub(
         }
         "_freeifaddrs" => 0,
         "_mach_host_self" => 1,
-        "_host_info" | "_CFNetworkCopySystemProxySettings" | "_SCNetworkReachabilityCreateWithName" => 0,
+        "_host_info"
+        | "_CFNetworkCopySystemProxySettings"
+        | "_SCNetworkReachabilityCreateWithName" => 0,
         "_sysctl" => (-1i64) as u64,
         "_sysctlbyname" => {
             let key = uc.read_cstr(a[0], 256).unwrap_or_default();
@@ -3023,7 +3097,10 @@ fn dispatch_objc_msg_send(
                     *tail_call = Some(imp);
                     return 0;
                 }
-                if ctx.unimpl_logged.insert(format!("+[{}.{}]", info.name, sel)) {
+                if ctx
+                    .unimpl_logged
+                    .insert(format!("+[{}.{}]", info.name, sel))
+                {
                     eprintln!("[pc-mac] UNIMPL class method +[{} {}]", info.name, sel);
                 }
                 return 0;
@@ -3032,30 +3109,33 @@ fn dispatch_objc_msg_send(
     }
 
     // 2. Internal Mach-O ObjC instance (heap-allocated with isa pointing to int_classes)
-    if receiver >= HEAP_BASE && receiver < HEAP_BASE + HEAP_SIZE as u64 {
-        if let Ok(isa) = uc.read_u64(receiver) {
-            if let Some(info) = ctx.int_classes.get(&isa).cloned() {
-                if let Some(imp) = ctx.lookup_internal_imp(isa, &sel, false) {
-                    *tail_call = Some(imp);
-                    return 0;
-                }
-                return match sel.as_str() {
-                    "init" | "self" | "retain" | "autorelease" | "copy" => receiver,
-                    "release" | "dealloc" => 0,
-                    "class" => isa,
-                    "respondsToSelector:" => {
-                        let q = uc.read_cstr(a[2], 256).unwrap_or_default();
-                        u64::from(ctx.lookup_internal_imp(isa, &q, false).is_some())
-                    }
-                    _ => {
-                        if ctx.unimpl_logged.insert(format!("-[{}.{}]", info.name, sel)) {
-                            eprintln!("[pc-mac] UNIMPL instance method -[{} {}]", info.name, sel);
-                        }
-                        0
-                    }
-                };
-            }
+    if receiver >= HEAP_BASE
+        && receiver < HEAP_BASE + HEAP_SIZE as u64
+        && let Ok(isa) = uc.read_u64(receiver)
+        && let Some(info) = ctx.int_classes.get(&isa).cloned()
+    {
+        if let Some(imp) = ctx.lookup_internal_imp(isa, &sel, false) {
+            *tail_call = Some(imp);
+            return 0;
         }
+        return match sel.as_str() {
+            "init" | "self" | "retain" | "autorelease" | "copy" => receiver,
+            "release" | "dealloc" => 0,
+            "class" => isa,
+            "respondsToSelector:" => {
+                let q = uc.read_cstr(a[2], 256).unwrap_or_default();
+                u64::from(ctx.lookup_internal_imp(isa, &q, false).is_some())
+            }
+            _ => {
+                if ctx
+                    .unimpl_logged
+                    .insert(format!("-[{}.{}]", info.name, sel))
+                {
+                    eprintln!("[pc-mac] UNIMPL instance method -[{} {}]", info.name, sel);
+                }
+                0
+            }
+        };
     }
 
     // 3. External Foundation/Cocoa class object
@@ -3071,8 +3151,12 @@ fn dispatch_objc_msg_send(
         if receiver >= ctx.intobj_range.0 && receiver < ctx.intobj_range.1 {
             let n = uc.read_u64(receiver + 16).unwrap_or(0) as i64;
             return match sel.as_str() {
-                "intValue" | "integerValue" | "longLongValue" | "unsignedIntegerValue"
-                | "unsignedIntValue" | "unsignedLongLongValue" => n as u64,
+                "intValue"
+                | "integerValue"
+                | "longLongValue"
+                | "unsignedIntegerValue"
+                | "unsignedIntValue"
+                | "unsignedLongLongValue" => n as u64,
                 "boolValue" => u64::from(n != 0),
                 "stringValue" => ctx.alloc_synth(SyntheticObj::String(n.to_string())),
                 "copy" | "retain" | "autorelease" => receiver,
@@ -3112,8 +3196,12 @@ fn dispatch_objc_msg_send(
             SyntheticObj::Array(arr) => dispatch_nsarray_method(ctx, uc, receiver, &arr, &sel, a),
             SyntheticObj::Dict(map) => dispatch_nsdict_method(ctx, uc, receiver, &map, &sel, a),
             SyntheticObj::Number(n) => match sel.as_str() {
-                "intValue" | "integerValue" | "longLongValue" | "unsignedIntegerValue"
-                | "unsignedIntValue" | "unsignedLongLongValue" => n as u64,
+                "intValue"
+                | "integerValue"
+                | "longLongValue"
+                | "unsignedIntegerValue"
+                | "unsignedIntValue"
+                | "unsignedLongLongValue" => n as u64,
                 "boolValue" => u64::from(n != 0),
                 "stringValue" => ctx.alloc_synth(SyntheticObj::String(n.to_string())),
                 "copy" | "retain" | "autorelease" => receiver,
@@ -3153,7 +3241,10 @@ fn dispatch_ext_class_method(
         ("NSString" | "NSMutableString", "string" | "stringWithCapacity:") => {
             ctx.alloc_synth(SyntheticObj::String(String::new()))
         }
-        ("NSString" | "NSMutableString", "stringWithUTF8String:" | "stringWithCString:encoding:") => {
+        (
+            "NSString" | "NSMutableString",
+            "stringWithUTF8String:" | "stringWithCString:encoding:",
+        ) => {
             let s = uc.read_cstr(a[2], 1024 * 1024).unwrap_or_default();
             ctx.alloc_synth(SyntheticObj::String(s))
         }
@@ -3191,7 +3282,10 @@ fn dispatch_ext_class_method(
         ("NSArray" | "NSMutableArray" | "NSSet" | "NSMutableSet", "array" | "set") => {
             ctx.alloc_synth(SyntheticObj::Array(Vec::new()))
         }
-        ("NSArray" | "NSMutableArray" | "NSSet" | "NSMutableSet", "arrayWithObjects:count:" | "setWithObjects:count:") => {
+        (
+            "NSArray" | "NSMutableArray" | "NSSet" | "NSMutableSet",
+            "arrayWithObjects:count:" | "setWithObjects:count:",
+        ) => {
             let count = (a[3] as usize).min(4096);
             let mut items = Vec::with_capacity(count);
             for i in 0..count {
@@ -3206,9 +3300,10 @@ fn dispatch_ext_class_method(
                 ctx.alloc_synth(SyntheticObj::Array(Vec::new()))
             }
         }
-        ("NSDictionary" | "NSMutableDictionary", "dictionary" | "dictionaryWithCapacity:" | "dictionaryWithObjectsAndKeys:") => {
-            ctx.alloc_synth(SyntheticObj::Dict(HashMap::new()))
-        }
+        (
+            "NSDictionary" | "NSMutableDictionary",
+            "dictionary" | "dictionaryWithCapacity:" | "dictionaryWithObjectsAndKeys:",
+        ) => ctx.alloc_synth(SyntheticObj::Dict(HashMap::new())),
         ("NSDictionary" | "NSMutableDictionary", "dictionaryWithObjects:forKeys:count:") => {
             let count = (a[4] as usize).min(4096);
             let mut map = HashMap::new();
@@ -3256,11 +3351,15 @@ fn dispatch_ext_class_method(
         ("NSJSONSerialization", "dataWithJSONObject:options:error:") => {
             ctx.alloc_synth(SyntheticObj::Data(b"{}".to_vec()))
         }
-        ("NSKeyedArchiver", "archivedDataWithRootObject:" | "archivedDataWithRootObject:requiringSecureCoding:error:") => {
-            ctx.alloc_synth(SyntheticObj::Data(Vec::new()))
-        }
+        (
+            "NSKeyedArchiver",
+            "archivedDataWithRootObject:"
+            | "archivedDataWithRootObject:requiringSecureCoding:error:",
+        ) => ctx.alloc_synth(SyntheticObj::Data(Vec::new())),
         ("NSBundle", "mainBundle") => ctx.alloc_synth(SyntheticObj::Singleton("NSBundle".into())),
-        ("UIDevice", "currentDevice") => ctx.alloc_synth(SyntheticObj::Singleton("UIDevice".into())),
+        ("UIDevice", "currentDevice") => {
+            ctx.alloc_synth(SyntheticObj::Singleton("UIDevice".into()))
+        }
         ("UIScreen", "mainScreen") => ctx.alloc_synth(SyntheticObj::Singleton("UIScreen".into())),
         ("UIApplication", "sharedApplication") => {
             ctx.alloc_synth(SyntheticObj::Singleton("UIApplication".into()))
@@ -3337,7 +3436,9 @@ fn dispatch_nsstring_method(
             handle
         }
         "initWithBytes:length:encoding:" => {
-            let bytes = uc.mem_read_vec(a[2], (a[3] as usize).min(1024 * 1024)).unwrap_or_default();
+            let bytes = uc
+                .mem_read_vec(a[2], (a[3] as usize).min(1024 * 1024))
+                .unwrap_or_default();
             let v = String::from_utf8_lossy(&bytes).into_owned();
             ctx.synth_objs.insert(handle, SyntheticObj::String(v));
             ctx.cstr_cache.remove(&handle);
@@ -3399,7 +3500,9 @@ fn dispatch_nsstring_method(
             let p = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
             u64::from(s.contains(&p))
         }
-        "intValue" | "integerValue" | "longLongValue" => s.trim().parse::<i64>().unwrap_or(0) as u64,
+        "intValue" | "integerValue" | "longLongValue" => {
+            s.trim().parse::<i64>().unwrap_or(0) as u64
+        }
         "componentsSeparatedByString:" => {
             let sep = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
             let parts: Vec<u64> = if sep.is_empty() {
@@ -3416,7 +3519,10 @@ fn dispatch_nsstring_method(
         }
         "isKindOfClass:" => {
             if let Some(cls_name) = ctx.ext_classes.get(&a[2]) {
-                u64::from(matches!(cls_name.as_str(), "NSString" | "NSMutableString" | "NSObject"))
+                u64::from(matches!(
+                    cls_name.as_str(),
+                    "NSString" | "NSMutableString" | "NSObject"
+                ))
             } else {
                 0
             }
@@ -3464,10 +3570,11 @@ fn dispatch_nsdata_method(
         "appendBytes:length:" => {
             let len = (a[3] as usize).min(16 * 1024 * 1024);
             let mut next = d.to_vec();
-            if a[2] != 0 && len > 0 {
-                if let Ok(extra) = uc.mem_read_vec(a[2], len) {
-                    next.extend_from_slice(&extra);
-                }
+            if a[2] != 0
+                && len > 0
+                && let Ok(extra) = uc.mem_read_vec(a[2], len)
+            {
+                next.extend_from_slice(&extra);
             }
             ctx.synth_objs.insert(handle, SyntheticObj::Data(next));
             ctx.data_cache.remove(&handle);
@@ -3486,7 +3593,11 @@ fn dispatch_nsdata_method(
             let loc = a[2] as usize;
             let len = a[3] as usize;
             let end = loc.saturating_add(len).min(d.len());
-            let sub = if loc < d.len() { d[loc..end].to_vec() } else { Vec::new() };
+            let sub = if loc < d.len() {
+                d[loc..end].to_vec()
+            } else {
+                Vec::new()
+            };
             ctx.alloc_synth(SyntheticObj::Data(sub))
         }
         "copy" | "copyWithZone:" | "mutableCopy" | "retain" | "autorelease" => {
@@ -3544,7 +3655,10 @@ fn dispatch_nsarray_method(
         }
         "containsObject:" => {
             if let Some(needle) = ctx.read_objc_string(uc, a[2]) {
-                return u64::from(arr.iter().any(|&h| ctx.read_objc_string(uc, h).as_deref() == Some(needle.as_str())));
+                return u64::from(
+                    arr.iter()
+                        .any(|&h| ctx.read_objc_string(uc, h).as_deref() == Some(needle.as_str())),
+                );
             }
             u64::from(arr.contains(&a[2]))
         }
@@ -3695,7 +3809,11 @@ fn dispatch_singleton_method(
             0
         }
         ("UIScreen", "scale") => {
-            let s = if ctx.profile.idiom == 1 { 2.0f64 } else { 3.0f64 };
+            let s = if ctx.profile.idiom == 1 {
+                2.0f64
+            } else {
+                3.0f64
+            };
             let _ = _uc.reg_write(RegisterARM64::D0 as c_int, s.to_bits());
             0
         }
@@ -3743,13 +3861,17 @@ fn dispatch_singleton_method(
         ("NSUUID", "UUIDString") => ctx.alloc_synth(SyntheticObj::String(
             "11223344-5566-4778-899A-AABBCCDDEEFF".into(),
         )),
-        ("NSTimeZone", "name") => {
-            ctx.alloc_synth(SyntheticObj::String("Asia/Shanghai".into()))
-        }
+        ("NSTimeZone", "name") => ctx.alloc_synth(SyntheticObj::String("Asia/Shanghai".into())),
         ("NSTimeZone", "secondsFromGMT") => 28800,
         ("NSLocale", "localeIdentifier") => ctx.alloc_synth(SyntheticObj::String("zh_CN".into())),
-        ("NSNotificationCenter", "addObserver:selector:name:object:" | "addObserverForName:object:queue:usingBlock:") => 0,
-        ("NSUserDefaults", "dataForKey:" | "objectForKey:" | "stringForKey:" | "dictionaryForKey:") => 0,
+        (
+            "NSNotificationCenter",
+            "addObserver:selector:name:object:" | "addObserverForName:object:queue:usingBlock:",
+        ) => 0,
+        (
+            "NSUserDefaults",
+            "dataForKey:" | "objectForKey:" | "stringForKey:" | "dictionaryForKey:",
+        ) => 0,
         ("NSUserDefaults", "initWithSuiteName:") => {
             ctx.alloc_synth(SyntheticObj::Singleton("NSUserDefaults".into()))
         }
@@ -3768,12 +3890,7 @@ fn dispatch_singleton_method(
     }
 }
 
-fn dispatch_ios_delegate_method(
-    ctx: &mut MacEmuCtx,
-    uc: &UcArm64,
-    sel: &str,
-    a: [u64; 8],
-) -> u64 {
+fn dispatch_ios_delegate_method(ctx: &mut MacEmuCtx, uc: &UcArm64, sel: &str, a: [u64; 8]) -> u64 {
     match sel {
         "sendMessageWithCmd:data:callbackId:" => {
             let cmd = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
@@ -3923,13 +4040,7 @@ fn libcpp_darwin_string_write(ctx: &mut MacEmuCtx, uc: &UcArm64, addr: u64, data
     }
 }
 
-fn libcpp_darwin_string_assign(
-    ctx: &mut MacEmuCtx,
-    uc: &UcArm64,
-    this: u64,
-    src: u64,
-    len: usize,
-) {
+fn libcpp_darwin_string_assign(ctx: &mut MacEmuCtx, uc: &UcArm64, this: u64, src: u64, len: usize) {
     let data = if src != 0 && len > 0 {
         uc.mem_read_vec(src, len.min(16 * 1024 * 1024))
             .unwrap_or_default()
@@ -4105,7 +4216,7 @@ fn next_prime(n: u64) -> u64 {
     if n <= 2 {
         return 2;
     }
-    let mut cand = if n % 2 == 0 { n + 1 } else { n };
+    let mut cand = if n.is_multiple_of(2) { n + 1 } else { n };
     loop {
         let mut is_p = true;
         let mut d = 3u64;
@@ -4147,7 +4258,7 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
@@ -4286,11 +4397,7 @@ fn segs_write_u64(segs: &mut [MappedSeg], va: u64, val: u64) {
     }
 }
 
-fn parse_ios_method_list(
-    segs: &[MappedSeg],
-    ml_va: u64,
-    out: &mut HashMap<String, u64>,
-) {
+fn parse_ios_method_list(segs: &[MappedSeg], ml_va: u64, out: &mut HashMap<String, u64>) {
     if ml_va == 0 {
         return;
     }
@@ -4723,7 +4830,18 @@ impl IosSigner {
             objc_data_range,
         ];
         if let Some(info) = dyld_info {
-            let [_, _, bind_off, bind_sz, weak_off, weak_sz, lazy_off, lazy_sz, _, _] = info;
+            let [
+                _,
+                _,
+                bind_off,
+                bind_sz,
+                weak_off,
+                weak_sz,
+                lazy_off,
+                lazy_sz,
+                _,
+                _,
+            ] = info;
             let mut resolve_bind = |sym: &str, _va: u64| -> Result<Option<u64>> {
                 if matches!(
                     sym,
@@ -4741,8 +4859,13 @@ impl IosSigner {
                     "___stack_chk_guard" => Ok(Some(stack_guard_addr)),
                     "__NSConcreteGlobalBlock" => Ok(Some(global_block_addr)),
                     "__NSConcreteStackBlock" => Ok(Some(stack_block_addr)),
-                    "___stderrp" | "___stdoutp" | "___stdinp" | "_kCFAllocatorDefault"
-                    | "_kCFBooleanTrue" | "_kCFBooleanFalse" | "_kCFTypeDictionaryKeyCallBacks"
+                    "___stderrp"
+                    | "___stdoutp"
+                    | "___stdinp"
+                    | "_kCFAllocatorDefault"
+                    | "_kCFBooleanTrue"
+                    | "_kCFBooleanFalse"
+                    | "_kCFTypeDictionaryKeyCallBacks"
                     | "_kCFTypeDictionaryValueCallBacks" => {
                         let a = next_dummy_data;
                         next_dummy_data += 16;
@@ -4770,14 +4893,24 @@ impl IosSigner {
                 }
             };
 
-            for (off, sz) in [(bind_off, bind_sz), (weak_off, weak_sz), (lazy_off, lazy_sz)] {
+            for (off, sz) in [
+                (bind_off, bind_sz),
+                (weak_off, weak_sz),
+                (lazy_off, lazy_sz),
+            ] {
                 if sz == 0 {
                     continue;
                 }
                 let mut stream = vec![0u8; sz as usize];
                 file.seek(SeekFrom::Start(off as u64))?;
                 file.read_exact(&mut stream)?;
-                apply_ios_dyld_bind(&stream, &seg_vms, &mut mapped, &skip_ranges, &mut resolve_bind)?;
+                apply_ios_dyld_bind(
+                    &stream,
+                    &seg_vms,
+                    &mut mapped,
+                    &skip_ranges,
+                    &mut resolve_bind,
+                )?;
             }
         }
 
@@ -4785,7 +4918,13 @@ impl IosSigner {
         let mut int_classes: HashMap<u64, ObjcClassInfo> = HashMap::new();
         let mut int_class_by_name: HashMap<String, u64> = HashMap::new();
         if let Some((cl_va, cl_sz)) = objc_classlist_sect {
-            parse_ios_objc_classes(&mapped, cl_va, cl_sz, &mut int_classes, &mut int_class_by_name);
+            parse_ios_objc_classes(
+                &mapped,
+                cl_va,
+                cl_sz,
+                &mut int_classes,
+                &mut int_class_by_name,
+            );
         }
         let fgesdk_cls = *int_class_by_name
             .get("FGESDK")
@@ -4805,10 +4944,10 @@ impl IosSigner {
         if let Some((mi_va, mi_sz)) = mod_init_sect {
             let count = (mi_sz / 8) as usize;
             for i in 0..count {
-                if let Some(fn_ptr) = segs_read_u64(&mapped, mi_va + (i as u64) * 8) {
-                    if fn_ptr.abs_diff(fgesdk_anchor) < 0x20_0000 {
-                        fekit_inits.push(fn_ptr);
-                    }
+                if let Some(fn_ptr) = segs_read_u64(&mapped, mi_va + (i as u64) * 8)
+                    && fn_ptr.abs_diff(fgesdk_anchor) < 0x20_0000
+                {
+                    fekit_inits.push(fn_ptr);
                 }
             }
         }
@@ -4892,10 +5031,8 @@ impl IosSigner {
 
         for fn_ptr in fekit_inits {
             let r = signer.call_arm64_stack(fn_ptr, &[], &[]);
-            if debug {
-                if let Err(e) = r {
-                    eprintln!("[ios] mod_init {fn_ptr:#x} err: {e}");
-                }
+            if debug && let Err(e) = r {
+                eprintln!("[ios] mod_init {fn_ptr:#x} err: {e}");
             }
         }
 
@@ -4977,7 +5114,10 @@ impl IosSigner {
             ("setGuid:", s_guid),
             ("setQ36:", s_q36),
         ] {
-            if let Some(imp) = self.ctx.lookup_internal_imp(self.fgesdk_ctx_cls, sel, false) {
+            if let Some(imp) = self
+                .ctx
+                .lookup_internal_imp(self.fgesdk_ctx_cls, sel, false)
+            {
                 self.call_arm64_stack(imp, &[obj, 0, val], &[])?;
             }
         }
@@ -5029,6 +5169,10 @@ impl IosSigner {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Callers already have the packet and session fields separately"
+    )]
     pub fn sign(
         &mut self,
         cmd: &str,
@@ -5061,17 +5205,13 @@ impl IosSigner {
 
         let info_obj = self.call_arm64_stack(
             sign_imp,
-            &[
-                self.fgesdk_cls,
-                0,
-                s_cmd,
-                d_body,
-                s_uin,
-                seq as u32 as u64,
-            ],
+            &[self.fgesdk_cls, 0, s_cmd, d_body, s_uin, seq as u32 as u64],
             &[],
         )?;
-        ensure!(info_obj != 0, "FGESDK getSecurityInfoWithModuleId returned nil");
+        ensure!(
+            info_obj != 0,
+            "FGESDK getSecurityInfoWithModuleId returned nil"
+        );
 
         let info_cls = self.uc.read_u64(info_obj)?;
         let read_data_prop = |signer: &mut Self, sel: &str| -> Vec<u8> {
@@ -5230,7 +5370,12 @@ mod ios_tests {
                 lite.len()
             );
             for cb in &tok_cbs {
-                eprintln!("  tok_cb: cmd={} id={} body={}B", cb.cmd, cb.callback_id, cb.body.len() / 2);
+                eprintln!(
+                    "  tok_cb: cmd={} id={} body={}B",
+                    cb.cmd,
+                    cb.callback_id,
+                    cb.body.len() / 2
+                );
             }
             eprintln!("  sign1:  {}", hex::encode_lower(&out1.sign));
             eprintln!("  extra1: {}", hex::encode_lower(&out1.extra));
@@ -5241,7 +5386,10 @@ mod ios_tests {
             }
             assert!(out1.sign.len() >= 20, "sign1 too short (fallback MD5?)");
             assert!(out2.sign.len() >= 20, "sign2 too short");
-            assert_ne!(out1.sign, out2.sign, "signatures must differ for different inputs");
+            assert_ne!(
+                out1.sign, out2.sign,
+                "signatures must differ for different inputs"
+            );
         }
     }
 }

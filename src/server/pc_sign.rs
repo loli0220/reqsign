@@ -54,7 +54,11 @@ impl V2SignGateway {
         super::authorize_headers(auth, api_key, expected_key).unwrap_or(false)
     }
 
-    pub(super) fn list_backends(&self, auth: Option<&str>, api_key: Option<&str>) -> (u16, Vec<u8>) {
+    pub(super) fn list_backends(
+        &self,
+        auth: Option<&str>,
+        api_key: Option<&str>,
+    ) -> (u16, Vec<u8>) {
         if !self.authorize(auth, api_key) {
             return error(401, "Missing or invalid API key");
         }
@@ -77,11 +81,16 @@ impl V2SignGateway {
             })
             .collect();
         items.sort_by(|a, b| {
-            (a["platform"].as_str(), a["qua"].as_str(), a["name"].as_str()).cmp(&(
-                b["platform"].as_str(),
-                b["qua"].as_str(),
-                b["name"].as_str(),
-            ))
+            (
+                a["platform"].as_str(),
+                a["qua"].as_str(),
+                a["name"].as_str(),
+            )
+                .cmp(&(
+                    b["platform"].as_str(),
+                    b["qua"].as_str(),
+                    b["name"].as_str(),
+                ))
         });
         reply(200, 0, "", json!({ "backends": items }))
     }
@@ -196,7 +205,8 @@ mod tests {
         .unwrap();
         let reg = Arc::new(reg);
 
-        let authed = V2SignGateway::new(Arc::clone(&reg), HashSet::new(), Some("global-key".into()));
+        let authed =
+            V2SignGateway::new(Arc::clone(&reg), HashSet::new(), Some("global-key".into()));
         assert!(authed.has_key());
         assert_eq!(authed.list_backends(None, None).0, 401);
         assert_eq!(authed.list_backends(Some("Bearer wrong"), None).0, 401);

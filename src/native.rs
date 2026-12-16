@@ -300,10 +300,7 @@ unsafe fn map_guest_path(path: *const c_char) -> *const c_char {
     };
     let state = lock.lock().unwrap_or_else(|e| e.into_inner());
     let key = unsafe { CStr::from_ptr(path) }.to_bytes();
-    state
-        .host_paths
-        .get(key)
-        .map_or(path, |host| host.as_ptr())
+    state.host_paths.get(key).map_or(path, |host| host.as_ptr())
 }
 
 // --- Bionic stdio & path wrappers ---
@@ -648,7 +645,11 @@ unsafe extern "C" fn bionic_pthread_cond_broadcast(cond: *mut c_void) -> c_int {
 
 // --- Bionic logging, system properties, C++ runtime & misc ---
 
-unsafe extern "C" fn bionic_android_log_print(_prio: c_int, _tag: *const c_char, _fmt: *const c_char) -> c_int {
+unsafe extern "C" fn bionic_android_log_print(
+    _prio: c_int,
+    _tag: *const c_char,
+    _fmt: *const c_char,
+) -> c_int {
     0
 }
 
@@ -684,7 +685,7 @@ unsafe extern "C" fn bionic_system_property_get(name: *const c_char, value: *mut
     let bytes = val.as_bytes();
     let len = bytes.len().min(91); // PROP_VALUE_MAX - 1
     unsafe {
-        ptr::copy_nonoverlapping(bytes.as_ptr(), value as *mut u8, len);
+        ptr::copy_nonoverlapping(bytes.as_ptr(), value.cast::<u8>(), len);
         *value.add(len) = 0;
     }
     len as c_int
@@ -799,7 +800,7 @@ unsafe extern "C" fn bionic_dlsym(handle: *mut c_void, symbol: *const c_char) ->
     if let Some(shim) = resolve_bionic_shim(sym.as_ref()) {
         return shim as usize as *mut c_void;
     }
-    if h >= 1 && h <= 0x1000 {
+    if (1..=0x1000).contains(&h) {
         unsafe { libc::dlsym(libc::RTLD_DEFAULT, symbol) }
     } else {
         unsafe { libc::dlsym(handle, symbol) }
@@ -854,7 +855,14 @@ unsafe extern "C" fn bionic_dl_iterate_phdr(cb: DlIterateCb, data: *mut c_void) 
             state
                 .modules
                 .iter()
-                .map(|m| (m.bias, m.guest_name.as_ptr(), m.module.phdr_addr, m.module.phnum))
+                .map(|m| {
+                    (
+                        m.bias,
+                        m.guest_name.as_ptr(),
+                        m.module.phdr_addr,
+                        m.module.phnum,
+                    )
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -978,7 +986,10 @@ fn load_native_module(path: &Path, bytes: &[u8], debug: bool) -> Result<usize> {
             return 0;
         }
         if debug {
-            eprintln!("[native-elf] Unresolved symbol {name} in {}", path.display());
+            eprintln!(
+                "[native-elf] Unresolved symbol {name} in {}",
+                path.display()
+            );
         }
         bionic_unresolved_stub as *const () as usize as u64
     })?;
@@ -1016,7 +1027,10 @@ fn load_native_module(path: &Path, bytes: &[u8], debug: bool) -> Result<usize> {
 
     if let Some(init) = init_fn {
         if debug {
-            eprintln!("[native-elf] Running DT_INIT for {} at {init:#x}", path.display());
+            eprintln!(
+                "[native-elf] Running DT_INIT for {} at {init:#x}",
+                path.display()
+            );
         }
         let f: InitFn = unsafe { std::mem::transmute(init as usize) };
         unsafe { f() };
@@ -1099,7 +1113,9 @@ impl NativeRuntime {
         for path in
             std::iter::once(&fekit).chain(assets.companion_libs.iter().map(|(path, _)| path))
         {
-            let canonical = path.canonicalize().with_context(|| format!("Resolve {}", path.display()))?;
+            let canonical = path
+                .canonicalize()
+                .with_context(|| format!("Resolve {}", path.display()))?;
             let key = canonical.into_os_string().into_encoded_bytes();
             let mut guest = b"./".to_vec();
             guest.extend_from_slice(path.file_name().unwrap().as_bytes());
@@ -1134,7 +1150,7 @@ impl NativeRuntime {
             state: ptr::null(),
         }));
         let mut scratch = vec![0; SCRATCH_BYTES];
-        let state = Box::leak(Box::new(Mutex::new(NativeState {
+        let state: &'static Mutex<NativeState> = Box::leak(Box::new(Mutex::new(NativeState {
             context: JniContext {
                 jni: JniState::new(
                     vm as *mut Interface as u64,
@@ -1162,12 +1178,7 @@ impl NativeRuntime {
 
         for (path, bytes) in &assets.companion_libs {
             let idx = load_native_module(path, bytes, assets.debug)?;
-            let entry = LOADER_STATE
-                .get()
-                .unwrap()
-                .lock()
-                .unwrap()
-                .modules[idx]
+            let entry = LOADER_STATE.get().unwrap().lock().unwrap().modules[idx]
                 .module
                 .exports
                 .get("JNI_OnLoad")
@@ -1182,12 +1193,7 @@ impl NativeRuntime {
         }
 
         let fekit_idx = load_native_module(&fekit, &assets.fekit_bytes, assets.debug)?;
-        let entry = LOADER_STATE
-            .get()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .modules[fekit_idx]
+        let entry = LOADER_STATE.get().unwrap().lock().unwrap().modules[fekit_idx]
             .module
             .exports
             .get("JNI_OnLoad")

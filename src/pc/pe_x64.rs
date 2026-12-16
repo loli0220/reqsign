@@ -85,7 +85,10 @@ impl WindowsPcSigner {
             "Invalid PE signature"
         );
         let machine = le_u16(&file_bytes, pe_off + 4)?;
-        ensure!(machine == 0x8664, "Expected PE x86_64 (0x8664), got {machine:#x}");
+        ensure!(
+            machine == 0x8664,
+            "Expected PE x86_64 (0x8664), got {machine:#x}"
+        );
         let num_sec = le_u16(&file_bytes, pe_off + 6)? as usize;
         let opt_sz = le_u16(&file_bytes, pe_off + 20)? as usize;
         let opt_off = pe_off + 24;
@@ -384,8 +387,7 @@ impl WindowsPcSigner {
         // then CALL pushes 8-byte return address (so callee sees RSP % 16 == 8, shadow at [RSP+8..+0x28], arg5 at [RSP+0x28]).
         let frame_base = STACK_TOP - 0x80; // 16-byte aligned
         for (i, &val) in args.iter().skip(4).enumerate() {
-            self.uc
-                .write_u64(frame_base + 0x20 + (i as u64) * 8, val)?;
+            self.uc.write_u64(frame_base + 0x20 + (i as u64) * 8, val)?;
         }
         let sp = frame_base - 8;
         self.uc.write_u64(sp, RET_ADDR)?;
@@ -433,10 +435,10 @@ fn discover_windows_targets(img: &[u8], sections: &[PeSection]) -> Result<WinSig
     let t_end = ((text.rva + text.vsize.max(text.raw_sz)) as usize).min(img.len());
 
     let needle = b"MSFSign failed";
-    let str_rva = img
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .context("Could not find 'MSFSign failed' in Windows wrapper.node")? as u64;
+    let str_rva =
+        img.windows(needle.len())
+            .position(|w| w == needle)
+            .context("Could not find 'MSFSign failed' in Windows wrapper.node")? as u64;
 
     let mut xref_rva = None;
     for i in t_start..t_end.saturating_sub(7) {
@@ -505,10 +507,12 @@ extern "C" fn win_mem_invalid_hook(
     let ret1 = uc.read_u64(rsp + 8).unwrap_or(0);
     let mut frames = Vec::new();
     for off in (0..0x800u64).step_by(8) {
-        if let Ok(v) = uc.read_u64(rsp + off) {
-            if v >= ctx.image_base && v < ctx.image_end && frames.len() < 12 {
-                frames.push(format!("{:#x}", v - ctx.image_base));
-            }
+        if let Ok(v) = uc.read_u64(rsp + off)
+            && v >= ctx.image_base
+            && v < ctx.image_end
+            && frames.len() < 12
+        {
+            frames.push(format!("{:#x}", v - ctx.image_base));
         }
     }
     let msg = format!(
@@ -555,18 +559,18 @@ fn dispatch_win_stub(ctx: &mut WinEmuCtx, uc: &UcX86, name: &str, a: [u64; 6]) -
     match name {
         "__reqsign_storage_read" => {
             let key = uc.read_cstr(a[0], 512).unwrap_or_default();
-            if let Some(val) = ctx.kv_store.get(&key).cloned() {
-                if let Some(buf) = ctx.heap.alloc(val.len() + 1, 8) {
-                    let _ = uc.mem_write(buf, &val);
-                    let _ = uc.mem_write(buf + val.len() as u64, &[0]);
-                    if a[1] != 0 {
-                        let _ = uc.write_u64(a[1], buf);
-                    }
-                    if a[2] != 0 {
-                        let _ = uc.write_u64(a[2], val.len() as u64);
-                    }
-                    return 0;
+            if let Some(val) = ctx.kv_store.get(&key).cloned()
+                && let Some(buf) = ctx.heap.alloc(val.len() + 1, 8)
+            {
+                let _ = uc.mem_write(buf, &val);
+                let _ = uc.mem_write(buf + val.len() as u64, &[0]);
+                if a[1] != 0 {
+                    let _ = uc.write_u64(a[1], buf);
                 }
+                if a[2] != 0 {
+                    let _ = uc.write_u64(a[2], val.len() as u64);
+                }
+                return 0;
             }
             1
         }
@@ -630,7 +634,9 @@ fn dispatch_win_stub(ctx: &mut WinEmuCtx, uc: &UcX86, name: &str, a: [u64; 6]) -
         "HeapSize" => ctx.heap.size_of(a[2]).unwrap_or(0) as u64,
         "LocalAlloc" | "GlobalAlloc" => {
             let sz = a[1] as usize;
-            let Some(ptr) = ctx.heap.alloc(sz, 16) else { return 0; };
+            let Some(ptr) = ctx.heap.alloc(sz, 16) else {
+                return 0;
+            };
             let zeros = vec![0u8; sz.min(4 * 1024 * 1024)];
             let _ = uc.mem_write(ptr, &zeros);
             ptr
@@ -663,11 +669,29 @@ fn dispatch_win_stub(ctx: &mut WinEmuCtx, uc: &UcX86, name: &str, a: [u64; 6]) -
             let page = addr & !0xfff;
             let (alloc_base, region_sz, state, prot, mem_type) =
                 if addr >= ctx.image_base && addr < ctx.image_end {
-                    (ctx.image_base, ctx.image_end - page, 0x1000u32, 0x20u32, 0x100_0000u32)
+                    (
+                        ctx.image_base,
+                        ctx.image_end - page,
+                        0x1000u32,
+                        0x20u32,
+                        0x100_0000u32,
+                    )
                 } else if addr >= HEAP_BASE && addr < HEAP_BASE + HEAP_SIZE as u64 {
-                    (HEAP_BASE, HEAP_BASE + HEAP_SIZE as u64 - page, 0x1000, 0x04, 0x20000)
+                    (
+                        HEAP_BASE,
+                        HEAP_BASE + HEAP_SIZE as u64 - page,
+                        0x1000,
+                        0x04,
+                        0x20000,
+                    )
                 } else if addr >= STACK_BASE && addr < STACK_BASE + STACK_SIZE as u64 {
-                    (STACK_BASE, STACK_BASE + STACK_SIZE as u64 - page, 0x1000, 0x04, 0x20000)
+                    (
+                        STACK_BASE,
+                        STACK_BASE + STACK_SIZE as u64 - page,
+                        0x1000,
+                        0x04,
+                        0x20000,
+                    )
                 } else {
                     (page, 0x1000_0000, 0x10000, 0x01, 0)
                 };
@@ -786,7 +810,11 @@ fn dispatch_win_stub(ctx: &mut WinEmuCtx, uc: &UcX86, name: &str, a: [u64; 6]) -
             0 // STATUS_SUCCESS
         }
         "IsBadReadPtr" | "IsBadWritePtr" | "IsBadStringPtrA" | "IsBadStringPtrW" => {
-            if a[0] == 0 { 1 } else { 0 }
+            if a[0] == 0 {
+                1
+            } else {
+                0
+            }
         }
         "GetModuleHandleA" | "GetModuleHandleW" => ctx.image_base,
         "GetModuleHandleExA" | "GetModuleHandleExW" => {

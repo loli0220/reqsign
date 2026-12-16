@@ -7,9 +7,7 @@ pub fn encode_to_string(input: &[u8]) -> String {
 
     let mut i = 0;
     while i + 3 <= input.len() {
-        let n = ((input[i] as u32) << 16)
-            | ((input[i + 1] as u32) << 8)
-            | (input[i + 2] as u32);
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
         out.push(ALPHABET[((n >> 18) & 63) as usize]);
         out.push(ALPHABET[((n >> 12) & 63) as usize]);
         out.push(ALPHABET[((n >> 6) & 63) as usize]);

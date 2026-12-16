@@ -3,8 +3,8 @@ use std::ffi::c_int;
 
 use anyhow::Result;
 
-use crate::emu::elf::ArmAbi;
 use crate::emu::dynarmic::{Dynarmic, reg};
+use crate::emu::elf::ArmAbi;
 
 pub(crate) trait JniCallFrame {
     fn abi(&self) -> ArmAbi {
@@ -578,7 +578,13 @@ pub struct JniState {
 }
 
 impl JniState {
-    pub fn new(javavm_ptr: u64, jnienv_ptr: u64, jni_heap_base: u64, jni_heap_size: u64, debug: bool) -> Self {
+    pub fn new(
+        javavm_ptr: u64,
+        jnienv_ptr: u64,
+        jni_heap_base: u64,
+        jni_heap_size: u64,
+        debug: bool,
+    ) -> Self {
         Self {
             javavm_ptr,
             jnienv_ptr,
@@ -638,8 +644,11 @@ impl JniState {
 
     /// Reclaim any temporary local JNI objects created since `watermark` that were not promoted to global refs.
     pub fn gc_local_refs(&mut self, watermark: JniHandle) {
-        self.objects
-            .retain(|&h, _| h < watermark || self.global_refs.contains(&h) || self.local_ref_threads.contains_key(&h));
+        self.objects.retain(|&h, _| {
+            h < watermark
+                || self.global_refs.contains(&h)
+                || self.local_ref_threads.contains_key(&h)
+        });
     }
 
     pub(crate) fn select_thread(&mut self, thread: u32) {
@@ -647,7 +656,8 @@ impl JniState {
             return;
         }
         if self.pending_exception != 0 {
-            self.thread_exceptions.insert(self.current_thread, self.pending_exception);
+            self.thread_exceptions
+                .insert(self.current_thread, self.pending_exception);
         }
         self.current_thread = thread;
         self.pending_exception = self.thread_exceptions.remove(&thread).unwrap_or(0);
@@ -664,7 +674,8 @@ impl JniState {
             }
             false
         });
-        self.pinned_arrays.retain(|_, handle| self.objects.contains_key(handle));
+        self.pinned_arrays
+            .retain(|_, handle| self.objects.contains_key(handle));
     }
 
     pub fn get_or_create_class(&mut self, name: &str) -> JniHandle {
@@ -845,11 +856,12 @@ impl JniState {
             }
             // 23: DeleteLocalRef
             23 => {
-                if a1 != 0 && !self.global_refs.contains(&a1) {
-                    if !matches!(self.objects.get(&a1), Some(DvmObject::Class { .. })) {
-                        self.objects.remove(&a1);
-                        self.local_ref_threads.remove(&a1);
-                    }
+                if a1 != 0
+                    && !self.global_refs.contains(&a1)
+                    && !matches!(self.objects.get(&a1), Some(DvmObject::Class { .. }))
+                {
+                    self.objects.remove(&a1);
+                    self.local_ref_threads.remove(&a1);
                 }
                 0
             }
@@ -913,7 +925,10 @@ impl JniState {
                             sig
                         );
                     }
-                    self.throw_exception("java/lang/NoSuchMethodError", &format!("{}->{}{}", cls, name, sig));
+                    self.throw_exception(
+                        "java/lang/NoSuchMethodError",
+                        &format!("{}->{}{}", cls, name, sig),
+                    );
                     0
                 } else {
                     let key = (cls.clone(), name.clone(), sig.clone(), is_static);
@@ -1012,9 +1027,7 @@ impl JniState {
                     return;
                 };
                 let val = bridge.get_field(self, a1, &f.class_name, &f.name, &f.sig);
-                if idx == 102 {
-                    let _ = uc.reg_write_u64(reg::D0, val.as_u64());
-                } else if idx == 103 {
+                if idx == 102 || idx == 103 {
                     let _ = uc.reg_write_u64(reg::D0, val.as_u64());
                 }
                 val.as_u64()
@@ -1108,7 +1121,9 @@ impl JniState {
                 let len = a2 as usize;
                 let bytes = uc.mem_read_vec(a1, len * 2).unwrap_or_default();
                 let u16s: Vec<u16> = bytes
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
                 let s = String::from_utf16_lossy(&u16s);
@@ -1181,10 +1196,10 @@ impl JniState {
             },
             // 174: SetObjectArrayElement(env, arr, idx, val)
             174 => {
-                if let Some(DvmObject::ObjectArray { elements, .. }) = self.objects.get_mut(&a1) {
-                    if let Some(slot) = elements.get_mut(a2 as usize) {
-                        *slot = a3;
-                    }
+                if let Some(DvmObject::ObjectArray { elements, .. }) = self.objects.get_mut(&a1)
+                    && let Some(slot) = elements.get_mut(a2 as usize)
+                {
+                    *slot = a3;
                 }
                 0
             }
@@ -1219,12 +1234,12 @@ impl JniState {
             // 191: ReleaseBooleanArrayElements / 192: ReleaseByteArrayElements / 223: ReleasePrimitiveArrayCritical
             191 | 192 | 223 => {
                 let mode = a3 as i32;
-                if mode != JNI_ABORT {
-                    if let Some(DvmObject::ByteArray(b)) = self.objects.get_mut(&a1) {
-                        let len = b.len();
-                        if len > 0 && a2 != 0 {
-                            let _ = uc.mem_read(a2, b);
-                        }
+                if mode != JNI_ABORT
+                    && let Some(DvmObject::ByteArray(b)) = self.objects.get_mut(&a1)
+                {
+                    let len = b.len();
+                    if len > 0 && a2 != 0 {
+                        let _ = uc.mem_read(a2, b);
                     }
                 }
                 if mode != JNI_COMMIT {
@@ -1236,10 +1251,10 @@ impl JniState {
             199 | 200 => {
                 let start = a2 as usize;
                 let len = a3 as usize;
-                if let Some(DvmObject::ByteArray(b)) = self.objects.get(&a1) {
-                    if start + len <= b.len() {
-                        let _ = uc.mem_write(a4, &b[start..start + len]);
-                    }
+                if let Some(DvmObject::ByteArray(b)) = self.objects.get(&a1)
+                    && start + len <= b.len()
+                {
+                    let _ = uc.mem_write(a4, &b[start..start + len]);
                 }
                 0
             }
@@ -1247,12 +1262,11 @@ impl JniState {
             207 | 208 => {
                 let start = a2 as usize;
                 let len = a3 as usize;
-                if let Ok(src) = uc.mem_read_vec(a4, len) {
-                    if let Some(DvmObject::ByteArray(b)) = self.objects.get_mut(&a1) {
-                        if start + len <= b.len() {
-                            b[start..start + len].copy_from_slice(&src);
-                        }
-                    }
+                if let Ok(src) = uc.mem_read_vec(a4, len)
+                    && let Some(DvmObject::ByteArray(b)) = self.objects.get_mut(&a1)
+                    && start + len <= b.len()
+                {
+                    b[start..start + len].copy_from_slice(&src);
                 }
                 0
             }
@@ -1302,10 +1316,19 @@ impl JniState {
             // 228: ExceptionCheck
             228 => u64::from(self.pending_exception != 0),
             // 232: GetObjectRefType
-            232 => if a1 == 0 { 0 } else { 1 },
+            232 => {
+                if a1 == 0 {
+                    0
+                } else {
+                    1
+                }
+            }
             other => {
                 if self.debug {
-                    eprintln!("[JNI] UNHANDLED JNIEnv index {} (a1=0x{:x}, a2=0x{:x})", other, a1, a2);
+                    eprintln!(
+                        "[JNI] UNHANDLED JNIEnv index {} (a1=0x{:x}, a2=0x{:x})",
+                        other, a1, a2
+                    );
                 }
                 0
             }

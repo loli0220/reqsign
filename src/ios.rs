@@ -129,8 +129,8 @@ fn extract_ipa_to_dir(
     dest_dir: &Path,
 ) -> Result<(PathBuf, IosBundleInfo, Vec<u32>)> {
     let file = File::open(ipa_path).with_context(|| format!("Open IPA {}", ipa_path.display()))?;
-    let mut archive =
-        ZipArchive::new(file).with_context(|| format!("Open ZIP archive {}", ipa_path.display()))?;
+    let mut archive = ZipArchive::new(file)
+        .with_context(|| format!("Open ZIP archive {}", ipa_path.display()))?;
 
     // Find top-level Payload/<App>.app/Info.plist
     let mut info_entry_name = None;
@@ -138,17 +138,21 @@ fn extract_ipa_to_dir(
         let Some(Ok(name)) = archive.name_for_index(i) else {
             continue;
         };
-        if let Some(rest) = name.strip_prefix("Payload/") {
-            if let Some((app_dir, tail)) = rest.split_once('/') {
-                if app_dir.ends_with(".app") && tail == "Info.plist" {
-                    info_entry_name = Some(name.to_string());
-                    break;
-                }
-            }
+        if let Some(rest) = name.strip_prefix("Payload/")
+            && let Some((app_dir, tail)) = rest.split_once('/')
+            && app_dir.ends_with(".app")
+            && tail == "Info.plist"
+        {
+            info_entry_name = Some(name.to_string());
+            break;
         }
     }
-    let info_entry_name = info_entry_name
-        .with_context(|| format!("Could not find Payload/*.app/Info.plist in {}", ipa_path.display()))?;
+    let info_entry_name = info_entry_name.with_context(|| {
+        format!(
+            "Could not find Payload/*.app/Info.plist in {}",
+            ipa_path.display()
+        )
+    })?;
     let app_prefix = info_entry_name
         .strip_suffix("Info.plist")
         .unwrap()
@@ -160,8 +164,8 @@ fn extract_ipa_to_dir(
         .read_to_end(&mut plist_bytes)?;
     let plist_text = String::from_utf8_lossy(&plist_bytes);
     let (mut bundle, device_families) = parse_info_plist_xml(&plist_text);
-    let exec_name = extract_plist_string(&plist_text, "CFBundleExecutable")
-        .unwrap_or_else(|| "QQ".to_string());
+    let exec_name =
+        extract_plist_string(&plist_text, "CFBundleExecutable").unwrap_or_else(|| "QQ".to_string());
 
     std::fs::create_dir_all(dest_dir)?;
     let plist_out = dest_dir.join("Info.plist");
@@ -171,7 +175,10 @@ fn extract_ipa_to_dir(
     let exec_out = dest_dir.join(&exec_name);
     {
         let mut entry = archive.by_name(&exec_entry_name).with_context(|| {
-            format!("Missing executable {exec_entry_name} in {}", ipa_path.display())
+            format!(
+                "Missing executable {exec_entry_name} in {}",
+                ipa_path.display()
+            )
         })?;
         let mut out_file = File::create(&exec_out)?;
         std::io::copy(&mut entry, &mut out_file)?;
@@ -206,24 +213,29 @@ pub fn inspect_ipa(ipa_path: &Path) -> Result<Value> {
         let Some(Ok(name)) = archive.name_for_index(i) else {
             continue;
         };
-        if let Some(rest) = name.strip_prefix("Payload/") {
-            if let Some((app_dir, tail)) = rest.split_once('/') {
-                if app_dir.ends_with(".app") && tail == "Info.plist" {
-                    info_entry_name = Some(name.to_string());
-                    break;
-                }
-            }
+        if let Some(rest) = name.strip_prefix("Payload/")
+            && let Some((app_dir, tail)) = rest.split_once('/')
+            && app_dir.ends_with(".app")
+            && tail == "Info.plist"
+        {
+            info_entry_name = Some(name.to_string());
+            break;
         }
     }
     let info_entry_name = info_entry_name.context("Missing Payload/*.app/Info.plist in IPA")?;
-    let app_prefix = info_entry_name.strip_suffix("Info.plist").unwrap().to_string();
+    let app_prefix = info_entry_name
+        .strip_suffix("Info.plist")
+        .unwrap()
+        .to_string();
 
     let mut plist_bytes = Vec::new();
-    archive.by_name(&info_entry_name)?.read_to_end(&mut plist_bytes)?;
+    archive
+        .by_name(&info_entry_name)?
+        .read_to_end(&mut plist_bytes)?;
     let plist_text = String::from_utf8_lossy(&plist_bytes);
     let (bundle, families) = parse_info_plist_xml(&plist_text);
-    let exec_name = extract_plist_string(&plist_text, "CFBundleExecutable")
-        .unwrap_or_else(|| "QQ".to_string());
+    let exec_name =
+        extract_plist_string(&plist_text, "CFBundleExecutable").unwrap_or_else(|| "QQ".to_string());
     let exec_entry_name = format!("{app_prefix}{exec_name}");
 
     let (exec_size, encrypted, arch) = {
@@ -266,7 +278,11 @@ fn inspect_macho_header(hdr: &[u8]) -> (bool, &'static str) {
         return (false, "unknown");
     }
     let cputype = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-    let arch = if cputype == 0x0100_000c { "arm64" } else { "other" };
+    let arch = if cputype == 0x0100_000c {
+        "arm64"
+    } else {
+        "other"
+    };
     let ncmds = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as usize;
     let mut pos = 32usize;
     let mut encrypted = false;
@@ -392,10 +408,10 @@ fn parse_info_plist_xml(xml: &str) -> (IosBundleInfo, Vec<u32>) {
         if let (Some(a_start), Some(a_end)) = (rest.find("<array>"), rest.find("</array>")) {
             let arr = &rest[a_start..a_end];
             for part in arr.split("<integer>").skip(1) {
-                if let Some(end) = part.find("</integer>") {
-                    if let Ok(n) = part[..end].trim().parse::<u32>() {
-                        families.push(n);
-                    }
+                if let Some(end) = part.find("</integer>")
+                    && let Ok(n) = part[..end].trim().parse::<u32>()
+                {
+                    families.push(n);
                 }
             }
         }
@@ -498,7 +514,13 @@ impl IosSessionManager {
             .len()
     }
 
-    pub fn register(&self, uin: i64, guid: String, q36: String, qua: Option<String>) -> Result<bool> {
+    pub fn register(
+        &self,
+        uin: i64,
+        guid: String,
+        q36: String,
+        qua: Option<String>,
+    ) -> Result<bool> {
         if self.blacklist.contains(&uin) {
             bail!("Blacklist uin.");
         }
@@ -575,6 +597,7 @@ impl IosSessionManager {
         Ok(env)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn sign(
         &self,
         uin: i64,
@@ -654,7 +677,10 @@ mod tests {
         assert_eq!(info.qua, "V1_IPH_SQ_9.3.95_1_APP_A");
         assert_eq!(families, vec![1, 2]);
 
-        assert_eq!(IosDeviceFamily::parse("iphone"), Some(IosDeviceFamily::IPhone));
+        assert_eq!(
+            IosDeviceFamily::parse("iphone"),
+            Some(IosDeviceFamily::IPhone)
+        );
         assert_eq!(IosDeviceFamily::parse("iPad"), Some(IosDeviceFamily::IPad));
         assert_eq!(IosDeviceFamily::parse("android"), None);
 

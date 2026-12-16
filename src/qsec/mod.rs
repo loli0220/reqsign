@@ -14,7 +14,7 @@ use crate::emu::elf::ArmAbi;
 use crate::emu::jni::JniContext;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 use crate::native::{NativeRuntime, NativeState};
-use crate::qsec::jni_impl::{build_system_props, QSecJni, SsoPacket};
+use crate::qsec::jni_impl::{QSecJni, SsoPacket, build_system_props};
 
 pub struct SharedVmAssets {
     pub abi: ArmAbi,
@@ -31,11 +31,7 @@ pub struct SharedVmAssets {
 }
 
 impl SharedVmAssets {
-    pub fn load(
-        base_path: PathBuf,
-        apk_path: Option<PathBuf>,
-        cfg: &QSignConfig,
-    ) -> Result<Self> {
+    pub fn load(base_path: PathBuf, apk_path: Option<PathBuf>, cfg: &QSignConfig) -> Result<Self> {
         let apk_path = apk_path.unwrap_or_else(|| base_path.join("QQ.apk"));
         let fekit_path = base_path.join("libfekit.so");
         let fekit_bytes = Arc::new(
@@ -48,7 +44,8 @@ impl SharedVmAssets {
 
         // Automatically preload QQ 9.x companion libs if present (e.g. libQSec.so) + configured extra_libs
         let mut companion_names: Vec<String> = Vec::new();
-        for name in ["libQSec.so"] {
+        {
+            let name = "libQSec.so";
             if base_path.join(name).exists() {
                 companion_names.push(name.to_string());
             }

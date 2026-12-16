@@ -101,11 +101,8 @@ pub(crate) fn run_server(
     if registry.is_empty() {
         bail!("No QQ signing backends configured");
     }
-    let gateway = pc_sign::V2SignGateway::new(
-        Arc::clone(&registry),
-        config.blacklist_set(),
-        v2_key,
-    );
+    let gateway =
+        pc_sign::V2SignGateway::new(Arc::clone(&registry), config.blacklist_set(), v2_key);
     let auth_mode = if !config.key.is_empty() {
         "enabled"
     } else if gateway.has_key() {
@@ -163,16 +160,18 @@ fn serve(
         let route = Arc::clone(&route);
         std::thread::Builder::new()
             .name(format!("http-worker-{}", i))
-            .spawn(move || loop {
-                let stream = {
-                    let (lock, cv) = &*q;
-                    let mut guard = lock.lock().unwrap();
-                    while guard.is_empty() {
-                        guard = cv.wait(guard).unwrap();
-                    }
-                    guard.pop_front().unwrap()
-                };
-                handle_connection(stream, &*route);
+            .spawn(move || {
+                loop {
+                    let stream = {
+                        let (lock, cv) = &*q;
+                        let mut guard = lock.lock().unwrap();
+                        while guard.is_empty() {
+                            guard = cv.wait(guard).unwrap();
+                        }
+                        guard.pop_front().unwrap()
+                    };
+                    handle_connection(stream, &*route);
+                }
             })?;
     }
 
@@ -195,10 +194,7 @@ fn serve(
     Ok(())
 }
 
-fn handle_connection(
-    mut stream: TcpStream,
-    route: &impl Fn(&HttpRequest) -> (u16, Vec<u8>),
-) {
+fn handle_connection(mut stream: TcpStream, route: &impl Fn(&HttpRequest) -> (u16, Vec<u8>)) {
     let mut read_buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
 
@@ -317,9 +313,7 @@ fn read_http_request(
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4)
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
 fn split_target(target: &str) -> (String, HashMap<String, String>) {
@@ -495,7 +489,10 @@ fn route_request(
     let method = req.method.as_str();
     let mut params = req.merged_params();
     let selector = params.remove("instance");
-    let target = req.path.strip_prefix("/instances/").filter(|p| !p.is_empty());
+    let target = req
+        .path
+        .strip_prefix("/instances/")
+        .filter(|p| !p.is_empty());
     let (prefix, path) = if let Some(target) = target {
         let (name, path) = target.split_at(target.find('/').unwrap_or(target.len()));
         (Some(name), if path.is_empty() { "/" } else { path })
@@ -506,7 +503,9 @@ fn route_request(
     let is_public_health = prefix.is_none()
         && selector.is_none()
         && matches!((method, path), ("GET", "/health" | "/ping"));
-    if !server_key.is_empty() && !is_public_health && !is_request_authorized(req, &params, server_key)
+    if !server_key.is_empty()
+        && !is_public_health
+        && !is_request_authorized(req, &params, server_key)
     {
         return unauthorized_api_json();
     }
@@ -555,7 +554,12 @@ fn route_request(
             ("GET", "/health" | "/ping") => health(),
             _ => (
                 404,
-                err_json(404, format!("Route not found: {method} {path}"), Value::Null).1,
+                err_json(
+                    404,
+                    format!("Route not found: {method} {path}"),
+                    Value::Null,
+                )
+                .1,
             ),
         };
     }
@@ -586,10 +590,10 @@ fn dispatch_backend(
     backend: &dyn SignBackend,
 ) -> (u16, Vec<u8>) {
     backend.inc_requests();
-    if path != "/profile" {
-        if let Some(reply) = backend.route_native_qsign(method, path, params) {
-            return reply;
-        }
+    if path != "/profile"
+        && let Some(reply) = backend.route_native_qsign(method, path, params)
+    {
+        return reply;
     }
     route_backend(method, path, params, backend)
 }
@@ -687,7 +691,10 @@ fn route_backend(
 }
 
 fn health() -> (u16, Vec<u8>) {
-    ok_json("ok", json!({"status": "healthy", "rss_kb": read_self_rss_kb()}))
+    ok_json(
+        "ok",
+        json!({"status": "healthy", "rss_kb": read_self_rss_kb()}),
+    )
 }
 
 fn handle_register(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (u16, Vec<u8>) {
@@ -698,12 +705,12 @@ fn handle_register(params: &HashMap<String, String>, backend: &dyn SignBackend) 
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
     let needs_android_id = backend.meta().platform == crate::backend::Platform::Android;
-    let android_id = match req_param(params, "android_id").or_else(|_| req_param(params, "androidId"))
-    {
-        Ok(v) => v.to_string(),
-        Err((c, m)) if needs_android_id => return err_json(c, m, Value::Null),
-        Err(_) => String::new(),
-    };
+    let android_id =
+        match req_param(params, "android_id").or_else(|_| req_param(params, "androidId")) {
+            Ok(v) => v.to_string(),
+            Err((c, m)) if needs_android_id => return err_json(c, m, Value::Null),
+            Err(_) => String::new(),
+        };
     let guid = match req_param(params, "guid") {
         Ok(v) => v.to_lowercase(),
         Err((c, m)) if needs_android_id => return err_json(c, m, Value::Null),
@@ -1197,33 +1204,32 @@ fn handle_profile(params: &HashMap<String, String>, backend: &dyn SignBackend) -
 
     let mut device = backend.device_profile();
     if let Some(obj) = device.as_object_mut() {
-        match meta.platform {
-            Platform::Android => {
-                obj.entry("os")
-                    .or_insert_with(|| Value::String(if is_pad_sub { "ANDROID" } else { "Android" }.into()));
-                obj.entry("vendor_os")
-                    .or_insert_with(|| Value::String("android".into()));
-                obj.entry("kernel").or_insert_with(|| Value::String(String::new()));
-            }
-            _ => {}
+        if meta.platform == Platform::Android {
+            obj.entry("os").or_insert_with(|| {
+                Value::String(if is_pad_sub { "ANDROID" } else { "Android" }.into())
+            });
+            obj.entry("vendor_os")
+                .or_insert_with(|| Value::String("android".into()));
+            obj.entry("kernel")
+                .or_insert_with(|| Value::String(String::new()));
         }
         // If caller passes `uin`, derive deterministic `guid` (and Android `android_id`/`qimei36`)
         // so clients can bootstrap a complete device identity immediately.
-        if let Some(uin_str) = params.get("uin").filter(|s| !s.is_empty()) {
-            if let Ok(uin) = uin_str.parse::<i64>() {
-                let seed = format!("reqsign:{}:{}:{uin}", meta.platform.slug(), meta.name);
-                let h1 = hex::md5_bytes(seed.as_bytes());
-                let h2 = hex::md5_bytes(format!("{seed}:qimei").as_bytes());
-                let guid = hex::encode_lower(&h1);
-                let android_id = hex::encode_lower(&h1[..8]);
-                let qimei36 = format!("{}{}", hex::encode_lower(&h2), &guid[..4]);
-                obj.entry("guid").or_insert_with(|| Value::String(guid));
-                if meta.platform == Platform::Android {
-                    obj.entry("android_id")
-                        .or_insert_with(|| Value::String(android_id));
-                    obj.entry("qimei36")
-                        .or_insert_with(|| Value::String(qimei36));
-                }
+        if let Some(uin_str) = params.get("uin").filter(|s| !s.is_empty())
+            && let Ok(uin) = uin_str.parse::<i64>()
+        {
+            let seed = format!("reqsign:{}:{}:{uin}", meta.platform.slug(), meta.name);
+            let h1 = hex::md5_bytes(seed.as_bytes());
+            let h2 = hex::md5_bytes(format!("{seed}:qimei").as_bytes());
+            let guid = hex::encode_lower(&h1);
+            let android_id = hex::encode_lower(&h1[..8]);
+            let qimei36 = format!("{}{}", hex::encode_lower(&h2), &guid[..4]);
+            obj.entry("guid").or_insert_with(|| Value::String(guid));
+            if meta.platform == Platform::Android {
+                obj.entry("android_id")
+                    .or_insert_with(|| Value::String(android_id));
+                obj.entry("qimei36")
+                    .or_insert_with(|| Value::String(qimei36));
             }
         }
     }
@@ -1316,7 +1322,8 @@ fn handle_profile(params: &HashMap<String, String>, backend: &dyn SignBackend) -
         ),
     };
 
-    let apk_signature_md5_bytes: Vec<u8> = hex::decode(&proto.apk_signature_md5).unwrap_or_default();
+    let apk_signature_md5_bytes: Vec<u8> =
+        hex::decode(&proto.apk_signature_md5).unwrap_or_default();
 
     ok_json(
         "success",
@@ -1361,12 +1368,11 @@ fn handle_profile(params: &HashMap<String, String>, backend: &dyn SignBackend) -
 pub fn read_self_rss_kb() -> u64 {
     if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
         for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("VmRSS:") {
-                if let Some(num) = rest.split_whitespace().next() {
-                    if let Ok(kb) = num.parse::<u64>() {
-                        return kb;
-                    }
-                }
+            if let Some(rest) = line.strip_prefix("VmRSS:")
+                && let Some(num) = rest.split_whitespace().next()
+                && let Ok(kb) = num.parse::<u64>()
+            {
+                return kb;
             }
         }
     }
@@ -1377,12 +1383,7 @@ pub fn read_self_rss_kb() -> u64 {
 mod tests {
     use super::*;
 
-    fn make_req(
-        method: &str,
-        target: &str,
-        headers: &[(&str, &str)],
-        body: &[u8],
-    ) -> HttpRequest {
+    fn make_req(method: &str, target: &str, headers: &[(&str, &str)], body: &[u8]) -> HttpRequest {
         let (path, query) = split_target(target);
         let headers = headers
             .iter()
@@ -1404,7 +1405,11 @@ mod tests {
 
         let plain = make_req("GET", "/instances", &[], b"");
         assert!(is_request_authorized(&plain, &plain.merged_params(), ""));
-        assert!(!is_request_authorized(&plain, &plain.merged_params(), secret));
+        assert!(!is_request_authorized(
+            &plain,
+            &plain.merged_params(),
+            secret
+        ));
 
         let bearer = make_req(
             "GET",
@@ -1412,7 +1417,11 @@ mod tests {
             &[("Authorization", "Bearer my-secret-token")],
             b"",
         );
-        assert!(is_request_authorized(&bearer, &bearer.merged_params(), secret));
+        assert!(is_request_authorized(
+            &bearer,
+            &bearer.merged_params(),
+            secret
+        ));
 
         let bearer_ci = make_req(
             "GET",
@@ -1538,7 +1547,12 @@ mod tests {
         }
 
         for req in [
-            make_req("GET", "/instances", &[("Authorization", "Bearer top-secret")], b""),
+            make_req(
+                "GET",
+                "/instances",
+                &[("Authorization", "Bearer top-secret")],
+                b"",
+            ),
             make_req("GET", "/instances", &[("X-API-Key", "top-secret")], b""),
             make_req("GET", "/instances?key=top-secret", &[], b""),
         ] {
@@ -1678,7 +1692,10 @@ mod tests {
         assert_eq!(parsed["data"]["device"]["os"], "Android");
         assert_eq!(parsed["data"]["device"]["guid"].as_str().unwrap().len(), 32);
         assert_eq!(
-            parsed["data"]["device"]["android_id"].as_str().unwrap().len(),
+            parsed["data"]["device"]["android_id"]
+                .as_str()
+                .unwrap()
+                .len(),
             16
         );
 

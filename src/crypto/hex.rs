@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use md5::{Digest, Md5};
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
@@ -19,7 +19,7 @@ pub fn decode(s: &str) -> Result<Vec<u8>> {
         bail!("Invalid hex string length: {}", clean.len());
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
-    for chunk in clean.chunks_exact(2) {
+    for chunk in clean.as_chunks::<2>().0 {
         let hi = from_hex_nibble(chunk[0])?;
         let lo = from_hex_nibble(chunk[1])?;
         out.push((hi << 4) | lo);

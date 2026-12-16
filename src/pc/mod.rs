@@ -49,7 +49,8 @@ impl PcPlatform {
             };
             let version = version.strip_suffix("_GW_B")?;
             let (release, build) = version.rsplit_once('_')?;
-            if release.is_empty() || build.is_empty() || !build.bytes().all(|b| b.is_ascii_digit()) {
+            if release.is_empty() || build.is_empty() || !build.bytes().all(|b| b.is_ascii_digit())
+            {
                 return None;
             }
             return Some((platform, version));
@@ -96,15 +97,14 @@ pub fn detect_qua_near_wrapper(wrapper_path: &Path, platform: PcPlatform) -> Opt
     let dir = wrapper_path.parent()?;
     // 1. Fast path: package.json (`"version": "3.2.33-52892"` -> `V1_LNX_NQ_3.2.33_52892_GW_B`)
     let pkg_path = dir.join("package.json");
-    if let Ok(text) = std::fs::read_to_string(&pkg_path) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(ver) = val.get("version").and_then(|v| v.as_str()) {
-                let normalized = ver.replace('-', "_");
-                let candidate = format!("{}{}_GW_B", platform.qua_prefix(), normalized);
-                if PcPlatform::parse_qua(&candidate).is_some() {
-                    return Some(candidate);
-                }
-            }
+    if let Ok(text) = std::fs::read_to_string(&pkg_path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(ver) = val.get("version").and_then(|v| v.as_str())
+    {
+        let normalized = ver.replace('-', "_");
+        let candidate = format!("{}{}_GW_B", platform.qua_prefix(), normalized);
+        if PcPlatform::parse_qua(&candidate).is_some() {
+            return Some(candidate);
         }
     }
     // 2. Fallback: scan sibling `major.node` for `V1_{LNX,WIN,MAC}_NQ_..._GW_B`
@@ -113,12 +113,11 @@ pub fn detect_qua_near_wrapper(wrapper_path: &Path, platform: PcPlatform) -> Opt
         let prefix = platform.qua_prefix().as_bytes();
         if let Some(pos) = bytes.windows(prefix.len()).position(|w| w == prefix) {
             let tail = &bytes[pos..(pos + 64).min(bytes.len())];
-            if let Some(end) = tail.windows(5).position(|w| w == b"_GW_B") {
-                if let Ok(s) = std::str::from_utf8(&tail[..end + 5]) {
-                    if PcPlatform::parse_qua(s).is_some() {
-                        return Some(s.to_string());
-                    }
-                }
+            if let Some(end) = tail.windows(5).position(|w| w == b"_GW_B")
+                && let Ok(s) = std::str::from_utf8(&tail[..end + 5])
+                && PcPlatform::parse_qua(s).is_some()
+            {
+                return Some(s.to_string());
             }
         }
     }
@@ -242,7 +241,10 @@ mod tests {
         eprintln!("  sign2: {}", hex::encode_lower(&out2.sec_sign));
 
         assert!(out1.sec_sign.len() >= 32, "{label}: sec_sign too short");
-        assert!(out2.sec_sign.len() >= 32, "{label}: warm sec_sign too short");
+        assert!(
+            out2.sec_sign.len() >= 32,
+            "{label}: warm sec_sign too short"
+        );
         assert_ne!(
             out1.sec_sign, out2.sec_sign,
             "{label}: different inputs must produce different signatures"

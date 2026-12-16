@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 use std::sync::atomic::AtomicBool;
@@ -173,12 +173,14 @@ impl SessionManager {
             let interval = Duration::from_secs(self.config.service.reload_interval * 60);
             std::thread::Builder::new()
                 .name("reqsign-reload".into())
-                .spawn(move || loop {
-                    std::thread::sleep(interval);
-                    let Some(m) = weak.upgrade() else { break };
-                    let pool = m.registry.lock().unwrap().pools.get(&0).cloned();
-                    if let Some(pool) = pool {
-                        pool.clear_idle(false);
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(interval);
+                        let Some(m) = weak.upgrade() else { break };
+                        let pool = m.registry.lock().unwrap().pools.get(&0).cloned();
+                        if let Some(pool) = pool {
+                            pool.clear_idle(false);
+                        }
                     }
                 })
                 .ok();
@@ -226,7 +228,9 @@ impl SessionManager {
                 .or_insert_with(|| Arc::new(VmPool::new(env_data, self.config.service.count)));
         } else {
             // Signing and its callbacks must reuse the same FEKit state for this UIN.
-            let previous = registry.pools.insert(uin, Arc::new(VmPool::new(env_data, 1)));
+            let previous = registry
+                .pools
+                .insert(uin, Arc::new(VmPool::new(env_data, 1)));
             drop(registry);
             if let Some(pool) = previous {
                 pool.clear_idle(true);
@@ -251,9 +255,21 @@ impl SessionManager {
     pub fn borrow(&self, uin: i64) -> Result<SessionGuard, SessionError> {
         let (env_data, pool) = {
             let registry = self.registry.lock().unwrap();
-            let env_data = registry.env_by_uin.get(&uin).cloned().ok_or(SessionError::NotFound)?;
-            let pool_key = if self.config.service.share_token { 0 } else { uin };
-            let pool = registry.pools.get(&pool_key).cloned().ok_or(SessionError::NotFound)?;
+            let env_data = registry
+                .env_by_uin
+                .get(&uin)
+                .cloned()
+                .ok_or(SessionError::NotFound)?;
+            let pool_key = if self.config.service.share_token {
+                0
+            } else {
+                uin
+            };
+            let pool = registry
+                .pools
+                .get(&pool_key)
+                .cloned()
+                .ok_or(SessionError::NotFound)?;
             (env_data, pool)
         };
 

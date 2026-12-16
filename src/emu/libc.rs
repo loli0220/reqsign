@@ -8,12 +8,12 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::emu::elf::ArmAbi;
-use crate::emu::syscall::{SyscallState, write_stat};
 use crate::emu::dynarmic::{Dynarmic, reg};
+use crate::emu::elf::ArmAbi;
+use crate::emu::jni::JniBridge;
+use crate::emu::syscall::{SyscallState, write_stat};
 use crate::emu::vfs::{O_CREAT, O_DIRECTORY, O_TRUNC, OpenFileKind};
 use crate::emu::{ARM32_RET, ARM64_RET, EmuContext, SYS_DATA_BASE, stub_addr, write_svc_stub};
-use crate::emu::jni::JniBridge;
 
 pub const SVC_LIBC_BASE: u16 = 400;
 pub const SVC_LIBC_END: u16 = 999;
@@ -45,6 +45,7 @@ const FILE_HANDLE_BASE: u64 = 0x7E02_0000;
 const DIR_HANDLE_BASE: u64 = 0x7E03_0000;
 
 /// Free-list + slab allocator backed by `SyscallState::alloc_mmap` (O(1) reuse, zero external libc).
+#[derive(Default)]
 pub struct LibcHeap {
     slab_cur: u64,
     slab_end: u64,
@@ -52,19 +53,14 @@ pub struct LibcHeap {
     free_lists: HashMap<usize, Vec<u64>>,
 }
 
-impl Default for LibcHeap {
-    fn default() -> Self {
-        Self {
-            slab_cur: 0,
-            slab_end: 0,
-            alloc_sizes: HashMap::new(),
-            free_lists: HashMap::new(),
-        }
-    }
-}
-
 impl LibcHeap {
-    pub fn alloc(&mut self, uc: &Dynarmic, syscall: &mut SyscallState, size: usize, align: usize) -> u64 {
+    pub fn alloc(
+        &mut self,
+        uc: &Dynarmic,
+        syscall: &mut SyscallState,
+        size: usize,
+        align: usize,
+    ) -> u64 {
         let align = align.max(16).next_power_of_two();
         let raw_size = size.max(16);
         let bucket = if align <= 16 && raw_size <= 64 * 1024 {
@@ -73,13 +69,12 @@ impl LibcHeap {
             (raw_size + 15) & !15
         };
 
-        if align <= 16 {
-            if let Some(list) = self.free_lists.get_mut(&bucket) {
-                if let Some(ptr) = list.pop() {
-                    self.alloc_sizes.insert(ptr, bucket);
-                    return ptr;
-                }
-            }
+        if align <= 16
+            && let Some(list) = self.free_lists.get_mut(&bucket)
+            && let Some(ptr) = list.pop()
+        {
+            self.alloc_sizes.insert(ptr, bucket);
+            return ptr;
         }
 
         // Large allocations get their own mmap region
@@ -110,17 +105,24 @@ impl LibcHeap {
         if ptr == 0 {
             return;
         }
-        if let Some(size) = self.alloc_sizes.remove(&ptr) {
-            if size <= 64 * 1024 && size.is_power_of_two() {
-                let list = self.free_lists.entry(size).or_default();
-                if list.len() < 256 {
-                    list.push(ptr);
-                }
+        if let Some(size) = self.alloc_sizes.remove(&ptr)
+            && size <= 64 * 1024
+            && size.is_power_of_two()
+        {
+            let list = self.free_lists.entry(size).or_default();
+            if list.len() < 256 {
+                list.push(ptr);
             }
         }
     }
 
-    pub fn realloc(&mut self, uc: &Dynarmic, syscall: &mut SyscallState, ptr: u64, new_size: usize) -> u64 {
+    pub fn realloc(
+        &mut self,
+        uc: &Dynarmic,
+        syscall: &mut SyscallState,
+        ptr: u64,
+        new_size: usize,
+    ) -> u64 {
         if ptr == 0 {
             return self.alloc(uc, syscall, new_size, 16);
         }
@@ -136,10 +138,10 @@ impl LibcHeap {
         if new_ptr == 0 {
             return 0;
         }
-        if old_size > 0 {
-            if let Ok(bytes) = uc.mem_read_vec(ptr, old_size) {
-                let _ = uc.mem_write(new_ptr, &bytes);
-            }
+        if old_size > 0
+            && let Ok(bytes) = uc.mem_read_vec(ptr, old_size)
+        {
+            let _ = uc.mem_write(new_ptr, &bytes);
         }
         self.free(ptr);
         new_ptr
@@ -224,65 +226,272 @@ impl LibcState {
         // 3. Pure-Rust SVC-backed libc / libm / pthread / AEABI function stubs
         const SYMBOLS: &[&str] = &[
             // Allocator & C++ runtime
-            "malloc", "calloc", "realloc", "free", "posix_memalign", "memalign",
-            "_Znwm", "_Znwj", "_Znam", "_Znaj", "_ZdlPv", "_ZdaPv",
-            "__cxa_guard_acquire", "__cxa_guard_release", "__cxa_guard_abort",
+            "malloc",
+            "calloc",
+            "realloc",
+            "free",
+            "posix_memalign",
+            "memalign",
+            "_Znwm",
+            "_Znwj",
+            "_Znam",
+            "_Znaj",
+            "_ZdlPv",
+            "_ZdaPv",
+            "__cxa_guard_acquire",
+            "__cxa_guard_release",
+            "__cxa_guard_abort",
             // Memory & AEABI
-            "memcpy", "memmove", "memcmp", "memchr", "memmem",
-            "__aeabi_memcpy", "__aeabi_memcpy4", "__aeabi_memcpy8",
-            "__aeabi_memmove", "__aeabi_memmove4",
-            "__aeabi_memset", "__aeabi_memclr", "__aeabi_memclr4", "__aeabi_memclr8",
-            "wmemcpy", "wmemmove", "wmemset", "wmemcmp", "wmemchr",
+            "memcpy",
+            "memmove",
+            "memcmp",
+            "memchr",
+            "memmem",
+            "__aeabi_memcpy",
+            "__aeabi_memcpy4",
+            "__aeabi_memcpy8",
+            "__aeabi_memmove",
+            "__aeabi_memmove4",
+            "__aeabi_memset",
+            "__aeabi_memclr",
+            "__aeabi_memclr4",
+            "__aeabi_memclr8",
+            "wmemcpy",
+            "wmemmove",
+            "wmemset",
+            "wmemcmp",
+            "wmemchr",
             // Strings
-            "strlen", "strnlen", "strcpy", "strncpy", "strcat", "strncat",
-            "strcmp", "strncmp", "strncasecmp", "strcoll", "strxfrm",
-            "strchr", "strrchr", "strstr", "strcasestr", "strdup", "strtok", "strerror_r",
-            "wcslen", "wcscoll", "wcsxfrm",
+            "strlen",
+            "strnlen",
+            "strcpy",
+            "strncpy",
+            "strcat",
+            "strncat",
+            "strcmp",
+            "strncmp",
+            "strncasecmp",
+            "strcoll",
+            "strxfrm",
+            "strchr",
+            "strrchr",
+            "strstr",
+            "strcasestr",
+            "strdup",
+            "strtok",
+            "strerror_r",
+            "wcslen",
+            "wcscoll",
+            "wcsxfrm",
             // Numeric & string formatting
-            "atoi", "atol", "strtol", "strtoul", "strtoll", "strtoull",
-            "strtoimax", "strtoumax", "strtoll_l", "strtoull_l",
-            "strtod", "strtof", "strtold", "strtold_l",
-            "wcstol", "wcstoul", "wcstoll", "wcstoull", "wcstod", "wcstof", "wcstold",
-            "snprintf", "vsnprintf", "sprintf", "vasprintf", "printf", "fprintf", "vfprintf",
-            "sscanf", "vsscanf", "swprintf", "puts", "putchar",
+            "atoi",
+            "atol",
+            "strtol",
+            "strtoul",
+            "strtoll",
+            "strtoull",
+            "strtoimax",
+            "strtoumax",
+            "strtoll_l",
+            "strtoull_l",
+            "strtod",
+            "strtof",
+            "strtold",
+            "strtold_l",
+            "wcstol",
+            "wcstoul",
+            "wcstoll",
+            "wcstoull",
+            "wcstod",
+            "wcstof",
+            "wcstold",
+            "snprintf",
+            "vsnprintf",
+            "sprintf",
+            "vasprintf",
+            "printf",
+            "fprintf",
+            "vfprintf",
+            "sscanf",
+            "vsscanf",
+            "swprintf",
+            "puts",
+            "putchar",
             // ctype / wctype / locale
-            "islower", "isupper", "isspace", "isxdigit", "isblank", "tolower", "toupper",
-            "iswalpha", "iswblank", "iswcntrl", "iswdigit", "iswlower", "iswprint",
-            "iswpunct", "iswspace", "iswupper", "iswxdigit", "towlower", "towupper",
-            "btowc", "wctob", "mbrlen", "mbrtowc", "mbtowc", "wcrtomb",
-            "mbsrtowcs", "mbsnrtowcs", "wcsnrtombs", "__ctype_get_mb_cur_max",
-            "localeconv", "setlocale", "newlocale", "uselocale", "freelocale",
+            "islower",
+            "isupper",
+            "isspace",
+            "isxdigit",
+            "isblank",
+            "tolower",
+            "toupper",
+            "iswalpha",
+            "iswblank",
+            "iswcntrl",
+            "iswdigit",
+            "iswlower",
+            "iswprint",
+            "iswpunct",
+            "iswspace",
+            "iswupper",
+            "iswxdigit",
+            "towlower",
+            "towupper",
+            "btowc",
+            "wctob",
+            "mbrlen",
+            "mbrtowc",
+            "mbtowc",
+            "wcrtomb",
+            "mbsrtowcs",
+            "mbsnrtowcs",
+            "wcsnrtombs",
+            "__ctype_get_mb_cur_max",
+            "localeconv",
+            "setlocale",
+            "newlocale",
+            "uselocale",
+            "freelocale",
             // Math
-            "pow", "fmod", "fmodf", "floor", "ceilf", "ldexp",
+            "pow",
+            "fmod",
+            "fmodf",
+            "floor",
+            "ceilf",
+            "ldexp",
             // Time & RNG
-            "time", "gettimeofday", "clock_gettime", "localtime", "gmtime", "mktime",
-            "strftime", "strptime", "nanosleep", "sleep", "usleep", "times",
-            "timer_create", "timer_settime", "timer_delete",
-            "arc4random", "rand", "srand", "lrand48", "srand48",
+            "time",
+            "gettimeofday",
+            "clock_gettime",
+            "localtime",
+            "gmtime",
+            "mktime",
+            "strftime",
+            "strptime",
+            "nanosleep",
+            "sleep",
+            "usleep",
+            "times",
+            "timer_create",
+            "timer_settime",
+            "timer_delete",
+            "arc4random",
+            "rand",
+            "srand",
+            "lrand48",
+            "srand48",
             // Pthreads (pthread_create/join/detach handled by GuestThreads in mod.rs)
-            "pthread_mutex_init", "pthread_mutex_destroy", "pthread_mutex_lock",
-            "pthread_mutex_trylock", "pthread_mutex_unlock",
-            "pthread_mutexattr_init", "pthread_mutexattr_destroy", "pthread_mutexattr_settype",
-            "pthread_cond_init", "pthread_cond_destroy", "pthread_cond_wait",
-            "pthread_cond_timedwait", "pthread_cond_signal", "pthread_cond_broadcast",
-            "pthread_key_create", "pthread_key_delete", "pthread_getspecific", "pthread_setspecific",
-            "pthread_self", "pthread_equal", "pthread_setname_np", "sched_yield",
+            "pthread_mutex_init",
+            "pthread_mutex_destroy",
+            "pthread_mutex_lock",
+            "pthread_mutex_trylock",
+            "pthread_mutex_unlock",
+            "pthread_mutexattr_init",
+            "pthread_mutexattr_destroy",
+            "pthread_mutexattr_settype",
+            "pthread_cond_init",
+            "pthread_cond_destroy",
+            "pthread_cond_wait",
+            "pthread_cond_timedwait",
+            "pthread_cond_signal",
+            "pthread_cond_broadcast",
+            "pthread_key_create",
+            "pthread_key_delete",
+            "pthread_getspecific",
+            "pthread_setspecific",
+            "pthread_self",
+            "pthread_equal",
+            "pthread_setname_np",
+            "sched_yield",
             // POSIX & stdio
-            "open", "close", "read", "write", "stat", "lstat", "fstat", "access", "readlink",
-            "opendir", "readdir", "closedir", "mkdir", "chmod", "unlink", "remove", "rename",
-            "renameat", "linkat", "ftruncate", "mkstemp", "utimensat", "pipe", "sigaction",
-            "fopen", "freopen", "fclose", "fread", "fwrite", "fgets", "fgetc", "getc",
-            "ungetc", "fputc", "fseek", "fseeko", "ftell", "ftello", "feof", "ferror",
-            "fflush", "fileno", "perror",
+            "open",
+            "close",
+            "read",
+            "write",
+            "stat",
+            "lstat",
+            "fstat",
+            "access",
+            "readlink",
+            "opendir",
+            "readdir",
+            "closedir",
+            "mkdir",
+            "chmod",
+            "unlink",
+            "remove",
+            "rename",
+            "renameat",
+            "linkat",
+            "ftruncate",
+            "mkstemp",
+            "utimensat",
+            "pipe",
+            "sigaction",
+            "fopen",
+            "freopen",
+            "fclose",
+            "fread",
+            "fwrite",
+            "fgets",
+            "fgetc",
+            "getc",
+            "ungetc",
+            "fputc",
+            "fseek",
+            "fseeko",
+            "ftell",
+            "ftello",
+            "feof",
+            "ferror",
+            "fflush",
+            "fileno",
+            "perror",
             // Memory/system/network/misc
-            "mmap", "munmap", "mprotect", "madvise", "mincore",
-            "getpid", "getppid", "gettid", "getuid", "geteuid", "getegid", "getpagesize",
-            "getcwd", "getenv", "getauxval", "sysconf", "uname", "prctl", "getrusage",
-            "syscall", "socket", "bind", "connect", "listen", "accept", "send", "sendto",
-            "sendmsg", "recv", "recvfrom", "recvmsg", "setsockopt", "getsockname",
-            "inet_addr", "inet_ntop",
-            "__errno", "__cxa_atexit", "__cxa_finalize", "__gnu_Unwind_Find_exidx",
-            "abort", "exit", "raise", "__stack_chk_fail", "__assert2",
+            "mmap",
+            "munmap",
+            "mprotect",
+            "madvise",
+            "mincore",
+            "getpid",
+            "getppid",
+            "gettid",
+            "getuid",
+            "geteuid",
+            "getegid",
+            "getpagesize",
+            "getcwd",
+            "getenv",
+            "getauxval",
+            "sysconf",
+            "uname",
+            "prctl",
+            "getrusage",
+            "syscall",
+            "socket",
+            "bind",
+            "connect",
+            "listen",
+            "accept",
+            "send",
+            "sendto",
+            "sendmsg",
+            "recv",
+            "recvfrom",
+            "recvmsg",
+            "setsockopt",
+            "getsockname",
+            "inet_addr",
+            "inet_ntop",
+            "__errno",
+            "__cxa_atexit",
+            "__cxa_finalize",
+            "__gnu_Unwind_Find_exidx",
+            "abort",
+            "exit",
+            "raise",
+            "__stack_chk_fail",
+            "__assert2",
         ];
 
         for &sym in SYMBOLS {
@@ -344,7 +553,7 @@ fn write_pthread_once_stub(uc: &Dynarmic, base: u64) -> Result<()> {
             let mut fixed = [0u32; 10];
             fixed[..9].copy_from_slice(&code);
             fixed[2] = 0x1A00_0004; // bne +4 -> idx 8
-            fixed[9] = ARM32_RET;   // bx lr
+            fixed[9] = ARM32_RET; // bx lr
             for (i, &w) in fixed.iter().enumerate() {
                 uc.write_u32(base + (i as u64) * 4, w)?;
             }
@@ -375,42 +584,42 @@ fn write_qsort_stub(uc: &Dynarmic, base: u64) -> Result<()> {
             const ADVANCE: usize = 29;
             const DONE: usize = 31;
             let prog: [u32; 36] = [
-                0xA9BC_7BFD,                //  0: stp x29, x30, [sp, #-64]!
-                0xA901_53F3,                //  1: stp x19, x20, [sp, #16]
-                0xA902_5BF5,                //  2: stp x21, x22, [sp, #32]
-                0xF900_1BF7,                //  3: str x23, [sp, #48]
-                0xAA00_03F3,                //  4: mov x19, x0
-                0xAA01_03F4,                //  5: mov x20, x1
-                0xAA02_03F5,                //  6: mov x21, x2
-                0xAA03_03F6,                //  7: mov x22, x3
-                0xD280_0037,                //  8: mov x23, #1
-                0xEB14_02FF,                //  9: cmp x23, x20 (LOOP)
-                b_cond(10, DONE, 2),        // 10: b.hs DONE
-                0xD100_06E8,                // 11: sub x8, x23, #1
-                0x9B15_4D00,                // 12: madd x0, x8, x21, x19
-                0x9B15_4EE1,                // 13: madd x1, x23, x21, x19
-                0xD63F_02C0,                // 14: blr x22
-                0x7100_001F,                // 15: cmp w0, #0
-                b_cond(16, ADVANCE, 13),    // 16: b.le ADVANCE
-                0xD100_06E8,                // 17: sub x8, x23, #1
-                0x9B15_4D09,                // 18: madd x9, x8, x21, x19
-                0x9B15_4EEA,                // 19: madd x10, x23, x21, x19
-                0xAA15_03EB,                // 20: mov x11, x21
-                0x3840_152C,                // 21: ldrb w12, [x9], #1 (SWAP)
-                0x3840_154D,                // 22: ldrb w13, [x10], #1
-                0x381F_F12D,                // 23: sturb w13, [x9, #-1]
-                0x381F_F14C,                // 24: sturb w12, [x10, #-1]
-                0xF100_056B,                // 25: subs x11, x11, #1
-                b_cond(26, SWAP, 1),        // 26: b.ne SWAP
-                0xD100_06F7,                // 27: sub x23, x23, #1
-                cbnz(28, LOOP, 23),         // 28: cbnz x23, LOOP
-                0x9100_06F7,                // 29: add x23, x23, #1 (ADVANCE)
-                b_uncond(30, LOOP),         // 30: b LOOP
-                0xF940_1BF7,                // 31: ldr x23, [sp, #48] (DONE)
-                0xA942_5BF5,                // 32: ldp x21, x22, [sp, #32]
-                0xA941_53F3,                // 33: ldp x19, x20, [sp, #16]
-                0xA8C4_7BFD,                // 34: ldp x29, x30, [sp], #64
-                ARM64_RET,                  // 35: ret
+                0xA9BC_7BFD,             //  0: stp x29, x30, [sp, #-64]!
+                0xA901_53F3,             //  1: stp x19, x20, [sp, #16]
+                0xA902_5BF5,             //  2: stp x21, x22, [sp, #32]
+                0xF900_1BF7,             //  3: str x23, [sp, #48]
+                0xAA00_03F3,             //  4: mov x19, x0
+                0xAA01_03F4,             //  5: mov x20, x1
+                0xAA02_03F5,             //  6: mov x21, x2
+                0xAA03_03F6,             //  7: mov x22, x3
+                0xD280_0037,             //  8: mov x23, #1
+                0xEB14_02FF,             //  9: cmp x23, x20 (LOOP)
+                b_cond(10, DONE, 2),     // 10: b.hs DONE
+                0xD100_06E8,             // 11: sub x8, x23, #1
+                0x9B15_4D00,             // 12: madd x0, x8, x21, x19
+                0x9B15_4EE1,             // 13: madd x1, x23, x21, x19
+                0xD63F_02C0,             // 14: blr x22
+                0x7100_001F,             // 15: cmp w0, #0
+                b_cond(16, ADVANCE, 13), // 16: b.le ADVANCE
+                0xD100_06E8,             // 17: sub x8, x23, #1
+                0x9B15_4D09,             // 18: madd x9, x8, x21, x19
+                0x9B15_4EEA,             // 19: madd x10, x23, x21, x19
+                0xAA15_03EB,             // 20: mov x11, x21
+                0x3840_152C,             // 21: ldrb w12, [x9], #1 (SWAP)
+                0x3840_154D,             // 22: ldrb w13, [x10], #1
+                0x381F_F12D,             // 23: sturb w13, [x9, #-1]
+                0x381F_F14C,             // 24: sturb w12, [x10, #-1]
+                0xF100_056B,             // 25: subs x11, x11, #1
+                b_cond(26, SWAP, 1),     // 26: b.ne SWAP
+                0xD100_06F7,             // 27: sub x23, x23, #1
+                cbnz(28, LOOP, 23),      // 28: cbnz x23, LOOP
+                0x9100_06F7,             // 29: add x23, x23, #1 (ADVANCE)
+                b_uncond(30, LOOP),      // 30: b LOOP
+                0xF940_1BF7,             // 31: ldr x23, [sp, #48] (DONE)
+                0xA942_5BF5,             // 32: ldp x21, x22, [sp, #32]
+                0xA941_53F3,             // 33: ldp x19, x20, [sp, #16]
+                0xA8C4_7BFD,             // 34: ldp x29, x30, [sp], #64
+                ARM64_RET,               // 35: ret
             ];
             for (i, &w) in prog.iter().enumerate() {
                 uc.write_u32(base + (i as u64) * 4, w)?;
@@ -526,9 +735,19 @@ struct VaReader<'a> {
 }
 
 enum VaMode {
-    Direct { next_idx: usize },
-    Arm32VaList { ptr: u64 },
-    Arm64VaList { stack: u64, gr_top: u64, vr_top: u64, gr_offs: i32, vr_offs: i32 },
+    Direct {
+        next_idx: usize,
+    },
+    Arm32VaList {
+        ptr: u64,
+    },
+    Arm64VaList {
+        stack: u64,
+        gr_top: u64,
+        vr_top: u64,
+        gr_offs: i32,
+        vr_offs: i32,
+    },
 }
 
 impl<'a> VaReader<'a> {
@@ -603,28 +822,26 @@ impl<'a> VaReader<'a> {
     fn next_u64(&mut self) -> u64 {
         match self.uc.abi() {
             ArmAbi::Arm64 => self.next_word(),
-            ArmAbi::Arm32 => {
-                match &mut self.mode {
-                    VaMode::Direct { next_idx } => {
-                        if *next_idx % 2 == 1 {
-                            *next_idx += 1;
-                        }
-                        let lo = read_arg(self.uc, *next_idx) & 0xFFFF_FFFF;
-                        let hi = read_arg(self.uc, *next_idx + 1) & 0xFFFF_FFFF;
-                        *next_idx += 2;
-                        (hi << 32) | lo
+            ArmAbi::Arm32 => match &mut self.mode {
+                VaMode::Direct { next_idx } => {
+                    if *next_idx % 2 == 1 {
+                        *next_idx += 1;
                     }
-                    VaMode::Arm32VaList { ptr } => {
-                        if (*ptr & 7) != 0 {
-                            *ptr = (*ptr + 7) & !7;
-                        }
-                        let v = self.uc.read_u64(*ptr).unwrap_or(0);
-                        *ptr += 8;
-                        v
-                    }
-                    VaMode::Arm64VaList { .. } => unreachable!(),
+                    let lo = read_arg(self.uc, *next_idx) & 0xFFFF_FFFF;
+                    let hi = read_arg(self.uc, *next_idx + 1) & 0xFFFF_FFFF;
+                    *next_idx += 2;
+                    (hi << 32) | lo
                 }
-            }
+                VaMode::Arm32VaList { ptr } => {
+                    if (*ptr & 7) != 0 {
+                        *ptr = (*ptr + 7) & !7;
+                    }
+                    let v = self.uc.read_u64(*ptr).unwrap_or(0);
+                    *ptr += 8;
+                    v
+                }
+                VaMode::Arm64VaList { .. } => unreachable!(),
+            },
         }
     }
 
@@ -738,10 +955,10 @@ fn format_printf(uc: &Dynarmic, fmt: &str, va: &mut VaReader<'_>) -> String {
                 } else {
                     uc.read_c_string(ptr).unwrap_or_default()
                 };
-                if let Some(p) = precision {
-                    if s.len() > p {
-                        s.truncate(p);
-                    }
+                if let Some(p) = precision
+                    && s.len() > p
+                {
+                    s.truncate(p);
                 }
                 s
             }
@@ -1032,7 +1249,11 @@ pub fn dispatch_libc_svc<B: JniBridge>(
             write_ret(uc, 0);
         }
         "__cxa_guard_acquire" => {
-            let initialized = uc.mem_read_vec(a0, 1).ok().and_then(|v| v.first().copied()).unwrap_or(0);
+            let initialized = uc
+                .mem_read_vec(a0, 1)
+                .ok()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(0);
             write_ret(uc, u64::from((initialized & 1) == 0));
         }
         "__cxa_guard_release" => {
@@ -1045,17 +1266,15 @@ pub fn dispatch_libc_svc<B: JniBridge>(
         "calloc" => {
             let total = (a0 as usize).saturating_mul(a1 as usize);
             let ptr = ctx.libc.heap.alloc(uc, &mut ctx.syscall, total, 16);
-            if ptr != 0 && total > 0 {
-                if !ctx.syscall.host_memset(ptr, 0, total) {
-                    let zeros = vec![0u8; total.min(65536)];
-                    let mut cur = ptr;
-                    let mut rem = total;
-                    while rem > 0 {
-                        let n = rem.min(zeros.len());
-                        let _ = uc.mem_write(cur, &zeros[..n]);
-                        cur += n as u64;
-                        rem -= n;
-                    }
+            if ptr != 0 && total > 0 && !ctx.syscall.host_memset(ptr, 0, total) {
+                let zeros = vec![0u8; total.min(65536)];
+                let mut cur = ptr;
+                let mut rem = total;
+                while rem > 0 {
+                    let n = rem.min(zeros.len());
+                    let _ = uc.mem_write(cur, &zeros[..n]);
+                    cur += n as u64;
+                    rem -= n;
                 }
             }
             write_ret(uc, ptr);
@@ -1088,10 +1307,11 @@ pub fn dispatch_libc_svc<B: JniBridge>(
         "memcpy" | "memmove" | "__aeabi_memcpy" | "__aeabi_memcpy4" | "__aeabi_memcpy8"
         | "__aeabi_memmove" | "__aeabi_memmove4" => {
             let len = a2 as usize;
-            if len > 0 && a0 != a1 {
-                if let Ok(buf) = uc.mem_read_vec(a1, len) {
-                    let _ = uc.mem_write(a0, &buf);
-                }
+            if len > 0
+                && a0 != a1
+                && let Ok(buf) = uc.mem_read_vec(a1, len)
+            {
+                let _ = uc.mem_write(a0, &buf);
             }
             write_ret(uc, a0);
         }
@@ -1164,10 +1384,10 @@ pub fn dispatch_libc_svc<B: JniBridge>(
         }
         "wmemcpy" | "wmemmove" => {
             let len = (a2 as usize).saturating_mul(4);
-            if len > 0 {
-                if let Ok(buf) = uc.mem_read_vec(a1, len) {
-                    let _ = uc.mem_write(a0, &buf);
-                }
+            if len > 0
+                && let Ok(buf) = uc.mem_read_vec(a1, len)
+            {
+                let _ = uc.mem_write(a0, &buf);
             }
             write_ret(uc, a0);
         }
@@ -1186,9 +1406,14 @@ pub fn dispatch_libc_svc<B: JniBridge>(
             let b1 = uc.mem_read_vec(a0, len).unwrap_or_default();
             let b2 = uc.mem_read_vec(a1, len).unwrap_or_default();
             let mut res = 0i64;
-            for (c1, c2) in b1.chunks_exact(4).zip(b2.chunks_exact(4)) {
-                let v1 = u32::from_le_bytes(c1.try_into().unwrap());
-                let v2 = u32::from_le_bytes(c2.try_into().unwrap());
+            for (c1, c2) in b1
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b2.as_chunks::<4>().0.iter())
+            {
+                let v1 = u32::from_le_bytes(*c1);
+                let v2 = u32::from_le_bytes(*c2);
                 if v1 != v2 {
                     res = if v1 < v2 { -1 } else { 1 };
                     break;
@@ -1201,8 +1426,10 @@ pub fn dispatch_libc_svc<B: JniBridge>(
             let len = (a2 as usize).saturating_mul(4);
             let buf = uc.mem_read_vec(a0, len).unwrap_or_default();
             let res = buf
-                .chunks_exact(4)
-                .position(|c| u32::from_le_bytes(c.try_into().unwrap()) == needle)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .position(|c| u32::from_le_bytes(*c) == needle)
                 .map(|p| a0 + (p as u64) * 4)
                 .unwrap_or(0);
             write_ret(uc, res);
@@ -1343,8 +1570,14 @@ pub fn dispatch_libc_svc<B: JniBridge>(
             write_ret(uc, res);
         }
         "strcasestr" => {
-            let hay = uc.read_c_string(a0).unwrap_or_default().to_ascii_lowercase();
-            let ndl = uc.read_c_string(a1).unwrap_or_default().to_ascii_lowercase();
+            let hay = uc
+                .read_c_string(a0)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let ndl = uc
+                .read_c_string(a1)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
             let res = hay.find(&ndl).map(|p| a0 + p as u64).unwrap_or(0);
             write_ret(uc, res);
         }
@@ -1561,22 +1794,53 @@ pub fn dispatch_libc_svc<B: JniBridge>(
         "isblank" => write_ret(uc, u64::from(matches!(a0 as u8, b' ' | b'\t'))),
         "tolower" => write_ret(uc, (a0 as u8).to_ascii_lowercase() as u64),
         "toupper" => write_ret(uc, (a0 as u8).to_ascii_uppercase() as u64),
-        "iswalpha" => write_ret(uc, u64::from(char::from_u32(a0 as u32).is_some_and(char::is_alphabetic))),
+        "iswalpha" => write_ret(
+            uc,
+            u64::from(char::from_u32(a0 as u32).is_some_and(char::is_alphabetic)),
+        ),
         "iswblank" => write_ret(uc, u64::from(matches!(a0 as u32, 0x20 | 0x09))),
-        "iswcntrl" => write_ret(uc, u64::from(char::from_u32(a0 as u32).is_some_and(char::is_control))),
-        "iswdigit" => write_ret(uc, u64::from(char::from_u32(a0 as u32).is_some_and(|c| c.is_ascii_digit()))),
-        "iswlower" => write_ret(uc, u64::from(char::from_u32(a0 as u32).is_some_and(char::is_lowercase))),
-        "iswprint" => write_ret(uc, u64::from(char::from_u32(a0 as u32).is_some_and(|c| !c.is_control()))),
-        "iswpunct" => write_ret(uc, u64::from(char::from_u32(a0 as u32).is_some_and(|c| c.is_ascii_punctuation()))),
-        "iswspace" => write_ret(uc, u64::from(char::from_u32(a0 as u32).is_some_and(char::is_whitespace))),
-        "iswupper" => write_ret(uc, u64::from(char::from_u32(a0 as u32).is_some_and(char::is_uppercase))),
-        "iswxdigit" => write_ret(uc, u64::from(char::from_u32(a0 as u32).is_some_and(|c| c.is_ascii_hexdigit()))),
+        "iswcntrl" => write_ret(
+            uc,
+            u64::from(char::from_u32(a0 as u32).is_some_and(char::is_control)),
+        ),
+        "iswdigit" => write_ret(
+            uc,
+            u64::from(char::from_u32(a0 as u32).is_some_and(|c| c.is_ascii_digit())),
+        ),
+        "iswlower" => write_ret(
+            uc,
+            u64::from(char::from_u32(a0 as u32).is_some_and(char::is_lowercase)),
+        ),
+        "iswprint" => write_ret(
+            uc,
+            u64::from(char::from_u32(a0 as u32).is_some_and(|c| !c.is_control())),
+        ),
+        "iswpunct" => write_ret(
+            uc,
+            u64::from(char::from_u32(a0 as u32).is_some_and(|c| c.is_ascii_punctuation())),
+        ),
+        "iswspace" => write_ret(
+            uc,
+            u64::from(char::from_u32(a0 as u32).is_some_and(char::is_whitespace)),
+        ),
+        "iswupper" => write_ret(
+            uc,
+            u64::from(char::from_u32(a0 as u32).is_some_and(char::is_uppercase)),
+        ),
+        "iswxdigit" => write_ret(
+            uc,
+            u64::from(char::from_u32(a0 as u32).is_some_and(|c| c.is_ascii_hexdigit())),
+        ),
         "towlower" => {
-            let c = char::from_u32(a0 as u32).map(|c| c.to_ascii_lowercase() as u32).unwrap_or(a0 as u32);
+            let c = char::from_u32(a0 as u32)
+                .map(|c| c.to_ascii_lowercase() as u32)
+                .unwrap_or(a0 as u32);
             write_ret(uc, c as u64);
         }
         "towupper" => {
-            let c = char::from_u32(a0 as u32).map(|c| c.to_ascii_uppercase() as u32).unwrap_or(a0 as u32);
+            let c = char::from_u32(a0 as u32)
+                .map(|c| c.to_ascii_uppercase() as u32)
+                .unwrap_or(a0 as u32);
             write_ret(uc, c as u64);
         }
         "btowc" => write_ret(uc, if a0 <= 0x7F { a0 } else { (-1i64) as u64 }),
@@ -1644,7 +1908,11 @@ pub fn dispatch_libc_svc<B: JniBridge>(
             } else {
                 0
             };
-            let adj = if sym == "localtime" { secs + 8 * 3600 } else { secs };
+            let adj = if sym == "localtime" {
+                secs + 8 * 3600
+            } else {
+                secs
+            };
             write_tm(uc, adj);
             write_ret(uc, TM_BUF_ADDR);
         }
@@ -1719,7 +1987,12 @@ pub fn dispatch_libc_svc<B: JniBridge>(
             write_ret(uc, 0);
         }
         "pthread_getspecific" => {
-            let v = ctx.libc.pthread_keys.get(&(a0 as u32)).copied().unwrap_or(0);
+            let v = ctx
+                .libc
+                .pthread_keys
+                .get(&(a0 as u32))
+                .copied()
+                .unwrap_or(0);
             write_ret(uc, v);
         }
         "pthread_setspecific" => {
@@ -1835,12 +2108,11 @@ pub fn dispatch_libc_svc<B: JniBridge>(
             let entry = ctx.libc.dirs.get(&a0).copied().and_then(|fd| {
                 if let Some(OpenFileKind::Directory { entries, idx }) =
                     ctx.syscall.vfs.fds.get_mut(&fd)
+                    && *idx < entries.len()
                 {
-                    if *idx < entries.len() {
-                        let e = entries[*idx].clone();
-                        *idx += 1;
-                        return Some(((*idx) as u64, e));
-                    }
+                    let e = entries[*idx].clone();
+                    *idx += 1;
+                    return Some(((*idx) as u64, e));
                 }
                 None
             });
@@ -1849,7 +2121,10 @@ pub fn dispatch_libc_svc<B: JniBridge>(
                 // +0: d_ino (u64), +8: d_off (u64), +16: d_reclen (u16), +18: d_type (u8), +19: d_name[]
                 let _ = uc.write_u64(DIRENT_BUF_ADDR, ino);
                 let _ = uc.write_u64(DIRENT_BUF_ADDR + 8, ino);
-                let _ = uc.mem_write(DIRENT_BUF_ADDR + 16, &((20 + e.name.len()) as u16).to_le_bytes());
+                let _ = uc.mem_write(
+                    DIRENT_BUF_ADDR + 16,
+                    &((20 + e.name.len()) as u16).to_le_bytes(),
+                );
                 let dtype = if e.is_file { 8u8 } else { 4u8 };
                 let _ = uc.mem_write(DIRENT_BUF_ADDR + 18, &[dtype]);
                 let _ = uc.write_c_string(DIRENT_BUF_ADDR + 19, &e.name);
@@ -1864,8 +2139,8 @@ pub fn dispatch_libc_svc<B: JniBridge>(
             }
             write_ret(uc, 0);
         }
-        "mkdir" | "chmod" | "unlink" | "remove" | "rename" | "renameat" | "linkat" | "ftruncate"
-        | "utimensat" | "perror" => write_ret(uc, 0),
+        "mkdir" | "chmod" | "unlink" | "remove" | "rename" | "renameat" | "linkat"
+        | "ftruncate" | "utimensat" | "perror" => write_ret(uc, 0),
         "mkstemp" | "pipe" => {
             set_errno(uc, 38);
             write_ret(uc, (-1i64) as u64);
@@ -1917,10 +2192,10 @@ pub fn dispatch_libc_svc<B: JniBridge>(
                 let fd = st.fd;
                 match vfs_read_bytes(&mut ctx.syscall, fd, rem) {
                     Ok(more) => {
-                        if more.len() < rem {
-                            if let Some(s) = ctx.libc.files.get_mut(&a3) {
-                                s.eof = true;
-                            }
+                        if more.len() < rem
+                            && let Some(s) = ctx.libc.files.get_mut(&a3)
+                        {
+                            s.eof = true;
                         }
                         out.extend_from_slice(&more);
                         if !out.is_empty() {
@@ -1962,13 +2237,14 @@ pub fn dispatch_libc_svc<B: JniBridge>(
                 let fd = st.fd;
                 let mut line = Vec::new();
                 while line.len() + 1 < cap {
-                    let b = if let Some(u) = ctx.libc.files.get_mut(&a2).and_then(|s| s.unget.take()) {
-                        Some(u)
-                    } else {
-                        vfs_read_bytes(&mut ctx.syscall, fd, 1)
-                            .ok()
-                            .and_then(|v| v.into_iter().next())
-                    };
+                    let b =
+                        if let Some(u) = ctx.libc.files.get_mut(&a2).and_then(|s| s.unget.take()) {
+                            Some(u)
+                        } else {
+                            vfs_read_bytes(&mut ctx.syscall, fd, 1)
+                                .ok()
+                                .and_then(|v| v.into_iter().next())
+                        };
                     let Some(byte) = b else {
                         if let Some(s) = ctx.libc.files.get_mut(&a2) {
                             s.eof = true;
@@ -2123,8 +2399,20 @@ pub fn dispatch_libc_svc<B: JniBridge>(
         "uname" => {
             if a0 != 0 {
                 let fields: [&str; 5] = match uc.abi() {
-                    ArmAbi::Arm64 => ["Linux", "localhost", "5.10.168-android12", "#1 SMP PREEMPT", "aarch64"],
-                    ArmAbi::Arm32 => ["Linux", "localhost", "4.4.153-android", "#1 SMP PREEMPT", "armv7l"],
+                    ArmAbi::Arm64 => [
+                        "Linux",
+                        "localhost",
+                        "5.10.168-android12",
+                        "#1 SMP PREEMPT",
+                        "aarch64",
+                    ],
+                    ArmAbi::Arm32 => [
+                        "Linux",
+                        "localhost",
+                        "4.4.153-android",
+                        "#1 SMP PREEMPT",
+                        "armv7l",
+                    ],
                 };
                 for (idx, text) in fields.iter().enumerate() {
                     let _ = uc.write_c_string(a0 + (idx as u64) * 65, text);

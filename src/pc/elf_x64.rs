@@ -5,11 +5,11 @@ use std::os::raw::c_int;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::pc::PcSignOutput;
 use crate::pc::x86_emu::{
     GuestHeap, HostMmap, StubTable, UC_PROT_ALL, UC_PROT_READ, UC_PROT_WRITE, UcHandle, UcX86,
     align_up, align_up_u64, le_i32, le_i64, le_u16, le_u32, le_u64, reg, write_return_stub,
 };
-use crate::pc::PcSignOutput;
 
 const IMAGE_BASE: u64 = 0x0000_0001_0000_0000;
 const HEAP_BASE: u64 = 0x0000_0002_0000_0000;
@@ -146,7 +146,10 @@ impl LinuxPcSigner {
                 dyn_sz = p_filesz as usize;
             }
         }
-        ensure!(!loads.is_empty() && min_va == 0, "Invalid ELF64 PT_LOAD layout");
+        ensure!(
+            !loads.is_empty() && min_va == 0,
+            "Invalid ELF64 PT_LOAD layout"
+        );
 
         let image_size = align_up(max_va as usize, 0x1000);
         let mut image_mem = HostMmap::new(image_size)?;
@@ -157,7 +160,10 @@ impl LinuxPcSigner {
             let src_end = src_start + seg.filesz as usize;
             let dst_start = seg.vaddr as usize;
             let dst_end = dst_start + seg.filesz as usize;
-            ensure!(src_end <= file_bytes.len() && dst_end <= img.len(), "PT_LOAD out of bounds");
+            ensure!(
+                src_end <= file_bytes.len() && dst_end <= img.len(),
+                "PT_LOAD out of bounds"
+            );
             img[dst_start..dst_end].copy_from_slice(&file_bytes[src_start..src_end]);
         }
 
@@ -166,7 +172,10 @@ impl LinuxPcSigner {
         if debug {
             eprintln!(
                 "[pc-linux] discovered targets: sign={:#x} init={:?} reg_storage={:?} reg_chan={:?}",
-                targets.sign_va, targets.fekit_init_va, targets.reg_storage_va, targets.reg_channel_va
+                targets.sign_va,
+                targets.fekit_init_va,
+                targets.reg_storage_va,
+                targets.reg_channel_va
             );
         }
 
@@ -212,18 +221,42 @@ impl LinuxPcSigner {
         for ch in 0u16..256 {
             let mut flags: u16 = 0;
             let c = ch as u8;
-            if c.is_ascii_uppercase() { flags |= 0x0100; } // _ISupper
-            if c.is_ascii_lowercase() { flags |= 0x0200; } // _ISlower
-            if c.is_ascii_alphabetic() { flags |= 0x0400; } // _ISalpha
-            if c.is_ascii_digit() { flags |= 0x0800; } // _ISdigit
-            if c.is_ascii_hexdigit() { flags |= 0x1000; } // _ISxdigit
-            if matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') { flags |= 0x2000; } // _ISspace
-            if (0x20..=0x7e).contains(&c) { flags |= 0x4000; } // _ISprint
-            if (0x21..=0x7e).contains(&c) { flags |= 0x8000; } // _ISgraph
-            if c == b' ' || c == b'\t' { flags |= 0x0001; } // _ISblank
-            if c < 0x20 || c == 0x7f { flags |= 0x0002; } // _IScntrl
-            if c.is_ascii_punctuation() { flags |= 0x0004; } // _ISpunct
-            if c.is_ascii_alphanumeric() { flags |= 0x0008; } // _ISalnum
+            if c.is_ascii_uppercase() {
+                flags |= 0x0100;
+            } // _ISupper
+            if c.is_ascii_lowercase() {
+                flags |= 0x0200;
+            } // _ISlower
+            if c.is_ascii_alphabetic() {
+                flags |= 0x0400;
+            } // _ISalpha
+            if c.is_ascii_digit() {
+                flags |= 0x0800;
+            } // _ISdigit
+            if c.is_ascii_hexdigit() {
+                flags |= 0x1000;
+            } // _ISxdigit
+            if matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
+                flags |= 0x2000;
+            } // _ISspace
+            if (0x20..=0x7e).contains(&c) {
+                flags |= 0x4000;
+            } // _ISprint
+            if (0x21..=0x7e).contains(&c) {
+                flags |= 0x8000;
+            } // _ISgraph
+            if c == b' ' || c == b'\t' {
+                flags |= 0x0001;
+            } // _ISblank
+            if c < 0x20 || c == 0x7f {
+                flags |= 0x0002;
+            } // _IScntrl
+            if c.is_ascii_punctuation() {
+                flags |= 0x0004;
+            } // _ISpunct
+            if c.is_ascii_alphanumeric() {
+                flags |= 0x0008;
+            } // _ISalnum
             let idx = (128 + ch as usize) * 2;
             b_bytes[idx..idx + 2].copy_from_slice(&flags.to_le_bytes());
         }
@@ -237,8 +270,16 @@ impl LinuxPcSigner {
         let mut up_bytes = vec![0u8; 384 * 4];
         for i in -128i32..256 {
             let idx = ((i + 128) as usize) * 4;
-            let lo = if (b'A' as i32..=b'Z' as i32).contains(&i) { i + 32 } else { i };
-            let up = if (b'a' as i32..=b'z' as i32).contains(&i) { i - 32 } else { i };
+            let lo = if (b'A' as i32..=b'Z' as i32).contains(&i) {
+                i + 32
+            } else {
+                i
+            };
+            let up = if (b'a' as i32..=b'z' as i32).contains(&i) {
+                i - 32
+            } else {
+                i
+            };
             lo_bytes[idx..idx + 4].copy_from_slice(&lo.to_le_bytes());
             up_bytes[idx..idx + 4].copy_from_slice(&up.to_le_bytes());
         }
@@ -314,7 +355,10 @@ impl LinuxPcSigner {
                             0
                         } else if matches!(name.as_str(), "stdout" | "stderr" | "stdin") {
                             dummy_file_addr
-                        } else if name.starts_with("_ZTV") || name.starts_with("_ZTT") || name.starts_with("_ZTI") {
+                        } else if name.starts_with("_ZTV")
+                            || name.starts_with("_ZTT")
+                            || name.starts_with("_ZTI")
+                        {
                             dummy_vtable_base + 0x40
                         } else {
                             stubs.intern(&uc, &name)?
@@ -339,10 +383,10 @@ impl LinuxPcSigner {
                     }
                     _ => None,
                 };
-                if let Some(v) = val {
-                    if r_offset + 8 <= img.len() {
-                        img[r_offset..r_offset + 8].copy_from_slice(&v.to_le_bytes());
-                    }
+                if let Some(v) = val
+                    && r_offset + 8 <= img.len()
+                {
+                    img[r_offset..r_offset + 8].copy_from_slice(&v.to_le_bytes());
                 }
             }
             Ok(())
@@ -472,7 +516,13 @@ impl LinuxPcSigner {
         // Our dladdr stub handles ANY address (including RET_ADDR) by reporting wrapper.node!
         let rc = self.call_sysv(
             IMAGE_BASE + self.targets.sign_va,
-            &[cmd_ptr, src_ptr, body.len() as u64, seq as u32 as u64, out_ptr],
+            &[
+                cmd_ptr,
+                src_ptr,
+                body.len() as u64,
+                seq as u32 as u64,
+                out_ptr,
+            ],
         )?;
 
         let raw = self.uc.mem_read_vec(out_ptr, 0x300)?;
@@ -601,7 +651,9 @@ fn discover_linux_targets(img: &[u8], loads: &[Elf64Load]) -> Result<LinuxSignTa
     for pos in init_scan_start..init_scan_end.saturating_sub(5) {
         if img[pos] == 0xe8 {
             let disp = le_i32(img, pos + 1)?;
-            let tgt = (pos as u64).wrapping_add(5).wrapping_add(disp as i64 as u64);
+            let tgt = (pos as u64)
+                .wrapping_add(5)
+                .wrapping_add(disp as i64 as u64);
             let dist = tgt.abs_diff(sign_va);
             if dist < 0x40000 && tgt != sign_va {
                 fekit_calls.push(tgt);
@@ -698,20 +750,23 @@ fn dispatch_linux_stub(
             // int read(const char* key, char** out_buf, size_t* out_len) or (key, out_val)
             let key = uc.read_cstr(a[0], 512).unwrap_or_default();
             if ctx.debug {
-                eprintln!("[pc-linux] storage_read({key:?}) a1={:#x} a2={:#x}", a[1], a[2]);
+                eprintln!(
+                    "[pc-linux] storage_read({key:?}) a1={:#x} a2={:#x}",
+                    a[1], a[2]
+                );
             }
-            if let Some(val) = ctx.kv_store.get(&key).cloned() {
-                if let Some(buf) = ctx.heap.alloc(val.len() + 1, 8) {
-                    let _ = uc.mem_write(buf, &val);
-                    let _ = uc.mem_write(buf + val.len() as u64, &[0]);
-                    if a[1] != 0 {
-                        let _ = uc.write_u64(a[1], buf);
-                    }
-                    if a[2] != 0 {
-                        let _ = uc.write_u64(a[2], val.len() as u64);
-                    }
-                    return 0;
+            if let Some(val) = ctx.kv_store.get(&key).cloned()
+                && let Some(buf) = ctx.heap.alloc(val.len() + 1, 8)
+            {
+                let _ = uc.mem_write(buf, &val);
+                let _ = uc.mem_write(buf + val.len() as u64, &[0]);
+                if a[1] != 0 {
+                    let _ = uc.write_u64(a[1], buf);
                 }
+                if a[2] != 0 {
+                    let _ = uc.write_u64(a[2], val.len() as u64);
+                }
+                return 0;
             }
             1
         }
@@ -773,10 +828,10 @@ fn dispatch_linux_stub(
                 return 0;
             };
             let copy_len = old_sz.min(new_sz);
-            if copy_len > 0 {
-                if let Ok(data) = uc.mem_read_vec(old, copy_len) {
-                    let _ = uc.mem_write(new_ptr, &data);
-                }
+            if copy_len > 0
+                && let Ok(data) = uc.mem_read_vec(old, copy_len)
+            {
+                let _ = uc.mem_write(new_ptr, &data);
             }
             ctx.heap.free(old);
             new_ptr
@@ -802,10 +857,12 @@ fn dispatch_linux_stub(
         // --- Memory / String ---
         "memcpy" | "__memcpy_chk" | "memmove" | "__memmove_chk" => {
             let n = a[2] as usize;
-            if n > 0 && a[0] != 0 && a[1] != 0 {
-                if let Ok(buf) = uc.mem_read_vec(a[1], n) {
-                    let _ = uc.mem_write(a[0], &buf);
-                }
+            if n > 0
+                && a[0] != 0
+                && a[1] != 0
+                && let Ok(buf) = uc.mem_read_vec(a[1], n)
+            {
+                let _ = uc.mem_write(a[0], &buf);
             }
             a[0]
         }
@@ -830,14 +887,17 @@ fn dispatch_linux_stub(
         "memchr" => {
             let n = a[2] as usize;
             let needle = a[1] as u8;
-            if let Ok(buf) = uc.mem_read_vec(a[0], n) {
-                if let Some(pos) = buf.iter().position(|&b| b == needle) {
-                    return a[0] + pos as u64;
-                }
+            if let Ok(buf) = uc.mem_read_vec(a[0], n)
+                && let Some(pos) = buf.iter().position(|&b| b == needle)
+            {
+                return a[0] + pos as u64;
             }
             0
         }
-        "strlen" => uc.read_cstr(a[0], 1024 * 1024).map(|s| s.len() as u64).unwrap_or(0),
+        "strlen" => uc
+            .read_cstr(a[0], 1024 * 1024)
+            .map(|s| s.len() as u64)
+            .unwrap_or(0),
         "strnlen" => uc
             .read_cstr(a[0], (a[1] as usize).min(1024 * 1024))
             .map(|s| s.len() as u64)
@@ -919,14 +979,11 @@ fn dispatch_linux_stub(
         }
 
         // --- Dynamic linker / Anti-tamper / TLS ---
-        "__tls_get_addr" => {
-            let slot = *ctx.tls_slots.entry(a[0]).or_insert_with(|| {
-                let s = ctx.next_tls_slot;
-                ctx.next_tls_slot += 64;
-                s
-            });
-            slot
-        }
+        "__tls_get_addr" => *ctx.tls_slots.entry(a[0]).or_insert_with(|| {
+            let s = ctx.next_tls_slot;
+            ctx.next_tls_slot += 64;
+            s
+        }),
         "__once_proxy" => {
             if let Some(&slot) = ctx.tls_slots.get(&ctx.once_call_got_addr) {
                 let func = uc.read_u64(slot).unwrap_or(0);
@@ -977,12 +1034,17 @@ fn dispatch_linux_stub(
         "madvise" => 0,
         "setmntent" => 0,
         "statfs" | "statfs64" => (-1i64) as u64,
-        "vsnprintf" | "__vsnprintf_chk" | "pthread_create" | "pthread_detach" | "pthread_join"
+        "vsnprintf"
+        | "__vsnprintf_chk"
+        | "pthread_create"
+        | "pthread_detach"
+        | "pthread_join"
         | "_ZNSt13__future_base12_Result_baseC2Ev"
         | "_ZNSt13__future_base12_Result_baseD2Ev"
         | "_ZNSt6thread15_M_start_threadESt10unique_ptrINS_6_StateESt14default_deleteIS1_EEPFvvE"
         | "_ZNSt6thread6_StateD2Ev" => 0,
-        "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEEC1ERKNS_12basic_stringIcS2_S3_EESt13_Ios_Openmode" => {
+        "_ZNSt7__cxx1118basic_stringstreamIcSt11char_traitsIcESaIcEEC1ERKNS_12basic_stringIcS2_S3_EESt13_Ios_Openmode" =>
+        {
             // libstdc++ __cxx11::basic_string layout: ptr @+0, len @+8
             let str_ptr = uc.read_u64(a[1]).unwrap_or(0);
             let str_len = uc.read_u64(a[1] + 8).unwrap_or(0) as usize;
@@ -1005,7 +1067,8 @@ fn dispatch_linux_stub(
         }
         "_ZNSt8ios_baseD2Ev" => a[0],
         "getlogin" => SCRATCH_BASE + 0x800,
-        "_ZSt7getlineIcSt11char_traitsIcESaIcEERSt13basic_istreamIT_T0_ES7_RNSt7__cxx1112basic_stringIS4_S5_T1_EES4_" => {
+        "_ZSt7getlineIcSt11char_traitsIcESaIcEERSt13basic_istreamIT_T0_ES7_RNSt7__cxx1112basic_stringIS4_S5_T1_EES4_" =>
+        {
             // getline(istream& is, std::__cxx11::string& out, char delim) -> istream&
             let delim = a[2] as u8 as char;
             let next_tok = if let Some((content, pos)) = ctx.sstreams.get_mut(&a[0]) {

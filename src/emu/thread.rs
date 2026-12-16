@@ -2,10 +2,10 @@ use anyhow::{Context, Result, anyhow};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use super::dynarmic::{CpuContext, Dynarmic, PROT_READ, PROT_WRITE, reg};
 use super::elf::ArmAbi;
 use super::jni::JniBridge;
 use super::syscall::SyscallState;
-use super::dynarmic::{CpuContext, Dynarmic, PROT_READ, PROT_WRITE, reg};
 use super::{AndroidEmulator, CALL_RETURN_ADDR, SYS_DATA_BASE};
 
 const STACK_SIZE: usize = 2 * 1024 * 1024;
@@ -263,9 +263,10 @@ impl GuestThreads {
 
     pub(super) fn cond_wake(&mut self, uc: &Dynarmic, cond: u64, all: bool) -> i64 {
         let limit = if all { u32::MAX } else { 1 };
-        let count = self.wake(limit, |wait| {
-            matches!(wait, Wait::Cond { address, .. } if address == cond)
-        });
+        let count = self.wake(
+            limit,
+            |wait| matches!(wait, Wait::Cond { address, .. } if address == cond),
+        );
         if count != 0 {
             self.yield_to_threads(uc);
         }
@@ -283,7 +284,7 @@ impl GuestThreads {
         } else {
             u32::MAX
         };
-        if address % 4 != 0 || mask == 0 {
+        if !address.is_multiple_of(4) || mask == 0 {
             return -EINVAL;
         }
         match op {

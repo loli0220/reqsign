@@ -103,11 +103,7 @@ unsafe extern "C" {
 
     fn dynarmic_invalidate_cache_range(dynarmic: *mut c_void, address: u64, size: u64);
 
-    fn dynarmic_set_svc_callback(
-        dynarmic: *mut c_void,
-        cb: SvcCallback,
-        user_data: *const c_void,
-    );
+    fn dynarmic_set_svc_callback(dynarmic: *mut c_void, cb: SvcCallback, user_data: *const c_void);
     fn dynarmic_set_unmapped_mem_callback(
         dynarmic: *mut c_void,
         cb: UnmappedMemCallback,
@@ -416,8 +412,7 @@ impl Dynarmic {
         if data.is_empty() {
             return Ok(());
         }
-        let rc =
-            unsafe { dynarmic_mem_write(self.uc, address, data.as_ptr().cast(), data.len()) };
+        let rc = unsafe { dynarmic_mem_write(self.uc, address, data.as_ptr().cast(), data.len()) };
         if rc != 0 {
             bail!(
                 "dynarmic_mem_write(0x{:x}, {}) failed: code {}",
@@ -561,10 +556,8 @@ impl Dynarmic {
                         }
                         ctx.vectors[idx][0] = val;
                         ctx.vectors[idx][1] = 0;
-                        if dynarmic_context_restore(
-                            self.uc,
-                            (&mut ctx as *mut RawContext64).cast(),
-                        ) != 0
+                        if dynarmic_context_restore(self.uc, (&mut ctx as *mut RawContext64).cast())
+                            != 0
                         {
                             bail!("dynarmic_context_restore failed writing D{idx}");
                         }
@@ -621,7 +614,11 @@ impl Dynarmic {
     pub fn emu_start(&self, begin: u64, _until: u64, _timeout: u64, count: usize) -> Result<()> {
         const UNBOUNDED_TICKS: u64 = 0x100_0000_0000;
         let bounded = count > 0;
-        let mut remaining = if bounded { count as u64 } else { UNBOUNDED_TICKS };
+        let mut remaining = if bounded {
+            count as u64
+        } else {
+            UNBOUNDED_TICKS
+        };
         let mut cur_pc = begin;
         loop {
             self.stopped.set(false);

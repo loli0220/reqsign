@@ -35,21 +35,13 @@ pub enum OpenFileKind {
         persist_key: Option<String>,
     },
     /// Shared immutable bytes (e.g. libfekit.so, zero-copy across VMs!)
-    SharedBytes {
-        data: Arc<Vec<u8>>,
-        pos: usize,
-    },
+    SharedBytes { data: Arc<Vec<u8>>, pos: usize },
     /// Directory listing for getdents64
-    Directory {
-        entries: Vec<DirEntry>,
-        idx: usize,
-    },
+    Directory { entries: Vec<DirEntry>, idx: usize },
     /// /dev/urandom or /dev/random
     Random(Arc<File>),
     /// /dev/null or stdin/stdout/stderr
-    DevNull {
-        is_stdio: bool,
-    },
+    DevNull { is_stdio: bool },
 }
 
 impl OpenFileKind {
@@ -208,8 +200,8 @@ impl VirtualFs {
         }
 
         if path == "/dev/urandom" || path == "/dev/random" {
-            let file = File::open(path)
-                .map_err(|error| error.raw_os_error().map_or(EIO, i64::from))?;
+            let file =
+                File::open(path).map_err(|error| error.raw_os_error().map_or(EIO, i64::from))?;
             return Ok(OpenFileKind::Random(Arc::new(file)));
         }
         if path == "/dev/null" {
@@ -310,10 +302,22 @@ impl VirtualFs {
         if path == format!("/data/data/{}", self.package_name) {
             return Ok(OpenFileKind::Directory {
                 entries: vec![
-                    DirEntry { is_file: false, name: "files".into() },
-                    DirEntry { is_file: false, name: "shared_prefs".into() },
-                    DirEntry { is_file: false, name: "cache".into() },
-                    DirEntry { is_file: false, name: "code_cache".into() },
+                    DirEntry {
+                        is_file: false,
+                        name: "files".into(),
+                    },
+                    DirEntry {
+                        is_file: false,
+                        name: "shared_prefs".into(),
+                    },
+                    DirEntry {
+                        is_file: false,
+                        name: "cache".into(),
+                    },
+                    DirEntry {
+                        is_file: false,
+                        name: "code_cache".into(),
+                    },
                 ],
                 idx: 0,
             });
@@ -322,8 +326,14 @@ impl VirtualFs {
         if path == "/sdcard/Android" || path == "/sdcard/Android/" {
             return Ok(OpenFileKind::Directory {
                 entries: vec![
-                    DirEntry { is_file: false, name: "data".into() },
-                    DirEntry { is_file: false, name: "obb".into() },
+                    DirEntry {
+                        is_file: false,
+                        name: "data".into(),
+                    },
+                    DirEntry {
+                        is_file: false,
+                        name: "obb".into(),
+                    },
                 ],
                 idx: 0,
             });

@@ -63,16 +63,15 @@ fn detect_pc_sub_id_near_wrapper(wrapper_path: &Path, platform: Platform) -> u32
             break;
         };
         let pkg = d.join("package.json");
-        if let Ok(raw) = std::fs::read_to_string(&pkg) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                if let Some(sub) = val.get("appid").and_then(|m| m.get(key)) {
-                    if let Some(id) = sub.as_u64() {
-                        return id as u32;
-                    }
-                    if let Some(id) = sub.as_str().and_then(|s| s.parse::<u32>().ok()) {
-                        return id;
-                    }
-                }
+        if let Ok(raw) = std::fs::read_to_string(&pkg)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(sub) = val.get("appid").and_then(|m| m.get(key))
+        {
+            if let Some(id) = sub.as_u64() {
+                return id as u32;
+            }
+            if let Some(id) = sub.as_str().and_then(|s| s.parse::<u32>().ok()) {
+                return id;
             }
         }
         dir = d.parent();
@@ -112,7 +111,10 @@ impl LocalPcBackend {
             })?,
         };
         let Some((qua_platform, version_raw)) = Platform::parse_qua(&qua) else {
-            bail!("Expected a full PC QUA for wrapper {}, got {qua:?}", wrapper_path.display());
+            bail!(
+                "Expected a full PC QUA for wrapper {}, got {qua:?}",
+                wrapper_path.display()
+            );
         };
         if qua_platform != platform {
             bail!(
@@ -122,9 +124,7 @@ impl LocalPcBackend {
                 qua_platform
             );
         }
-        let (release, build) = version_raw
-            .rsplit_once('_')
-            .unwrap_or((version_raw, ""));
+        let (release, build) = version_raw.rsplit_once('_').unwrap_or((version_raw, ""));
         let default_name = if build.is_empty() {
             format!("{}-{release}", platform.slug())
         } else {

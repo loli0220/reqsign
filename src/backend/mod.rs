@@ -195,9 +195,7 @@ pub struct BackendMeta {
 impl BackendMeta {
     /// Display version used in `/api/sign/backends` and `/api/sign/sec-sign` responses.
     pub fn display_version(&self) -> String {
-        if self.protocol.code.is_empty()
-            || self.protocol.version.contains(&self.protocol.code)
-        {
+        if self.protocol.code.is_empty() || self.protocol.version.contains(&self.protocol.code) {
             self.protocol.version.clone()
         } else {
             format!("{}-{}", self.protocol.version, self.protocol.code)
@@ -597,25 +595,26 @@ impl BackendRegistry {
             if let Some(&b) = members.iter().find(|b| b.meta().protocol.qua == qua) {
                 return Some(b);
             }
-            if let Some((platform, _)) = Platform::parse_qua(qua) {
-                if let Some(&b) = members.iter().find(|b| b.meta().platform == platform) {
-                    return Some(b);
-                }
+            if let Some((platform, _)) = Platform::parse_qua(qua)
+                && let Some(&b) = members.iter().find(|b| b.meta().platform == platform)
+            {
+                return Some(b);
             }
         }
-        if let Some(raw) = field("platform").or_else(|| field("os")).or_else(|| field("device")) {
-            if let Some(platform) = Platform::parse(raw) {
-                if let Some(&b) = members.iter().find(|b| b.meta().platform == platform) {
-                    return Some(b);
-                }
-            }
+        if let Some(raw) = field("platform")
+            .or_else(|| field("os"))
+            .or_else(|| field("device"))
+            && let Some(platform) = Platform::parse(raw)
+            && let Some(&b) = members.iter().find(|b| b.meta().platform == platform)
+        {
+            return Some(b);
         }
         if let Some(uin) = field("uin").and_then(|value| value.parse().ok()) {
             let mut owners = members.iter().copied().filter(|b| b.is_registered(uin));
-            if let Some(owner) = owners.next() {
-                if owners.next().is_none() {
-                    return Some(owner);
-                }
+            if let Some(owner) = owners.next()
+                && owners.next().is_none()
+            {
+                return Some(owner);
             }
         }
         members.into_iter().next()
@@ -699,9 +698,8 @@ impl BackendRegistry {
             let mut matches = self.backends.iter().filter(|backend| {
                 let meta = backend.meta();
                 let proto = &meta.protocol;
-                let matches_ver = |v: &str| {
-                    proto.version == v || proto.code == v || meta.display_version() == v
-                };
+                let matches_ver =
+                    |v: &str| proto.version == v || proto.code == v || meta.display_version() == v;
                 platform_hint.is_none_or(|p| meta.platform == p)
                     && qua_hint.is_none_or(|q| proto.qua == q)
                     && ver_hint.is_none_or(matches_ver)
@@ -842,18 +840,27 @@ mod tests {
 
         // Exact QUA lookup works across all 6 backends
         assert_eq!(
-            reg.get_by_qua("V1_IPD_SQ_9.3.95_1_APP_A").unwrap().meta().name,
+            reg.get_by_qua("V1_IPD_SQ_9.3.95_1_APP_A")
+                .unwrap()
+                .meta()
+                .name,
             "ipad-9.3.95"
         );
         assert_eq!(
-            reg.get_by_qua("V1_MAC_NQ_7.0.5_55173_GW_B").unwrap().meta().name,
+            reg.get_by_qua("V1_MAC_NQ_7.0.5_55173_GW_B")
+                .unwrap()
+                .meta()
+                .name,
             "mac-55173"
         );
 
         // Platform + version routing
         let p_ipad = HashMap::from([("platform".into(), "ipad".into())]);
         assert_eq!(
-            reg.select_for_request("/sign", &p_ipad).unwrap().meta().name,
+            reg.select_for_request("/sign", &p_ipad)
+                .unwrap()
+                .meta()
+                .name,
             "ipad-9.3.95"
         );
 
@@ -865,7 +872,10 @@ mod tests {
             ("ver".into(), "7.0.5".into()),
         ]);
         assert_eq!(
-            reg.select_for_request("/sign", &p_mac_ver).unwrap().meta().name,
+            reg.select_for_request("/sign", &p_mac_ver)
+                .unwrap()
+                .meta()
+                .name,
             "mac-55173"
         );
 
@@ -874,7 +884,10 @@ mod tests {
             ("ver".into(), "9.3.85".into()),
         ]);
         assert_eq!(
-            reg.select_for_request("/sign", &p_android_ver).unwrap().meta().name,
+            reg.select_for_request("/sign", &p_android_ver)
+                .unwrap()
+                .meta()
+                .name,
             "android-9.3.85"
         );
 

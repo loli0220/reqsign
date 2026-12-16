@@ -52,14 +52,11 @@ fn write_frame(stream: &mut UnixStream, frame: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn run_worker(
-    base_path: PathBuf,
-    apk_path: Option<PathBuf>,
-    uin: i64,
-) -> Result<()> {
+pub(crate) fn run_worker(base_path: PathBuf, apk_path: Option<PathBuf>, uin: i64) -> Result<()> {
     // The parent passes one end of a full-duplex Unix socket as stdin.
     let mut stream = BufReader::new(unsafe { UnixStream::from_raw_fd(libc::STDIN_FILENO) });
-    let cfg: QSignConfig = read_frame(&mut stream)?.context("Missing native worker configuration")?;
+    let cfg: QSignConfig =
+        read_frame(&mut stream)?.context("Missing native worker configuration")?;
     let assets = SharedVmAssets::load(base_path, apk_path, &cfg)?;
     let mgr = Arc::new(SessionManager::new_native_worker(cfg, assets));
     while let Some(request) = read_frame::<Request>(&mut stream)? {
@@ -196,13 +193,8 @@ impl Router {
             ("GET" | "POST", "/register") => true,
             (
                 "GET" | "POST",
-                "/sign"
-                    | "/energy"
-                    | "/custom_energy"
-                    | "/get_byte"
-                    | "/lite_sign"
-                    | "/attach"
-                    | "/get_tlv553",
+                "/sign" | "/energy" | "/custom_energy" | "/get_byte" | "/lite_sign" | "/attach"
+                | "/get_tlv553",
             )
             | ("GET", "/est" | "/friend_sign" | "/group_sign") => mgr.config.service.auto_register,
             ("GET" | "POST", "/destroy" | "/submit" | "/request_token")

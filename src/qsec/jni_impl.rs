@@ -193,7 +193,10 @@ impl QSecJni {
             "ro.build.host" => "build".into(),
             "net.bt.name" => "Android".into(),
             "ro.build.characteristics" => "default".into(),
-            "ro.build.description" => format!("{}-user {} {} release-keys", d.device, d.android_os, d.build_id),
+            "ro.build.description" => format!(
+                "{}-user {} {} release-keys",
+                d.device, d.android_os, d.build_id
+            ),
             "ro.product.locale" => "zh-CN".into(),
             "ro.build.flavor" => "full_miui_64-user".into(),
             "ro.config.ringtone" => "Ring_Synth_04.ogg".into(),
@@ -328,7 +331,10 @@ impl QSecJni {
 pub fn build_system_props(d: &DeviceConfig) -> HashMap<String, String> {
     let mut m = HashMap::new();
     m.insert("ro.build.id".into(), d.build_id.clone());
-    m.insert("ro.build.display.id".into(), format!("{} test-keys", d.build_id));
+    m.insert(
+        "ro.build.display.id".into(),
+        format!("{} test-keys", d.build_id),
+    );
     m.insert("ro.build.version.codename".into(), "REL".into());
     m.insert("ro.build.date".into(), "Thu Jul 1 00:00:00 CST 2023".into());
     m.insert("ro.build.date.utc".into(), "1688169600".into());
@@ -345,12 +351,18 @@ pub fn build_system_props(d: &DeviceConfig) -> HashMap<String, String> {
     m.insert("ro.build.version.release".into(), d.android_os.clone());
     m.insert("ro.build.version.sdk".into(), d.sdk_int.to_string());
     m.insert("ro.build.version.incremental".into(), d.incremental.clone());
-    m.insert("ro.build.version.security_patch".into(), d.security_patch.clone());
+    m.insert(
+        "ro.build.version.security_patch".into(),
+        d.security_patch.clone(),
+    );
     m.insert("ro.build.fingerprint".into(), d.fingerprint.clone());
     m.insert("ro.build.type".into(), "user".into());
     m.insert("ro.build.tags".into(), "release-keys".into());
     m.insert("ro.product.cpu.abi".into(), "arm64-v8a".into());
-    m.insert("ro.product.cpu.abilist".into(), "arm64-v8a,armeabi-v7a,armeabi".into());
+    m.insert(
+        "ro.product.cpu.abilist".into(),
+        "arm64-v8a,armeabi-v7a,armeabi".into(),
+    );
     m.insert("ro.product.cpu.abilist64".into(), "arm64-v8a".into());
     m.insert("ro.debuggable".into(), "0".into());
     m.insert("ro.secure".into(), "1".into());
@@ -394,18 +406,23 @@ impl JniBridge for QSecJni {
 
     fn accept_method(&self, class_name: &str, name: &str, sig: &str, _is_static: bool) -> bool {
         let full = format!("{}->{}{}", class_name, name, sig);
-        if full == "com/tencent/mobileqq/qsec/qsecest/QsecEst->p(Landroid/content/Context;I)Ljava/lang/String;"
+        if full
+            == "com/tencent/mobileqq/qsec/qsecest/QsecEst->p(Landroid/content/Context;I)Ljava/lang/String;"
             && self.env_data.package_name == "com.tencent.mobileqq"
         {
             return false;
         }
-        if full == "com/tencent/qqprotect/qsec/QSecFramework->goingUp(JJJJLjava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;[Ljava/lang/Object;)I"
+        if full
+            == "com/tencent/qqprotect/qsec/QSecFramework->goingUp(JJJJLjava/lang/Object;Ljava/lang/Object;[Ljava/lang/Object;[Ljava/lang/Object;)I"
             && self.env_data.package_name == "com.tencent.mobileqq"
         {
             return false;
         }
         // Reject malformed / anti-hook probe method descriptors (e.g. QQ 9.5 `Dtc->systemGetsafe(Ljava/lang/String;)Ljava/lang/String`).
-        if name == "systemGetsafe" || (class_name == "com/tencent/mobileqq/dt/app/Dtc" && sig.ends_with("Ljava/lang/String")) {
+        if name == "systemGetsafe"
+            || (class_name == "com/tencent/mobileqq/dt/app/Dtc"
+                && sig.ends_with("Ljava/lang/String"))
+        {
             return false;
         }
         true
@@ -428,7 +445,8 @@ impl JniBridge for QSecJni {
                 jni.new_instance("java/io/File", Some(path))
             }
             ("com/tencent/mobileqq/sign/QQSecuritySign$SignResult", "()V") => {
-                let h = jni.new_instance("com/tencent/mobileqq/sign/QQSecuritySign$SignResult", None);
+                let h =
+                    jni.new_instance("com/tencent/mobileqq/sign/QQSecuritySign$SignResult", None);
                 self.sign_results.insert(h, SignResult::default());
                 h
             }
@@ -514,7 +532,8 @@ impl JniBridge for QSecJni {
                 JniValue::Void
             }
             "com/tencent/mobileqq/channel/ChannelProxy->sendMessage(Ljava/lang/String;[BJ)V"
-            | "com/tencent/mobileqq/channel/ChannelProxy->sendMessageInner(Ljava/lang/String;[BJ)V" => {
+            | "com/tencent/mobileqq/channel/ChannelProxy->sendMessageInner(Ljava/lang/String;[BJ)V" =>
+            {
                 let cmd = args
                     .first()
                     .and_then(|v| jni.get_string(v.as_handle()))
@@ -559,13 +578,11 @@ impl JniBridge for QSecJni {
             }
             "com/tencent/secprotocol/ByteData->putUping(IIILjava/lang/Object;)V" => JniValue::Void,
             "java/lang/String->hashCode()I" => {
-                let h = jni
-                    .get_string(obj)
-                    .map(java_string_hash_code)
-                    .unwrap_or(0);
+                let h = jni.get_string(obj).map(java_string_hash_code).unwrap_or(0);
                 JniValue::Int(h)
             }
-            "java/lang/String->getBytes()[B" | "java/lang/String->getBytes(Ljava/lang/String;)[B" => {
+            "java/lang/String->getBytes()[B"
+            | "java/lang/String->getBytes(Ljava/lang/String;)[B" => {
                 let bytes = jni
                     .get_string(obj)
                     .map(|s| s.as_bytes().to_vec())
@@ -604,18 +621,14 @@ impl JniBridge for QSecJni {
             | "java/io/File->getAbsolutePath()Ljava/lang/String;"
             | "java/io/File->toString()Ljava/lang/String;" => {
                 let s = match jni.objects.get(&obj) {
-                    Some(DvmObject::Instance {
-                        tag: Some(t), ..
-                    }) => t.clone(),
+                    Some(DvmObject::Instance { tag: Some(t), .. }) => t.clone(),
                     _ => format!("/data/user/0/{}/files", self.env_data.package_name),
                 };
                 JniValue::Object(jni.new_string(s))
             }
             "java/io/File->canRead()Z" => {
                 let p = match jni.objects.get(&obj) {
-                    Some(DvmObject::Instance {
-                        tag: Some(t), ..
-                    }) => t.as_str(),
+                    Some(DvmObject::Instance { tag: Some(t), .. }) => t.as_str(),
                     _ => "",
                 };
                 let blocked = p == format!("/data/data/{}/..", self.env_data.package_name)
@@ -626,9 +639,7 @@ impl JniBridge for QSecJni {
             }
             "java/io/File->exists()Z" => {
                 let p = match jni.objects.get(&obj) {
-                    Some(DvmObject::Instance {
-                        tag: Some(t), ..
-                    }) => t.as_str(),
+                    Some(DvmObject::Instance { tag: Some(t), .. }) => t.as_str(),
                     _ => "",
                 };
                 let is_sus = p.contains("su")
@@ -638,7 +649,8 @@ impl JniBridge for QSecJni {
                     || p.contains("qemu");
                 JniValue::Bool(!is_sus)
             }
-            "android/content/pm/PackageManager->queryIntentServices(Landroid/content/Intent;I)Ljava/util/List;" => {
+            "android/content/pm/PackageManager->queryIntentServices(Landroid/content/Intent;I)Ljava/util/List;" =>
+            {
                 let h = jni.new_instance("java/util/ArrayList", None);
                 self.list_objects.insert(h, Vec::new());
                 JniValue::Object(h)
@@ -661,7 +673,11 @@ impl JniBridge for QSecJni {
                 JniValue::Object(jni.new_object_array("java/lang/StackTraceElement", Vec::new()))
             }
             "java/util/List->size()I" | "java/util/ArrayList->size()I" => {
-                let n = self.list_objects.get(&obj).map(|v| v.len() as i32).unwrap_or(0);
+                let n = self
+                    .list_objects
+                    .get(&obj)
+                    .map(|v| v.len() as i32)
+                    .unwrap_or(0);
                 JniValue::Int(n)
             }
             "java/util/List->add(Ljava/lang/Object;)Z"
@@ -710,7 +726,8 @@ impl JniBridge for QSecJni {
         let full = format!("{}->{}{}", class_name, name, sig);
         match full.as_str() {
             "com/tencent/mobileqq/dt/app/Dtc->mmKVValue(Ljava/lang/String;)Ljava/lang/String;"
-            | "com/tencent/mobileqq/dt/app/Dtc->mmQsecKVValue(Ljava/lang/String;)Ljava/lang/String;" => {
+            | "com/tencent/mobileqq/dt/app/Dtc->mmQsecKVValue(Ljava/lang/String;)Ljava/lang/String;" =>
+            {
                 let key = args
                     .first()
                     .and_then(|v| jni.get_string(v.as_handle()))
@@ -719,7 +736,8 @@ impl JniBridge for QSecJni {
                 JniValue::Object(jni.new_string(val))
             }
             "com/tencent/mobileqq/dt/app/Dtc->mmKVSaveValue(Ljava/lang/String;Ljava/lang/String;)V"
-            | "com/tencent/mobileqq/dt/app/Dtc->mmKVQsecSaveValue(Ljava/lang/String;Ljava/lang/String;)V" => {
+            | "com/tencent/mobileqq/dt/app/Dtc->mmKVQsecSaveValue(Ljava/lang/String;Ljava/lang/String;)V" =>
+            {
                 let key = args
                     .first()
                     .and_then(|v| jni.get_string(v.as_handle()))
@@ -747,9 +765,15 @@ impl JniBridge for QSecJni {
             }
             "com/tencent/mobileqq/dt/app/Dtc->mmKVQsecSaveValue(Ljava/lang/String;[B)V" => {
                 if let Some(key) = args.first().and_then(|key| jni.get_string(key.as_handle())) {
-                    if let Some(bytes) = args.get(1).and_then(|bytes| jni.get_bytes(bytes.as_handle())) {
+                    if let Some(bytes) = args
+                        .get(1)
+                        .and_then(|bytes| jni.get_bytes(bytes.as_handle()))
+                    {
                         if self.debug {
-                            eprintln!("[QSecJni] mmKVQsecSaveValue({key:?}, {} bytes)", bytes.len());
+                            eprintln!(
+                                "[QSecJni] mmKVQsecSaveValue({key:?}, {} bytes)",
+                                bytes.len()
+                            );
                         }
                         self.mmkv_bytes.insert(key.to_owned(), bytes.to_vec());
                     } else {
@@ -769,7 +793,8 @@ impl JniBridge for QSecJni {
                 let val = self.prop_value(key);
                 JniValue::Object(jni.new_string(val))
             }
-            "com/tencent/mobileqq/dt/app/Dtc->systemGetSafe(Ljava/lang/String;)Ljava/lang/String;" => {
+            "com/tencent/mobileqq/dt/app/Dtc->systemGetSafe(Ljava/lang/String;)Ljava/lang/String;" =>
+            {
                 let key = args
                     .first()
                     .and_then(|v| jni.get_string(v.as_handle()))
@@ -787,7 +812,8 @@ impl JniBridge for QSecJni {
                 // Dtc returns the Android process UID as a decimal string.
                 JniValue::Object(jni.new_string(crate::emu::syscall::ANDROID_UID.to_string()))
             }
-            "com/tencent/mobileqq/dt/app/Dtc->getAppInstallTime(Ljava/lang/String;)Ljava/lang/String;" => {
+            "com/tencent/mobileqq/dt/app/Dtc->getAppInstallTime(Ljava/lang/String;)Ljava/lang/String;" =>
+            {
                 let ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -818,7 +844,8 @@ impl JniBridge for QSecJni {
                 JniValue::Object(jni.new_string("-1"))
             }
             "android/provider/Settings$System->getString(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;"
-            | "android/provider/Settings$Secure->getString(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;" => {
+            | "android/provider/Settings$Secure->getString(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;" =>
+            {
                 let key = args
                     .get(1)
                     .and_then(|v| jni.get_string(v.as_handle()))
@@ -829,7 +856,8 @@ impl JniBridge for QSecJni {
                     JniValue::Object(jni.new_string(String::new()))
                 }
             }
-            "com/tencent/mobileqq/fe/utils/DeepSleepDetector->getCheckResult()Ljava/lang/String;" => {
+            "com/tencent/mobileqq/fe/utils/DeepSleepDetector->getCheckResult()Ljava/lang/String;" =>
+            {
                 // Zero-thread simulation: realistic fractional drift in [0.0, 0.999]
                 let drift = (self.start_instant.elapsed().as_millis() % 1000) as f32 / 1000.0;
                 JniValue::Object(jni.new_string(format!("{:.3}", drift)))
@@ -840,10 +868,7 @@ impl JniBridge for QSecJni {
             }
             "com/tencent/mobileqq/dt/model/FEBound->transform(I[B)[B" => {
                 let mode = args.first().map(|v| v.as_int()).unwrap_or_default();
-                let Some(data) = args
-                    .get(1)
-                    .and_then(|v| jni.get_bytes(v.as_handle()))
-                else {
+                let Some(data) = args.get(1).and_then(|v| jni.get_bytes(v.as_handle())) else {
                     return JniValue::Null;
                 };
                 let result = self.febound.transform(mode, data);
@@ -858,7 +883,8 @@ impl JniBridge for QSecJni {
             "java/lang/Thread->currentThread()Ljava/lang/Thread;" => {
                 JniValue::Object(jni.new_instance("java/lang/Thread", None))
             }
-            "com/tencent/mobileqq/qsec/qsecest/QsecEst->p(Landroid/content/Context;I)Ljava/lang/String;" => {
+            "com/tencent/mobileqq/qsec/qsecest/QsecEst->p(Landroid/content/Context;I)Ljava/lang/String;" =>
+            {
                 let id = args.get(1).map(|v| v.as_int()).unwrap_or(0);
                 let val = self.qsec_est_prop(id);
                 JniValue::Object(jni.new_string(val))
@@ -1032,11 +1058,11 @@ impl JniBridge for QSecJni {
         val: JniValue,
     ) {
         let full = format!("{}->{}:{}", class_name, name, sig);
-        if full == "com/tencent/mobileqq/qsec/qsecurity/QSecConfig->business_o3did:Ljava/lang/String;"
+        if full
+            == "com/tencent/mobileqq/qsec/qsecurity/QSecConfig->business_o3did:Ljava/lang/String;"
+            && let Some(s) = jni.get_string(val.as_handle())
         {
-            if let Some(s) = jni.get_string(val.as_handle()) {
-                self.o3did = s.to_string();
-            }
+            self.o3did = s.to_string();
         }
     }
 }

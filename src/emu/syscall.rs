@@ -4,11 +4,9 @@ use std::os::fd::AsRawFd;
 use std::os::raw::c_void;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::emu::dynarmic::{Dynarmic, PROT_ALL, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, reg};
 use crate::emu::elf::ArmAbi;
-use crate::emu::dynarmic::{
-    Dynarmic, PROT_ALL, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, reg,
-};
-use crate::emu::vfs::{OpenFileKind, VirtualFs, EBADF, EINVAL, EIO, ENOENT};
+use crate::emu::vfs::{EBADF, EINVAL, EIO, ENOENT, OpenFileKind, VirtualFs};
 
 const EAFNOSUPPORT: i64 = 97;
 const ENOSYS: i64 = 38;
@@ -78,7 +76,9 @@ impl SyscallState {
     pub(super) fn clock_time(&self, clock: u64) -> Duration {
         match clock {
             1 | 4 | 6 | 7 => self.monotonic_start.elapsed(),
-            _ => SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default(),
+            _ => SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default(),
         }
     }
 
@@ -86,7 +86,11 @@ impl SyscallState {
         let aligned = (len + 0xFFF) & !0xFFF;
         let size = aligned.max(0x1000);
         // Align large allocations (>= 2MB) to 4MB boundary for Android Bionic jemalloc chunks
-        let align: u64 = if size >= 0x20_0000 { 0x40_0000 } else { 0x1_0000 };
+        let align: u64 = if size >= 0x20_0000 {
+            0x40_0000
+        } else {
+            0x1_0000
+        };
         let addr = (self.mmap_next + align - 1) & !(align - 1);
         let end = (addr + size as u64 + 0xFFFF) & !0xFFFF;
         if uc.abi() == ArmAbi::Arm32 && end > 0x5000_0000 {
@@ -208,9 +212,8 @@ impl SyscallState {
                 Some(OpenFileKind::Random(file)) => {
                     let mut count: libc::c_int = 0;
                     // The guest can query the entropy count, using a host buffer for the ioctl.
-                    let result = unsafe {
-                        libc::ioctl(file.as_raw_fd(), RNDGETENTCNT as _, &mut count)
-                    };
+                    let result =
+                        unsafe { libc::ioctl(file.as_raw_fd(), RNDGETENTCNT as _, &mut count) };
                     if result < 0 {
                         -std::io::Error::last_os_error()
                             .raw_os_error()
@@ -353,8 +356,7 @@ impl SyscallState {
             }
             // exit / exit_group
             93 | 94 => {
-                self.stop_reason =
-                    Some(format!("guest requested exit with status {}", a0 as i32));
+                self.stop_reason = Some(format!("guest requested exit with status {}", a0 as i32));
                 if self.debug {
                     eprintln!("[syscall] exit({})", a0);
                 }
@@ -389,7 +391,7 @@ impl SyscallState {
             // sched_yield
             124 => 0,
             // kill / tkill / tgkill
-            129 | 130 | 131 => {
+            129..=131 => {
                 let (name, signal) = match nr {
                     129 => ("kill", a1),
                     130 => ("tkill", a1),
@@ -512,19 +514,19 @@ impl SyscallState {
                 let offset = a5 as usize;
                 match self.alloc_mmap(uc, len, prot) {
                     Ok(addr) => {
-                        if fd >= 0 {
-                            if let Some(file) = self.vfs.fds.get(&fd) {
-                                let slice_opt: Option<&[u8]> = match file {
-                                    OpenFileKind::Memory { data, .. } => Some(data.as_slice()),
-                                    OpenFileKind::SharedBytes { data, .. } => Some(data.as_slice()),
-                                    _ => None,
-                                };
-                                if let Some(data) = slice_opt {
-                                    if offset < data.len() {
-                                        let end = (offset + len).min(data.len());
-                                        let _ = uc.mem_write(addr, &data[offset..end]);
-                                    }
-                                }
+                        if fd >= 0
+                            && let Some(file) = self.vfs.fds.get(&fd)
+                        {
+                            let slice_opt: Option<&[u8]> = match file {
+                                OpenFileKind::Memory { data, .. } => Some(data.as_slice()),
+                                OpenFileKind::SharedBytes { data, .. } => Some(data.as_slice()),
+                                _ => None,
+                            };
+                            if let Some(data) = slice_opt
+                                && offset < data.len()
+                            {
+                                let end = (offset + len).min(data.len());
+                                let _ = uc.mem_write(addr, &data[offset..end]);
                             }
                         }
                         if self.debug {
@@ -594,7 +596,10 @@ impl SyscallState {
             // clone -> return -EPERM or log (pthread_create is hooked at libc level too if needed)
             220 => {
                 if self.debug {
-                    eprintln!("[syscall] clone(flags=0x{:x}, stack=0x{:x}) -> EPERM", a0, a1);
+                    eprintln!(
+                        "[syscall] clone(flags=0x{:x}, stack=0x{:x}) -> EPERM",
+                        a0, a1
+                    );
                 }
                 -1
             }
