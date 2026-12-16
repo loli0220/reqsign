@@ -61,6 +61,14 @@ cargo test --release test_vm_sign_and_energy -- --ignored
 
 Direct APK mode extracts the libraries into a temporary directory. The QQ profile uses the protocol version and build code from `assets/qua.ini`, the package and target SDK from the Android manifest, and the certificate MD5 from the APK v2/v3 signing block. The generated profile also includes reqsign's defaults for device properties, FEKit report version, and command whitelist. Use `--qq-config PATH` or `--dtconfig PATH` to supply overrides for a particular APK. Extracted directories can optionally include the original APK as `QQ.apk`.
 
+QQ Watch 9.0.7 builds 2564 and 2591 use an ARM32 `libfekit.so`. `dump` reads their QUA from `classes.dex`, the version and build from the manifest, and the FEBound tables from the DEX files. Reqsign automatically selects ARM32 Unicorn for these APKs. Place the Android API 23 ARM32 `libc.so` and `libm.so` in `runtime/android/arm/`, or pass their directory to `--runtime-dir`. A runtime root containing both `arm/` and `arm64/` also works with `--runtime-dir` in multi-version mode.
+
+The `rootfs/lib/` libraries from the unidroid release were used for ARM32 validation. In icqqjs, select the Watch 9.0.7 profile. If both watch builds are configured, use an instance URL because they share the same QUA. [Tested runtime source](https://github.com/zhoupb01/unidroid/releases/tag/v0.8.1)
+
+```bash
+./target/release/reqsign --apk QQ-Watch-9.0.7-2564.apk --smoke-test
+```
+
 The `en` and `de` tables in `dtconfig.toml` correspond to FEBound modes 1 and 2. Each table has 32 rows, with one permutation of 0–15 per row. Reqsign extracts the DEX defaults by field name and follows the mode passed by `libfekit.so` to the JNI callback. In QQ 9.3.90, `JNI_OnLoad` calls both modes independently on the same 256-byte input and combines their output nibbles into a 512-byte table inside the library. O3 channel establishment can also call mode 1 on its own.
 
 ## Multiple QQ versions
@@ -85,7 +93,7 @@ Instance assets, account registrations, and FEKit state are isolated. Multi-vers
 
 ## Native ARM64 Linux
 
-On ARM64 Linux, reqsign automatically uses libhybris when a compatible loader is available. Otherwise it starts with Unicorn. Install libhybris with its Android API 23 `mm.so` linker plugin, or place `libhybris-common.so.1` and `mm.so` beside the reqsign executable. [libhybris build guide](https://github.com/libhybris/libhybris/wiki/building)
+On ARM64 Linux, reqsign automatically uses libhybris for Android ARM64 libraries when a compatible loader is available. The fallback is Unicorn. Install libhybris with its Android API 23 `mm.so` linker plugin, or place `libhybris-common.so.1` and `mm.so` beside the reqsign executable. [libhybris build guide](https://github.com/libhybris/libhybris/wiki/building)
 
 ```bash
 ./target/release/reqsign

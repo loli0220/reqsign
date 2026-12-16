@@ -167,6 +167,32 @@ impl VirtualFs {
         }
     }
 
+    pub(super) fn rename(&mut self, from: &str, to: &str) -> i64 {
+        let from = normalize_path(from);
+        let to = normalize_path(to);
+        if from == to {
+            return if self.mem_files.contains_key(&from) {
+                0
+            } else {
+                -ENOENT
+            };
+        }
+        let Some(data) = self.mem_files.remove(&from) else {
+            return -ENOENT;
+        };
+        for file in self.fds.values_mut() {
+            if let OpenFileKind::Memory { persist_key, .. } = file {
+                match persist_key.as_deref() {
+                    Some(path) if path == from => *persist_key = Some(to.clone()),
+                    Some(path) if path == to => *persist_key = None,
+                    _ => {}
+                }
+            }
+        }
+        self.mem_files.insert(to, data);
+        0
+    }
+
     fn resolve(&mut self, path: &str, flags: u32) -> Result<OpenFileKind, i64> {
         // Anti-root / anti-emulator probes -> ENOENT
         if path.contains("busybox")

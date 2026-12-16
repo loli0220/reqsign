@@ -11,7 +11,7 @@ use std::os::raw::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::emu::elf::{map_and_relocate, parse_elf64_aarch64, LoadedModule};
+use crate::emu::elf::{ArmAbi, LoadedModule, map_and_relocate, parse_elf};
 use crate::emu::jni::{JniBridge, JniContext, JniState};
 use crate::emu::syscall::SyscallState;
 use crate::emu::thread::GuestThreads;
@@ -65,6 +65,7 @@ const SVC_MEMSET: u16 = 322;
 const SVC_DYNAMIC_UNIMPL_BASE: u16 = 1000;
 
 const ARM64_RET: u32 = 0xD65F_03C0;
+const ARM32_RET: u32 = 0xE12F_FF1E; // bx lr
 
 #[inline]
 const fn arm64_svc(imm16: u16) -> u32 {
@@ -95,7 +96,7 @@ pub struct EmuContext<B: JniBridge> {
     pub last_mem_fault: Option<String>,
 }
 
-pub struct Arm64Emulator<B: JniBridge> {
+pub struct AndroidEmulator<B: JniBridge> {
     uc: Box<Unicorn>,
     ctx: Box<EmuContext<B>>,
     runtime_lib_dir: PathBuf,
@@ -103,10 +104,11 @@ pub struct Arm64Emulator<B: JniBridge> {
     dl_iterate_phdr_addr: u64,
 }
 
-unsafe impl<B: JniBridge + Send> Send for Arm64Emulator<B> {}
+unsafe impl<B: JniBridge + Send> Send for AndroidEmulator<B> {}
 
-impl<B: JniBridge> Arm64Emulator<B> {
+impl<B: JniBridge> AndroidEmulator<B> {
     pub fn new(
+        abi: ArmAbi,
         runtime_lib_dir: PathBuf,
         apk_path: PathBuf,
         package_name: String,
@@ -115,7 +117,8 @@ impl<B: JniBridge> Arm64Emulator<B> {
         bridge: B,
         debug: bool,
     ) -> Result<Self> {
-        let mut uc = Box::new(Unicorn::new_arm64()?);
+        let mut uc = Box::new(Unicorn::new(abi)?);
+        let word = abi.word_size();
 
         // Map core regions
         uc.mem_map(STACK_BASE, STACK_SIZE as usize, UC_PROT_ALL)?;
@@ -123,8 +126,13 @@ impl<B: JniBridge> Arm64Emulator<B> {
         uc.mem_map(HOOK_STUB_BASE, HOOK_STUB_SIZE as usize, UC_PROT_ALL)?;
         uc.mem_map(JNI_HEAP_BASE, JNI_HEAP_SIZE as usize, UC_PROT_ALL)?;
         uc.mem_map(CALL_RETURN_ADDR, CALL_RETURN_PAGE_SIZE, UC_PROT_ALL)?;
-        // Write NOPs at CALL_RETURN_ADDR
-        uc.write_u32(CALL_RETURN_ADDR, 0xD503_201F)?;
+        uc.write_u32(
+            CALL_RETURN_ADDR,
+            match abi {
+                ArmAbi::Arm32 => 0xE320_F000, // nop
+                ArmAbi::Arm64 => 0xD503_201F, // nop
+            },
+        )?;
 
         // Layout inside SYS_DATA_BASE:
         // +0x0000: TLS array (128 * 8 = 0x400)
@@ -152,20 +160,23 @@ impl<B: JniBridge> Arm64Emulator<B> {
         setup_bionic_tls(&uc, tls_addr, pthread_addr, kab_addr, pid, &package_name)?;
         uc.reg_write_u64(reg::TPIDR_EL0, tls_addr)?;
         uc.reg_write_u64(reg::SP, STACK_TOP)?;
+        if abi == ArmAbi::Arm32 {
+            setup_arm_kernel_helpers(&uc)?;
+        }
 
         // Setup JavaVM & JNIEnv vtables + SVC stubs
-        uc.write_u64(javavm_ptr, javavm_vtable)?;
+        uc.write_word(javavm_ptr, javavm_vtable)?;
         for i in 0..8u16 {
             let sid = JAVAVM_SVC_BASE + i;
             write_svc_stub(&uc, sid)?;
-            uc.write_u64(javavm_vtable + (i as u64) * 8, stub_addr(sid))?;
+            uc.write_word(javavm_vtable + u64::from(i) * word, stub_addr(sid))?;
         }
 
-        uc.write_u64(jnienv_ptr, jnienv_vtable)?;
+        uc.write_word(jnienv_ptr, jnienv_vtable)?;
         for i in 0..JNIENV_ENTRIES as u16 {
             let sid = JNIENV_SVC_BASE + i;
             write_svc_stub(&uc, sid)?;
-            uc.write_u64(jnienv_vtable + (i as u64) * 8, stub_addr(sid))?;
+            uc.write_word(jnienv_vtable + u64::from(i) * word, stub_addr(sid))?;
         }
 
         // Write built-in virtual native function stubs
@@ -195,7 +206,7 @@ impl<B: JniBridge> Arm64Emulator<B> {
             write_svc_stub(&uc, sid)?;
         }
 
-        // Write native AArch64 dl_iterate_phdr trampoline
+        // Write a guest trampoline for dl_iterate_phdr callbacks.
         write_dl_iterate_phdr_stub(&uc, dl_iterate_phdr_addr)?;
 
         // Populate struct passwd for getpwuid
@@ -227,7 +238,7 @@ impl<B: JniBridge> Arm64Emulator<B> {
         symbol_overrides.insert("memset".into(), stub_addr(SVC_MEMSET));
 
         let vfs = VirtualFs::new(apk_path, package_name, pid, fekit_bytes);
-        let syscall = SyscallState::new(vfs, debug);
+        let syscall = SyscallState::new(vfs, abi, debug);
         let jni = JniState::new(javavm_ptr, jnienv_ptr, JNI_HEAP_BASE, JNI_HEAP_SIZE, debug);
 
         let uc_ptr: *const Unicorn = &*uc;
@@ -312,7 +323,7 @@ impl<B: JniBridge> Arm64Emulator<B> {
     }
 
     fn load_elf_bytes(&mut self, path: &Path, bytes: &[u8], run_init: bool) -> Result<usize> {
-        let parsed = parse_elf64_aarch64(bytes)
+        let parsed = parse_elf(bytes, self.uc.abi())
             .with_context(|| format!("Failed to parse ELF {}", path.display()))?;
 
         // Recursively load dependencies first
@@ -418,26 +429,29 @@ impl<B: JniBridge> Arm64Emulator<B> {
         Ok(i64::from(version))
     }
 
-    /// Invoke an AArch64 function according to AAPCS64 (args 0..8 in X0..X7, extra args on stack).
+    /// Invoke a guest function with pointer-sized integer arguments.
     pub fn call_function(&mut self, addr: u64, args: &[u64]) -> Result<u64> {
         self.ctx.last_mem_fault = None;
         self.ctx.syscall.stop_reason = None;
         let saved_sp = self.uc.reg_read_u64(reg::SP)?;
-        // Ensure 16-byte stack alignment
-        let mut sp = saved_sp & !0xF;
+        let word = self.uc.abi().word_size();
+        let (register_args, stack_alignment) = match self.uc.abi() {
+            ArmAbi::Arm32 => (4, 8),
+            ArmAbi::Arm64 => (8, 16),
+        };
+        let mut sp = saved_sp & !(stack_alignment - 1);
 
-        // Place stack arguments (> 8 args)
-        if args.len() > 8 {
-            let stack_args = &args[8..];
-            let frame_bytes = ((stack_args.len() * 8) + 15) & !15;
-            sp -= frame_bytes as u64;
+        if args.len() > register_args {
+            let stack_args = &args[register_args..];
+            let frame_bytes = (stack_args.len() as u64 * word).next_multiple_of(stack_alignment);
+            sp -= frame_bytes;
             for (i, &val) in stack_args.iter().enumerate() {
-                self.uc.write_u64(sp + (i as u64) * 8, val)?;
+                self.uc.write_word(sp + i as u64 * word, val)?;
             }
         }
 
         self.uc.reg_write_u64(reg::SP, sp)?;
-        for (i, &val) in args.iter().take(8).enumerate() {
+        for (i, &val) in args.iter().take(register_args).enumerate() {
             self.uc.reg_write_u64(reg::x(i), val)?;
         }
         self.uc.reg_write_u64(reg::LR, CALL_RETURN_ADDR)?;
@@ -457,7 +471,7 @@ impl<B: JniBridge> Arm64Emulator<B> {
             let loc = self.format_addr(pc_after);
             let lr_loc = self.format_addr(lr_after);
             bail!(
-                "ARM64 call to 0x{:x} failed: {} | PC=0x{:x} ({}) LR=0x{:x} ({}) fault={}",
+                "Guest call to 0x{:x} failed: {} | PC=0x{:x} ({}) LR=0x{:x} ({}) fault={}",
                 addr,
                 e,
                 pc_after,
@@ -476,7 +490,7 @@ impl<B: JniBridge> Arm64Emulator<B> {
                 .as_deref()
                 .unwrap_or("execution stopped before return");
             bail!(
-                "ARM64 call to {} stopped at {} (LR={}): {}",
+                "Guest call to {} stopped at {} (LR={}): {}",
                 self.format_addr(addr),
                 self.format_addr(pc_after),
                 self.format_addr(lr_after),
@@ -506,39 +520,44 @@ impl<B: JniBridge> Arm64Emulator<B> {
 
 fn write_svc_stub(uc: &Unicorn, svc_id: u16) -> Result<()> {
     let addr = stub_addr(svc_id);
-    uc.write_u32(addr, arm64_svc(svc_id))?;
-    uc.write_u32(addr + 4, ARM64_RET)?;
+    let (svc, ret) = match uc.abi() {
+        ArmAbi::Arm32 => (0xEF00_0000 | u32::from(svc_id), ARM32_RET),
+        ArmAbi::Arm64 => (arm64_svc(svc_id), ARM64_RET),
+    };
+    uc.write_u32(addr, svc)?;
+    uc.write_u32(addr + 4, ret)?;
     Ok(())
 }
 
 /// Writes a 19-instruction native AArch64 implementation of dl_iterate_phdr(cb, data)
 fn write_dl_iterate_phdr_stub(uc: &Unicorn, base: u64) -> Result<()> {
-    let insns: [u32; 20] = [
-        0xA9BD_7BFD, // stp x29, x30, [sp, #-48]!
-        0xA901_53F3, // stp x19, x20, [sp, #16]
-        0xA902_5BF5, // stp x21, x22, [sp, #32]
-        0xAA00_03F3, // mov x19, x0 (callback)
-        0xAA01_03F4, // mov x20, x1 (data)
-        arm64_svc(SVC_DL_ITERATE_PHDR_PREP), // returns x0 = info_array, x1 = count
-        0xAA00_03F5, // mov x21, x0
-        0xAA01_03F6, // mov x22, x1
-        // loop (index 8):
-        0xB400_0116, // cbz x22, done_zero (+8 insns -> index 16)
-        0xAA15_03E0, // mov x0, x21
-        0xD280_0501, // mov x1, #40 (sizeof(dl_phdr_info) minimal)
-        0xAA14_03E2, // mov x2, x20
-        0xD63F_0260, // blr x19
-        0xB500_0080, // cbnz x0, done (+4 insns -> index 17)
-        0x9101_02B5, // add x21, x21, #64
-        0xD100_06D6, // sub x22, x22, #1
-        0x17FF_FFF8, // b loop (-8 insns -> index 8)
-        // done_zero (index 16? Wait! Count carefully!)
-        // Wait: index 8 + 8 = 16, index 16 is b loop! Let's fix offsets below cleanly!
-        0xD280_0000, // placeholder
-        0xA942_5BF5, // ldp
-        0xD65F_03C0, // ret
-    ];
-    let _ = insns;
+    if uc.abi() == ArmAbi::Arm32 {
+        let code = [
+            0xE92D_41F0, // push {r4-r8, lr}
+            0xE1A0_4000, // mov r4, r0 (callback)
+            0xE1A0_5001, // mov r5, r1 (data)
+            0xEF00_0000 | u32::from(SVC_DL_ITERATE_PHDR_PREP),
+            0xE1A0_6000, // mov r6, r0 (info array)
+            0xE1A0_7001, // mov r7, r1 (remaining count)
+            0xE357_0000, // loop: cmp r7, #0
+            0x0A00_0008, // beq done
+            0xE1A0_0006, // mov r0, r6
+            0xE3A0_1020, // mov r1, #32 (size of dl_phdr_info)
+            0xE1A0_2005, // mov r2, r5
+            0xE12F_FF34, // blx r4
+            0xE350_0000, // cmp r0, #0
+            0x1A00_0003, // bne finish
+            0xE286_6040, // add r6, r6, #64 (entry stride)
+            0xE247_7001, // sub r7, r7, #1
+            0xEAFF_FFF4, // b loop
+            0xE3A0_0000, // done: mov r0, #0
+            0xE8BD_81F0, // finish: pop {r4-r8, pc}
+        ];
+        for (index, instruction) in code.into_iter().enumerate() {
+            uc.write_u32(base + 4 * index as u64, instruction)?;
+        }
+        return Ok(());
+    }
 
     // Exact instruction indices:
     //  0: stp x29, x30, [sp, #-48]!
@@ -593,6 +612,15 @@ fn write_dl_iterate_phdr_stub(uc: &Unicorn, base: u64) -> Result<()> {
     Ok(())
 }
 
+fn setup_arm_kernel_helpers(uc: &Unicorn) -> Result<()> {
+    uc.mem_map(0xffff_0000, 0x10000, UC_PROT_ALL)?;
+    uc.write_u32(0xffff_0fa0, ARM32_RET)?; // __kuser_memory_barrier
+    uc.write_u32(0xffff_0fe0, 0xEE1D_0F70)?; // __kuser_get_tls: mrc p15, 0, r0, c13, c0, 3
+    uc.write_u32(0xffff_0fe4, ARM32_RET)?;
+    uc.write_u32(0xffff_0ffc, 3)?; // __kuser_helper_version
+    Ok(())
+}
+
 fn setup_bionic_tls(
     uc: &Unicorn,
     tls_addr: u64,
@@ -601,22 +629,23 @@ fn setup_bionic_tls(
     pid: u32,
     package_name: &str,
 ) -> Result<()> {
-    // TLS slots (Bionic AArch64):
+    let word = uc.abi().word_size();
+    // TLS slots in the Android API 23 runtime:
     // 0: TLS_SLOT_SELF -> tls_addr
     // 1: TLS_SLOT_THREAD_ID -> pthread_addr
     // 2: TLS_SLOT_ERRNO -> pthread_addr + 0x100 (or inline)
     // 3: TLS_SLOT_BIONIC_PREINIT -> kab_addr
     // 5: TLS_SLOT_STACK_GUARD -> random stack canary
-    uc.write_u64(tls_addr, tls_addr)?;
-    uc.write_u64(tls_addr + 8, pthread_addr)?;
-    uc.write_u64(tls_addr + 16, pthread_addr + 0x100)?;
-    uc.write_u64(tls_addr + 24, kab_addr)?;
-    uc.write_u64(tls_addr + 40, 0x0000_0A0D_5A3C_9E1F)?;
+    uc.write_word(tls_addr, tls_addr)?;
+    uc.write_word(tls_addr + word, pthread_addr)?;
+    uc.write_word(tls_addr + 2 * word, pthread_addr + 0x100)?;
+    uc.write_word(tls_addr + 3 * word, kab_addr)?;
+    uc.write_word(tls_addr + 5 * word, 0x0000_0A0D_5A3C_9E1F)?;
 
     // Minimal Android SDK23 pthread_internal_t:
     // +0x00: next (0), +0x08: prev (0), +0x10: tid (i32), +0x14: cached_pid_ (i32)
-    uc.write_u32(pthread_addr + 0x10, pid)?;
-    uc.write_u32(pthread_addr + 0x14, pid)?;
+    uc.write_u32(pthread_addr + 2 * word, pid)?;
+    uc.write_u32(pthread_addr + 2 * word + 4, pid)?;
 
     // KernelArgumentBlock at kab_addr:
     // Bionic's KernelArgumentBlock struct (arm64):
@@ -645,45 +674,42 @@ fn setup_bionic_tls(
     uc.mem_write(rand_bytes_addr, &rand_bytes)?;
 
     // argv = [argv0_str, NULL]
-    uc.write_u64(argv_arr, argv0_str)?;
-    uc.write_u64(argv_arr + 8, 0)?;
+    uc.write_word(argv_arr, argv0_str)?;
+    uc.write_word(argv_arr + word, 0)?;
 
     // envp = [env0_str, NULL]
-    uc.write_u64(envp_arr, env0_str)?;
-    uc.write_u64(envp_arr + 8, 0)?;
+    uc.write_word(envp_arr, env0_str)?;
+    uc.write_word(envp_arr + word, 0)?;
 
     // auxv = [(AT_PAGESZ=6, 4096), (AT_RANDOM=25, rand_bytes_addr), (AT_NULL=0, 0)]
-    uc.write_u64(auxv_arr, 6)?;
-    uc.write_u64(auxv_arr + 8, 4096)?;
-    uc.write_u64(auxv_arr + 16, 25)?;
-    uc.write_u64(auxv_arr + 24, rand_bytes_addr)?;
-    uc.write_u64(auxv_arr + 32, 0)?;
-    uc.write_u64(auxv_arr + 40, 0)?;
+    for (index, field) in [6, 4096, 25, rand_bytes_addr, 0, 0].into_iter().enumerate() {
+        uc.write_word(auxv_arr + index as u64 * word, field)?;
+    }
 
     // KernelArgumentBlock struct fields
-    uc.write_u64(kab_addr, 1)?; // argc = 1
-    uc.write_u64(kab_addr + 8, argv_arr)?; // argv
-    uc.write_u64(kab_addr + 16, envp_arr)?; // envp
-    uc.write_u64(kab_addr + 24, auxv_arr)?; // auxv
+    uc.write_word(kab_addr, 1)?;
+    uc.write_word(kab_addr + word, argv_arr)?;
+    uc.write_word(kab_addr + 2 * word, envp_arr)?;
+    uc.write_word(kab_addr + 3 * word, auxv_arr)?;
 
     Ok(())
 }
 
 fn setup_passwd(uc: &Unicorn, base: u64) -> Result<()> {
+    let word = uc.abi().word_size();
     let name_addr = base + 0x80;
     let dir_addr = base + 0xA0;
     let shell_addr = base + 0xC0;
     uc.write_c_string(name_addr, "u0_a281")?;
     uc.write_c_string(dir_addr, "/data")?;
     uc.write_c_string(shell_addr, "/system/bin/sh")?;
-    // struct passwd (arm64): pw_name(0), pw_passwd(8), pw_uid(16), pw_gid(20), pw_gecos(24), pw_dir(32), pw_shell(40)
-    uc.write_u64(base, name_addr)?;
-    uc.write_u64(base + 8, name_addr)?;
-    uc.write_u32(base + 16, 10281)?;
-    uc.write_u32(base + 20, 10281)?;
-    uc.write_u64(base + 24, name_addr)?;
-    uc.write_u64(base + 32, dir_addr)?;
-    uc.write_u64(base + 40, shell_addr)?;
+    uc.write_word(base, name_addr)?;
+    uc.write_word(base + word, name_addr)?;
+    uc.write_u32(base + 2 * word, 10281)?;
+    uc.write_u32(base + 2 * word + 4, 10281)?;
+    uc.write_word(base + 2 * word + 8, name_addr)?;
+    uc.write_word(base + 3 * word + 8, dir_addr)?;
+    uc.write_word(base + 4 * word + 8, shell_addr)?;
     Ok(())
 }
 
@@ -706,11 +732,19 @@ unsafe extern "C" fn intr_hook_trampoline<B: JniBridge>(
     }
 
     let pc = uc.reg_read_u64(reg::PC).unwrap_or(0);
-    let insn = uc.read_u32(pc.wrapping_sub(4)).unwrap_or(0);
-    let imm16 = ((insn >> 5) & 0xFFFF) as u16;
+    let imm = match uc.abi() {
+        ArmAbi::Arm32 if uc.thumb() => uc.read_u32(pc.wrapping_sub(2)).unwrap_or(0) & 0xff,
+        ArmAbi::Arm32 => uc.read_u32(pc.wrapping_sub(4)).unwrap_or(0) & 0x00ff_ffff,
+        ArmAbi::Arm64 => (uc.read_u32(pc.wrapping_sub(4)).unwrap_or(0) >> 5) & 0xffff,
+    };
+    let Ok(imm16) = u16::try_from(imm) else {
+        ctx.syscall.stop_reason = Some(format!("Unsupported SVC immediate {imm:#x}"));
+        let _ = uc.emu_stop();
+        return;
+    };
 
     if imm16 == 0 {
-        if uc.reg_read_u64(reg::X8).ok() == Some(98) {
+        if ctx.syscall.is_futex(uc) {
             let result = ctx.threads.futex(&ctx.syscall, uc);
             let _ = uc.reg_write_u64(reg::X0, result as u64);
         } else {
@@ -811,10 +845,11 @@ fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Unicorn, svc_i
                         sname_ptr = ctx.jni_context.jni.alloc_jni_mem(sn.len() + 1);
                         let _ = uc.write_c_string(sname_ptr, sn);
                     }
-                    let _ = uc.write_u64(a1, fname_ptr);
-                    let _ = uc.write_u64(a1 + 8, m.base);
-                    let _ = uc.write_u64(a1 + 16, sname_ptr);
-                    let _ = uc.write_u64(a1 + 24, saddr);
+                    let word = uc.abi().word_size();
+                    let _ = uc.write_word(a1, fname_ptr);
+                    let _ = uc.write_word(a1 + word, m.base);
+                    let _ = uc.write_word(a1 + 2 * word, sname_ptr);
+                    let _ = uc.write_word(a1 + 3 * word, saddr);
                     found = 1;
                     break;
                 }
@@ -825,6 +860,7 @@ fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Unicorn, svc_i
             // Fill dl_phdr_info entries (stride 64 bytes each) at ctx.dl_scratch_addr
             let base = ctx.dl_scratch_addr;
             let count = ctx.modules.len();
+            let word = uc.abi().word_size();
             let mut str_cursor = base + (count as u64) * 64 + 64;
             for (i, m) in ctx.modules.iter().enumerate() {
                 let entry = base + (i as u64) * 64;
@@ -836,10 +872,10 @@ fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Unicorn, svc_i
                 // +0x08: dlpi_name (const char*)
                 // +0x10: dlpi_phdr (const Elf64_Phdr*)
                 // +0x18: dlpi_phnum (u16)
-                let _ = uc.write_u64(entry, m.base);
-                let _ = uc.write_u64(entry + 8, name_ptr);
-                let _ = uc.write_u64(entry + 16, m.phdr_addr);
-                let _ = uc.write_u32(entry + 24, m.phnum as u32);
+                let _ = uc.write_word(entry, m.base);
+                let _ = uc.write_word(entry + word, name_ptr);
+                let _ = uc.write_word(entry + 2 * word, m.phdr_addr);
+                let _ = uc.write_u32(entry + 3 * word, m.phnum as u32);
             }
             let _ = uc.reg_write_u64(reg::X0, base);
             let _ = uc.reg_write_u64(reg::X1, count as u64);

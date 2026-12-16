@@ -14,9 +14,12 @@ use crate::config::{
 };
 use crate::crypto::{febound::DtConfig, hex};
 
-const LIB_DIR: &str = "lib/arm64-v8a/";
+const ARM64_DIR: &str = "lib/arm64-v8a/";
+const ARM32_DIR: &str = "lib/armeabi-v7a/";
 const MAX_LIBRARY_SIZE: u64 = 128 * 1024 * 1024;
 const MAX_DEX_SIZE: u64 = 128 * 1024 * 1024;
+const WATCH_PACKAGE: &str = "com.tencent.qqlite";
+const WATCH_QUA_PREFIX: &str = "V1_WAT_SQ_";
 const QQ_LIBRARIES: [&str; 2] = ["libfekit.so", "libQSec.so"];
 const PROFILE: &str = "qq.toml";
 const TABLES: &str = "dtconfig.toml";
@@ -57,6 +60,14 @@ pub(crate) fn extract(
     let file = File::open(apk).with_context(|| format!("Open APK {}", apk.display()))?;
     let mut archive = ZipArchive::new(file.try_clone()?)
         .with_context(|| format!("Read APK archive {}", apk.display()))?;
+    let (lib_dir, elf_class, machine) = [(ARM64_DIR, 2, 183), (ARM32_DIR, 1, 40)]
+        .into_iter()
+        .find(|(dir, _, _)| {
+            archive
+                .index_for_name(&format!("{dir}libfekit.so"))
+                .is_some()
+        })
+        .context("APK has no Android ARM library libfekit.so")?;
     let config = if let Some(path) = profile {
         QqConfig::load(path)?
     } else {
@@ -79,7 +90,7 @@ pub(crate) fn extract(
     let mut names = Vec::new();
     for path in archive.file_names() {
         let path = path?;
-        let Some(name) = path.strip_prefix(LIB_DIR).filter(|name| library_name(name)) else {
+        let Some(name) = path.strip_prefix(lib_dir).filter(|name| library_name(name)) else {
             continue;
         };
         if QQ_LIBRARIES.contains(&name)
@@ -88,19 +99,15 @@ pub(crate) fn extract(
             names.push(name.to_owned());
         }
     }
-    ensure!(
-        names.iter().any(|name| name == QQ_LIBRARIES[0]),
-        "APK has no {LIB_DIR}libfekit.so"
-    );
     for name in &config.emulator.extra_libs {
         ensure!(
             names.contains(name),
-            "APK has no ARM64 companion library {name:?}"
+            "APK has no companion library {lib_dir}{name}"
         );
     }
     names.sort_unstable();
     for name in names {
-        let entry_name = format!("{LIB_DIR}{name}");
+        let entry_name = format!("{lib_dir}{name}");
         let mut entry = archive.by_name(&entry_name)?;
         ensure!(
             entry.size() <= MAX_LIBRARY_SIZE,
@@ -111,8 +118,8 @@ pub(crate) fn extract(
             .read_exact(&mut ident)
             .with_context(|| format!("Read {entry_name}"))?;
         ensure!(
-            ident[..6] == *b"\x7fELF\x02\x01" && u16::from_le_bytes([ident[18], ident[19]]) == 183,
-            "APK entry is not a little-endian ARM64 ELF: {entry_name}"
+            is_elf(&ident, elf_class, machine),
+            "APK entry has the wrong ELF architecture for {lib_dir}: {entry_name}"
         );
         let mut destination = File::create_new(output.join(&name))?;
         destination.write_all(&ident)?;
@@ -128,6 +135,11 @@ pub(crate) fn extract(
     }
     fs::write(output.join(PROFILE), toml::to_string_pretty(&config)?)?;
     Ok(config)
+}
+
+fn is_elf(bytes: &[u8], class: u8, machine: u16) -> bool {
+    bytes.get(..6) == Some(&[0x7f, b'E', b'L', b'F', class, 1])
+        && bytes.get(18..20) == Some(&machine.to_le_bytes())
 }
 
 fn library_name(name: &str) -> bool {
@@ -160,6 +172,12 @@ fn read_entry(archive: &mut ZipArchive<File>, name: &str, limit: u64) -> Result<
     }
 }
 
+fn read_manifest(archive: &mut ZipArchive<File>) -> Result<manifest::Manifest> {
+    let bytes = read_entry(archive, "AndroidManifest.xml", 8 * 1024 * 1024)?
+        .context("APK has no AndroidManifest.xml")?;
+    manifest::read(&bytes)
+}
+
 fn read_tables(archive: &mut ZipArchive<File>) -> Result<DtConfig> {
     let mut dex_files = Vec::new();
     for name in archive.file_names() {
@@ -188,26 +206,52 @@ fn read_tables(archive: &mut ZipArchive<File>) -> Result<DtConfig> {
     bail!("No FEBound class found in the APK DEX files")
 }
 
+fn read_qua(
+    archive: &mut ZipArchive<File>,
+    manifest: &manifest::Manifest,
+) -> Result<Option<String>> {
+    if let Some(bytes) = read_entry(archive, "assets/qua.ini", 4096)? {
+        let qua = std::str::from_utf8(&bytes)?
+            .trim_start_matches('\u{feff}')
+            .trim();
+        return Ok(Some(qua.to_owned()));
+    }
+    if manifest.package_name == WATCH_PACKAGE
+        && let Some(version) = &manifest.version_name
+        && let Some(dex) = read_entry(archive, "classes.dex", MAX_DEX_SIZE)?
+    {
+        return dex::watch_qua(&dex, version).context("Read QQ Watch QUA from classes.dex");
+    }
+    Ok(None)
+}
+
 fn read_profile(archive: &mut ZipArchive<File>, certificate: &[u8]) -> Result<QqConfig> {
-    let qua = read_entry(archive, "assets/qua.ini", 4096)?.context("APK has no assets/qua.ini")?;
-    let qua = std::str::from_utf8(&qua)?
-        .trim_start_matches('\u{feff}')
-        .trim();
-    let mut components = qua
-        .strip_prefix("V1_AND_SQ_")
-        .context("Unsupported QQ QUA format")?
-        .split('_');
-    let version = components
-        .next()
-        .filter(|value| !value.is_empty())
-        .context("Missing QUA version")?;
-    let code = components
-        .next()
-        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
-        .context("Missing QUA build code")?;
-    let manifest = read_entry(archive, "AndroidManifest.xml", 8 * 1024 * 1024)?
-        .context("APK has no AndroidManifest.xml")?;
-    let manifest = manifest::read(&manifest)?;
+    let manifest = read_manifest(archive)?;
+    let qua = read_qua(archive, &manifest)?.context("APK has no supported QQ QUA")?;
+    let watch = manifest.package_name == WATCH_PACKAGE && qua.starts_with(WATCH_QUA_PREFIX);
+    let (version, code) = if watch {
+        let version = manifest
+            .version_name
+            .context("QQ Watch manifest has no version name")?;
+        let code = manifest
+            .version_code
+            .context("QQ Watch manifest has no build code")?;
+        (version, code.to_string())
+    } else {
+        let mut components = qua
+            .strip_prefix("V1_AND_SQ_")
+            .context("Unsupported QQ QUA format")?
+            .split('_');
+        let version = components
+            .next()
+            .filter(|value| !value.is_empty())
+            .context("Missing QUA version")?;
+        let code = components
+            .next()
+            .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+            .context("Missing QUA build code")?;
+        (version.to_owned(), code.to_owned())
+    };
     let mut device = DeviceConfig::default();
     if let Some(target_sdk) = manifest.target_sdk {
         device.target_sdk = target_sdk;
@@ -226,16 +270,24 @@ fn read_profile(archive: &mut ZipArchive<File>, certificate: &[u8]) -> Result<Qq
     ];
     Ok(QqConfig {
         protocol: ProtocolConfig {
-            qua: qua.to_owned(),
-            version: version.to_owned(),
-            code: code.to_owned(),
+            qua,
+            version,
+            code,
             package_name: manifest.package_name,
-            fe_version: default_fe_version(),
+            fe_version: if watch {
+                String::new()
+            } else {
+                default_fe_version()
+            },
             apk_signature_md5,
-            cmd_whitelist: DEFAULT_COMMANDS
-                .iter()
-                .map(|cmd| (*cmd).to_owned())
-                .collect(),
+            cmd_whitelist: if watch {
+                Vec::new()
+            } else {
+                DEFAULT_COMMANDS
+                    .iter()
+                    .map(|cmd| (*cmd).to_owned())
+                    .collect()
+            },
         },
         device,
         emulator: EmulatorConfig::default(),

@@ -3,19 +3,22 @@ pub mod jni_impl;
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::io::Read;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::{EnvData, QSignConfig};
 use crate::crypto::febound::FeBound;
+use crate::emu::AndroidEmulator;
+use crate::emu::elf::ArmAbi;
 use crate::emu::jni::JniContext;
-use crate::emu::Arm64Emulator;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 use crate::native::{NativeRuntime, NativeState};
 use crate::qsec::jni_impl::{build_system_props, QSecJni, SsoPacket};
 
 pub struct SharedVmAssets {
+    pub abi: ArmAbi,
     pub runtime_lib_dir: PathBuf,
     pub base_path: PathBuf,
     pub apk_path: PathBuf,
@@ -42,6 +45,34 @@ impl SharedVmAssets {
             std::fs::read(&fekit_path)
                 .with_context(|| format!("Failed to read {}", fekit_path.display()))?,
         );
+        let abi = ArmAbi::from_elf(&fekit_bytes)
+            .with_context(|| format!("Check {}", fekit_path.display()))?;
+        let arch_dir = match abi {
+            ArmAbi::Arm32 => "arm",
+            ArmAbi::Arm64 => "arm64",
+        };
+        let subdir = runtime_lib_dir.join(arch_dir);
+        let runtime_lib_dir = if subdir.join("libc.so").is_file() {
+            subdir
+        } else if abi == ArmAbi::Arm32 && runtime_lib_dir.ends_with("arm64") {
+            runtime_lib_dir.with_file_name(arch_dir)
+        } else {
+            runtime_lib_dir
+        };
+        if abi == ArmAbi::Arm32 {
+            for name in ["libc.so", "libm.so"] {
+                let path = runtime_lib_dir.join(name);
+                let mut header = [0u8; 20];
+                std::fs::File::open(&path)
+                    .and_then(|mut file| file.read_exact(&mut header))
+                    .with_context(|| format!("Read ARM32 Android runtime library {}. Supply an ARM32 Bionic directory with --runtime-dir.", path.display()))?;
+                anyhow::ensure!(
+                    ArmAbi::from_elf(&header).ok() == Some(abi),
+                    "Expected an ARM32 Android runtime library at {}",
+                    path.display()
+                );
+            }
+        }
         let febound = Arc::new(FeBound::load_from_dir(&base_path)?);
 
         // Automatically preload QQ 9.x companion libs if present (e.g. libQSec.so) + configured extra_libs
@@ -68,6 +99,7 @@ impl SharedVmAssets {
         }
 
         Ok(Self {
+            abi,
             runtime_lib_dir,
             base_path,
             apk_path,
@@ -84,7 +116,7 @@ impl SharedVmAssets {
 }
 
 pub(crate) enum Runtime {
-    Emulated(Arm64Emulator<QSecJni>),
+    Emulated(AndroidEmulator<QSecJni>),
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     Native(NativeRuntime),
 }
@@ -179,7 +211,8 @@ impl QSecVm {
             assets.default_cmd_whitelist.clone(),
         );
 
-        let mut emu = Arm64Emulator::new(
+        let mut emu = AndroidEmulator::new(
+            assets.abi,
             assets.runtime_lib_dir.clone(),
             assets.apk_path.clone(),
             package_name,
@@ -211,7 +244,15 @@ impl QSecVm {
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    pub(crate) fn new_native(loader: &Path, assets: &SharedVmAssets, env_data: EnvData) -> Result<Self> {
+    pub(crate) fn new_native(
+        loader: &Path,
+        assets: &SharedVmAssets,
+        env_data: EnvData,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            assets.abi == ArmAbi::Arm64,
+            "The native backend requires an ARM64 Android library"
+        );
         Ok(Self {
             emu: Runtime::Native(NativeRuntime::load(loader, assets, env_data)?),
             initialized: false,

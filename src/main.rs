@@ -53,7 +53,7 @@ struct Cli {
     #[arg(long, requires = "apk")]
     dtconfig: Option<PathBuf>,
 
-    /// Optional override for Android ARM64 runtime sysroot directory (libc.so, libm.so, etc.)
+    /// Optional override for the Android runtime directory (libc.so, libm.so, etc.)
     #[arg(long)]
     runtime_dir: Option<PathBuf>,
 
@@ -94,7 +94,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Action {
-    /// Extract QQ 9.x ARM64 libraries, dtconfig.toml, and qq.toml from an APK
+    /// Extract QQ ARM signing libraries, dtconfig.toml, and qq.toml from an APK
     Dump {
         #[arg(long)]
         apk: PathBuf,
@@ -227,7 +227,7 @@ fn main() -> Result<()> {
             continue;
         }
 
-        println!("Backend = Unicorn");
+        println!("Backend = Unicorn ({:?})", assets.abi);
         println!("FEBound sum = {}", assets.febound.checksum());
         if cli.smoke_test {
             let start = Instant::now();
@@ -280,6 +280,14 @@ fn select_native(
     assets: &SharedVmAssets,
     cfg: &QSignConfig,
 ) -> Result<Option<PathBuf>> {
+    if assets.abi == emu::elf::ArmAbi::Arm32 {
+        if backend == Backend::Native || loader.is_some() {
+            bail!(
+                "ARM32 Android libraries use Unicorn. Select --backend=auto or --backend=unicorn."
+            );
+        }
+        return Ok(None);
+    }
     if let Some(path) = loader {
         if !path.is_file() {
             bail!("Native loader {} is not a file", path.display());

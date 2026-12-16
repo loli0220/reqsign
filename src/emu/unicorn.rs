@@ -3,7 +3,10 @@
 use anyhow::{anyhow, bail, Result};
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
+use unicorn_engine::RegisterARM;
 use unicorn_engine::unicorn_const::{Arch, HookType, Mode, Prot, uc_error};
+
+use super::elf::ArmAbi;
 
 pub type uc_engine = c_void;
 pub type uc_context = c_void;
@@ -29,7 +32,6 @@ pub mod reg {
     pub const X1: c_int = RegisterARM64::X1 as c_int;
     pub const X2: c_int = RegisterARM64::X2 as c_int;
     pub const X3: c_int = RegisterARM64::X3 as c_int;
-    pub const X4: c_int = RegisterARM64::X4 as c_int;
     pub const X5: c_int = RegisterARM64::X5 as c_int;
     pub const X8: c_int = RegisterARM64::X8 as c_int;
     pub const PC: c_int = RegisterARM64::PC as c_int;
@@ -138,10 +140,11 @@ unsafe extern "C" {
     fn uc_context_free(ctx: *mut uc_context) -> uc_error;
 }
 
-/// Send-safe wrapper around a statically linked Unicorn 2 ARM64 engine instance.
+/// Send-safe wrapper around a statically linked Unicorn engine instance.
 pub struct Unicorn {
     uc: *mut uc_engine,
     hooks: Vec<uc_hook>,
+    abi: ArmAbi,
 }
 
 pub(super) struct CpuContext(*mut uc_context);
@@ -156,21 +159,60 @@ impl Drop for CpuContext {
 unsafe impl Send for Unicorn {}
 
 impl Unicorn {
-    pub fn new_arm64() -> Result<Self> {
+    pub fn new(abi: ArmAbi) -> Result<Self> {
+        let (arch, mode) = match abi {
+            ArmAbi::Arm32 => (Arch::ARM, Mode::ARM),
+            ArmAbi::Arm64 => (Arch::ARM64, Mode::LITTLE_ENDIAN),
+        };
         let mut uc: *mut uc_engine = std::ptr::null_mut();
-        let err = unsafe { uc_open(Arch::ARM64, Mode::LITTLE_ENDIAN, &mut uc) };
+        let err = unsafe { uc_open(arch, mode, &mut uc) };
         if err != uc_error::OK || uc.is_null() {
-            bail!("uc_open(ARM64) failed: {}", strerror(err));
+            bail!("uc_open({arch:?}) failed: {}", strerror(err));
         }
         let instance = Self {
             uc,
             hooks: Vec::new(),
+            abi,
         };
-        // Enable FP/SIMD (NEON) in CPACR_EL1: FPEN = 0b11 (bits 20..21)
-        let mut cpacr = instance.reg_read_u64(reg::CPACR_EL1).unwrap_or(0);
-        cpacr |= 0x3 << 20;
-        instance.reg_write_u64(reg::CPACR_EL1, cpacr)?;
+        match abi {
+            ArmAbi::Arm32 => instance.write_raw_register(RegisterARM::FPEXC as c_int, 1 << 30)?,
+            ArmAbi::Arm64 => {
+                let cpacr = instance.reg_read_u64(reg::CPACR_EL1)? | (0x3 << 20);
+                instance.reg_write_u64(reg::CPACR_EL1, cpacr)?;
+            }
+        }
         Ok(instance)
+    }
+
+    pub(crate) fn abi(&self) -> ArmAbi {
+        self.abi
+    }
+
+    pub(crate) fn read_word(&self, address: u64) -> Result<u64> {
+        match self.abi {
+            ArmAbi::Arm32 => self.read_u32(address).map(u64::from),
+            ArmAbi::Arm64 => self.read_u64(address),
+        }
+    }
+
+    pub(crate) fn write_word(&self, address: u64, value: u64) -> Result<()> {
+        match self.abi {
+            ArmAbi::Arm32 => self.write_u32(address, value as u32),
+            ArmAbi::Arm64 => self.write_u64(address, value),
+        }
+    }
+
+    pub(super) fn thumb(&self) -> bool {
+        self.abi == ArmAbi::Arm32
+            && self
+                .read_raw_register(RegisterARM::CPSR as c_int)
+                .unwrap_or(0)
+                & (1 << 5)
+                != 0
+    }
+
+    pub(super) fn resume_address(&self) -> Result<u64> {
+        Ok(self.reg_read_u64(reg::PC)? | u64::from(self.thumb()))
     }
 
     fn check(&self, err: uc_error, op: &str) -> Result<()> {
@@ -286,14 +328,41 @@ impl Unicorn {
 
     #[inline]
     pub fn reg_read_u64(&self, regid: c_int) -> Result<u64> {
+        self.read_raw_register(self.physical_register(regid)?)
+    }
+
+    #[inline]
+    pub fn reg_write_u64(&self, regid: c_int, val: u64) -> Result<()> {
+        self.write_raw_register(self.physical_register(regid)?, val)
+    }
+
+    fn physical_register(&self, regid: c_int) -> Result<c_int> {
+        if self.abi == ArmAbi::Arm64 {
+            return Ok(regid);
+        }
+        match regid {
+            reg::SP => Ok(RegisterARM::SP as c_int),
+            reg::LR => Ok(RegisterARM::LR as c_int),
+            reg::PC => Ok(RegisterARM::PC as c_int),
+            reg::TPIDR_EL0 => Ok(RegisterARM::C13_C0_3 as c_int),
+            id if (reg::X0..=reg::x(12)).contains(&id) => {
+                Ok(RegisterARM::R0 as c_int + id - reg::X0)
+            }
+            id if (reg::D0..=reg::d(7)).contains(&id) => {
+                Ok(RegisterARM::D0 as c_int + id - reg::D0)
+            }
+            _ => bail!("Register {regid} has no ARM32 equivalent"),
+        }
+    }
+
+    fn read_raw_register(&self, regid: c_int) -> Result<u64> {
         let mut val: u64 = 0;
         let err = unsafe { uc_reg_read(self.uc, regid, (&mut val as *mut u64).cast()) };
         self.check(err, &format!("uc_reg_read({})", regid))?;
         Ok(val)
     }
 
-    #[inline]
-    pub fn reg_write_u64(&self, regid: c_int, val: u64) -> Result<()> {
+    fn write_raw_register(&self, regid: c_int, val: u64) -> Result<()> {
         let err = unsafe { uc_reg_write(self.uc, regid, (&val as *const u64).cast()) };
         self.check(err, &format!("uc_reg_write({})", regid))
     }

@@ -4,6 +4,8 @@ use super::{le16, le32, region};
 
 pub(super) struct Manifest {
     pub package_name: String,
+    pub version_name: Option<String>,
+    pub version_code: Option<u32>,
     pub target_sdk: Option<i32>,
 }
 
@@ -20,6 +22,8 @@ pub(super) fn read(bytes: &[u8]) -> Result<Manifest> {
     );
     let mut strings = None;
     let mut package_name = None;
+    let mut version_name = None;
+    let mut version_code = None;
     let mut target_sdk = None;
     while offset < root.len() {
         let size = le32(root, offset + 4)? as usize;
@@ -51,6 +55,12 @@ pub(super) fn read(bytes: &[u8]) -> Result<Manifest> {
                             ("manifest", "package", _) if raw != u32::MAX => {
                                 package_name = Some(strings.get(raw)?);
                             }
+                            ("manifest", "versionName", 3) => {
+                                version_name = Some(strings.get(value)?);
+                            }
+                            ("manifest", "versionCode", 0x10 | 0x11) => {
+                                version_code = Some(value);
+                            }
                             ("uses-sdk", "targetSdkVersion", 0x10 | 0x11) => {
                                 target_sdk = Some(i32::try_from(value)?);
                             }
@@ -76,6 +86,8 @@ pub(super) fn read(bytes: &[u8]) -> Result<Manifest> {
     );
     Ok(Manifest {
         package_name,
+        version_name,
+        version_code,
         target_sdk,
     })
 }

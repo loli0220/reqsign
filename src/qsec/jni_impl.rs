@@ -776,6 +776,10 @@ impl JniBridge for QSecJni {
             "com/tencent/mobileqq/dt/app/Dtc->getAppVersionCode(Ljava/lang/String;)Ljava/lang/String;" => {
                 JniValue::Object(jni.new_string(self.env_data.code.clone()))
             }
+            "com/tencent/mobileqq/dt/app/Dtc->getUid(Ljava/lang/String;)Ljava/lang/String;" => {
+                // Dtc returns the Android process UID as a decimal string.
+                JniValue::Object(jni.new_string(crate::emu::syscall::ANDROID_UID.to_string()))
+            }
             "com/tencent/mobileqq/dt/app/Dtc->getAppInstallTime(Ljava/lang/String;)Ljava/lang/String;" => {
                 let ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)

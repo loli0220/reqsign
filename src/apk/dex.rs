@@ -5,6 +5,32 @@ use crate::crypto::febound::DtConfig;
 
 const FEBOUND_CLASS: &[u8] = b"Lcom/tencent/mobileqq/dt/model/FEBound;";
 
+pub(super) fn watch_qua(bytes: &[u8], version: &str) -> Result<Option<String>> {
+    ensure!(bytes.starts_with(b"dex\n"), "Invalid DEX header");
+    let dex = Dex { bytes };
+    let prefix = format!("{}{version}_", super::WATCH_QUA_PREFIX);
+    let mut qua = None;
+    for index in 0..le32(bytes, 56)? {
+        let value = dex.string(index)?;
+        if !value.starts_with(prefix.as_bytes()) {
+            continue;
+        }
+        let value = std::str::from_utf8(value)?;
+        ensure!(
+            value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._".contains(&byte)),
+            "Invalid QQ Watch QUA"
+        );
+        ensure!(
+            qua.is_none_or(|previous| previous == value),
+            "Ambiguous QQ Watch QUA"
+        );
+        qua = Some(value);
+    }
+    Ok(qua.map(str::to_owned))
+}
+
 pub(super) fn tables(bytes: &[u8]) -> Result<Option<DtConfig>> {
     ensure!(bytes.starts_with(b"dex\n"), "Invalid DEX header");
     let dex = Dex { bytes };

@@ -2,10 +2,11 @@ use anyhow::{Context, Result, anyhow};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use super::elf::ArmAbi;
 use super::jni::JniBridge;
 use super::syscall::SyscallState;
 use super::unicorn::{CpuContext, UC_PROT_READ, UC_PROT_WRITE, Unicorn, reg};
-use super::{Arm64Emulator, CALL_RETURN_ADDR, SYS_DATA_BASE};
+use super::{AndroidEmulator, CALL_RETURN_ADDR, SYS_DATA_BASE};
 
 const STACK_SIZE: usize = 2 * 1024 * 1024;
 const STACK_BASE: u64 = 0x20_0000_0000;
@@ -92,7 +93,14 @@ impl GuestThreads {
             return EINVAL;
         }
         let slot = u64::from(self.next_tid - syscall.vfs.pid);
-        let region = STACK_BASE + slot * STACK_SIZE as u64;
+        let base = match uc.abi() {
+            ArmAbi::Arm32 => 0x8000_0000,
+            ArmAbi::Arm64 => STACK_BASE,
+        };
+        let region = base + slot * STACK_SIZE as u64;
+        if uc.abi() == ArmAbi::Arm32 && region >= 0xF000_0000 {
+            return EAGAIN;
+        }
         if uc
             .mem_map(region, STACK_SIZE, UC_PROT_READ | UC_PROT_WRITE)
             .is_err()
@@ -108,15 +116,16 @@ impl GuestThreads {
             wait: None,
         };
         let pthread = thread.handle();
+        let word = uc.abi().word_size();
         // Bionic's pthread_self, TLS slots, and recursive mutex owner use this layout.
         let initialize = || -> Result<()> {
-            uc.write_u64(region, region)?;
-            uc.write_u64(region + 8, pthread)?;
-            uc.write_u64(region + 16, pthread + 0x100)?;
-            uc.write_u64(region + 40, uc.read_u64(SYS_DATA_BASE + 40)?)?;
-            uc.write_u32(pthread + 0x10, thread.tid)?;
-            uc.write_u32(pthread + 0x14, syscall.vfs.pid)?;
-            uc.write_u64(out, pthread)
+            uc.write_word(region, region)?;
+            uc.write_word(region + word, pthread)?;
+            uc.write_word(region + 2 * word, pthread + 0x100)?;
+            uc.write_word(region + 5 * word, uc.read_word(SYS_DATA_BASE + 5 * word)?)?;
+            uc.write_u32(pthread + 2 * word, thread.tid)?;
+            uc.write_u32(pthread + 2 * word + 4, syscall.vfs.pid)?;
+            uc.write_word(out, pthread)
         };
         if initialize().is_err() {
             let _ = uc.mem_unmap(region, STACK_SIZE);
@@ -143,7 +152,7 @@ impl GuestThreads {
             return EINVAL;
         }
         if let Some(value) = self.completed.get(&thread) {
-            if result != 0 && uc.write_u64(result, *value).is_err() {
+            if result != 0 && uc.write_word(result, *value).is_err() {
                 return EFAULT;
             }
             self.completed.remove(&thread);
@@ -220,8 +229,10 @@ impl GuestThreads {
                 let deadline = if timeout == 0 {
                     None
                 } else {
-                    let (Ok(seconds), Ok(nanos)) = (uc.read_u64(timeout), uc.read_u64(timeout + 8))
-                    else {
+                    let (Ok(seconds), Ok(nanos)) = (
+                        uc.read_word(timeout),
+                        uc.read_word(timeout + uc.abi().word_size()),
+                    ) else {
                         return -EFAULT;
                     };
                     if seconds > i64::MAX as u64 || nanos >= 1_000_000_000 {
@@ -277,7 +288,7 @@ impl GuestThreads {
     }
 }
 
-impl<B: JniBridge> Arm64Emulator<B> {
+impl<B: JniBridge> AndroidEmulator<B> {
     pub(super) fn execute_guest_call(&mut self, mut pc: u64) -> Result<()> {
         loop {
             self.ctx.threads.yield_requested = false;
@@ -285,7 +296,7 @@ impl<B: JniBridge> Arm64Emulator<B> {
             if !self.ctx.threads.yield_requested {
                 return Ok(());
             }
-            pc = self.uc.reg_read_u64(reg::PC)?;
+            pc = self.uc.resume_address()?;
             self.ctx.threads.caller_wait = self.ctx.threads.wait_requested.take();
             let result = self.schedule_threads();
             self.ctx.threads.caller_wait = None;
@@ -394,7 +405,7 @@ impl<B: JniBridge> Arm64Emulator<B> {
         let result = self
             .uc
             .emu_start(thread.pc, CALL_RETURN_ADDR, 0, THREAD_SLICE);
-        thread.pc = self.uc.reg_read_u64(reg::PC)?;
+        thread.pc = self.uc.resume_address()?;
         thread.wait = self.ctx.threads.wait_requested.take();
         let place = || self.format_addr(thread.pc);
         result.with_context(|| format!("Guest thread {} at {}", thread.tid, place()))?;

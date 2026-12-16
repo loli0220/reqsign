@@ -3,15 +3,43 @@ use std::ffi::c_int;
 
 use anyhow::Result;
 
+use crate::emu::elf::ArmAbi;
 use crate::emu::unicorn::{reg, Unicorn};
 
 pub(crate) trait JniCallFrame {
+    fn abi(&self) -> ArmAbi {
+        ArmAbi::Arm64
+    }
+
     fn reg_read_u64(&self, register: c_int) -> Result<u64>;
     fn reg_write_u64(&self, register: c_int, value: u64) -> Result<()>;
     fn mem_read(&self, address: u64, bytes: &mut [u8]) -> Result<()>;
     fn mem_write(&self, address: u64, bytes: &[u8]) -> Result<()>;
     fn read_c_string(&self, address: u64) -> Result<String>;
     fn emu_stop(&self) -> Result<()>;
+
+    fn argument(&self, index: usize) -> Result<u64> {
+        if self.abi() == ArmAbi::Arm32 && index >= 4 {
+            let sp = self.reg_read_u64(reg::SP)?;
+            self.read_word(sp + (index as u64 - 4) * 4)
+        } else {
+            self.reg_read_u64(reg::x(index))
+        }
+    }
+
+    fn read_word(&self, address: u64) -> Result<u64> {
+        match self.abi() {
+            ArmAbi::Arm32 => self.read_u32(address).map(u64::from),
+            ArmAbi::Arm64 => self.read_u64(address),
+        }
+    }
+
+    fn write_word(&self, address: u64, value: u64) -> Result<()> {
+        match self.abi() {
+            ArmAbi::Arm32 => self.write_u32(address, value as u32),
+            ArmAbi::Arm64 => self.write_u64(address, value),
+        }
+    }
 
     fn read_u32(&self, address: u64) -> Result<u32> {
         let mut bytes = [0; 4];
@@ -41,6 +69,10 @@ pub(crate) trait JniCallFrame {
 }
 
 impl JniCallFrame for Unicorn {
+    fn abi(&self) -> ArmAbi {
+        Unicorn::abi(self)
+    }
+
     fn reg_read_u64(&self, register: c_int) -> Result<u64> {
         Unicorn::reg_read_u64(self, register)
     }
@@ -265,7 +297,7 @@ pub fn parse_method_params(sig: &str) -> Vec<JniType> {
 pub enum CallStyle {
     /// Direct variadic args starting at general-purpose register `first_gpr` (3 for normal, 4 for nonvirtual)
     Variadic { first_gpr: usize },
-    /// Pointer to AAPCS64 `struct __va_list` in register `reg_idx`
+    /// Guest `va_list` argument at the given argument index.
     VaList { reg_idx: usize },
     /// Pointer to `jvalue*` array in register `reg_idx`
     JValueArray { reg_idx: usize },
@@ -273,6 +305,9 @@ pub enum CallStyle {
 
 fn read_jni_args(uc: &impl JniCallFrame, sig: &str, style: CallStyle) -> Vec<JniValue> {
     let params = parse_method_params(sig);
+    if uc.abi() == ArmAbi::Arm32 && !matches!(style, CallStyle::JValueArray { .. }) {
+        return read_arm32_jni_args(uc, params, style);
+    }
     let mut vals = Vec::with_capacity(params.len());
 
     match style {
@@ -352,7 +387,7 @@ fn read_jni_args(uc: &impl JniCallFrame, sig: &str, style: CallStyle) -> Vec<Jni
             let _ = uc.write_u32(va_ptr + 28, vr_offs as u32);
         }
         CallStyle::JValueArray { reg_idx } => {
-            let arr_ptr = uc.reg_read_u64(reg::x(reg_idx)).unwrap_or(0);
+            let arr_ptr = uc.argument(reg_idx).unwrap_or(0);
             if arr_ptr == 0 {
                 return vals;
             }
@@ -364,6 +399,64 @@ fn read_jni_args(uc: &impl JniCallFrame, sig: &str, style: CallStyle) -> Vec<Jni
     }
 
     vals
+}
+
+fn read_arm32_jni_args(
+    uc: &impl JniCallFrame,
+    params: Vec<JniType>,
+    style: CallStyle,
+) -> Vec<JniValue> {
+    let (mut slot, mut va_list) = match style {
+        CallStyle::Variadic { first_gpr } => (first_gpr, None),
+        CallStyle::VaList { reg_idx } => (0, Some(uc.argument(reg_idx).unwrap_or(0))),
+        CallStyle::JValueArray { .. } => unreachable!(),
+    };
+    if va_list == Some(0) {
+        return Vec::new();
+    }
+    params
+        .into_iter()
+        .map(|ty| {
+            let wide = matches!(ty, JniType::Long | JniType::Double | JniType::Float);
+            let raw = if let Some(address) = va_list.as_mut() {
+                if wide {
+                    *address = address.next_multiple_of(8);
+                    let value = uc.read_u64(*address).unwrap_or(0);
+                    *address += 8;
+                    value
+                } else {
+                    let value = uc.read_word(*address).unwrap_or(0);
+                    *address += 4;
+                    value
+                }
+            } else if wide {
+                slot = slot.next_multiple_of(2);
+                let lo = uc.argument(slot).unwrap_or(0);
+                let hi = uc.argument(slot + 1).unwrap_or(0);
+                slot += 2;
+                (hi << 32) | lo
+            } else {
+                let value = uc.argument(slot).unwrap_or(0);
+                slot += 1;
+                value
+            };
+            if matches!(ty, JniType::Float) {
+                JniValue::Float(f64::from_bits(raw) as f32)
+            } else {
+                raw_to_jni_val(ty, raw)
+            }
+        })
+        .collect()
+}
+
+fn jni_field_argument(uc: &impl JniCallFrame, wide: bool) -> u64 {
+    if uc.abi() == ArmAbi::Arm64 {
+        uc.reg_read_u64(reg::D0).unwrap_or(0)
+    } else if wide {
+        (uc.argument(5).unwrap_or(0) << 32) | uc.argument(4).unwrap_or(0)
+    } else {
+        uc.argument(3).unwrap_or(0)
+    }
 }
 
 fn raw_to_jni_val(ty: JniType, raw: u64) -> JniValue {
@@ -468,7 +561,7 @@ pub struct JniState {
     pub method_cache: HashMap<(String, String, String, bool), u64>,
     pub fields: HashMap<u64, FieldId>,
     pub field_cache: HashMap<(String, String, String, bool), u64>,
-    /// Registered native methods: (class_name, method_name, sig) -> ARM64 fn_ptr
+    /// Registered native methods: (class name, method name, signature) -> guest function pointer.
     pub natives: HashMap<(String, String, String), u64>,
     /// Pending Java exception object handle (0 = none)
     pending_exception: JniHandle,
@@ -652,7 +745,7 @@ impl JniState {
             // AttachCurrentThread(vm, p_env, thr_args)
             4 | 7 => {
                 if a1 != 0 {
-                    let _ = uc.write_u64(a1, self.jnienv_ptr);
+                    let _ = uc.write_word(a1, self.jnienv_ptr);
                 }
                 JNI_OK
             }
@@ -667,7 +760,7 @@ impl JniState {
             // GetEnv(vm, p_env, version)
             6 => {
                 if a1 != 0 {
-                    let _ = uc.write_u64(a1, self.jnienv_ptr);
+                    let _ = uc.write_word(a1, self.jnienv_ptr);
                 }
                 JNI_OK
             }
@@ -686,7 +779,7 @@ impl JniState {
         let a1 = uc.reg_read_u64(reg::X1).unwrap_or(0);
         let a2 = uc.reg_read_u64(reg::X2).unwrap_or(0);
         let a3 = uc.reg_read_u64(reg::X3).unwrap_or(0);
-        let a4 = uc.reg_read_u64(reg::X4).unwrap_or(0);
+        let a4 = uc.argument(4).unwrap_or(0);
 
         let ret: u64 = match idx {
             // 4: GetVersion
@@ -936,9 +1029,15 @@ impl JniState {
                         107 => JniValue::Char(a3 as u16),
                         108 => JniValue::Short(a3 as i16),
                         109 => JniValue::Int(a3 as i32),
-                        110 => JniValue::Long(a3 as i64),
-                        111 => JniValue::Float(f32::from_bits(uc.reg_read_u64(reg::D0).unwrap_or(0) as u32)),
-                        _ => JniValue::Double(f64::from_bits(uc.reg_read_u64(reg::D0).unwrap_or(0))),
+                        110 => JniValue::Long(if uc.abi() == ArmAbi::Arm32 {
+                            jni_field_argument(uc, true) as i64
+                        } else {
+                            a3 as i64
+                        }),
+                        111 => {
+                            JniValue::Float(f32::from_bits(jni_field_argument(uc, false) as u32))
+                        }
+                        _ => JniValue::Double(f64::from_bits(jni_field_argument(uc, true))),
                     };
                     bridge.set_field(self, a1, &f.class_name, &f.name, &f.sig, val);
                 }
@@ -990,9 +1089,15 @@ impl JniState {
                         157 => JniValue::Char(a3 as u16),
                         158 => JniValue::Short(a3 as i16),
                         159 => JniValue::Int(a3 as i32),
-                        160 => JniValue::Long(a3 as i64),
-                        161 => JniValue::Float(f32::from_bits(uc.reg_read_u64(reg::D0).unwrap_or(0) as u32)),
-                        _ => JniValue::Double(f64::from_bits(uc.reg_read_u64(reg::D0).unwrap_or(0))),
+                        160 => JniValue::Long(if uc.abi() == ArmAbi::Arm32 {
+                            jni_field_argument(uc, true) as i64
+                        } else {
+                            a3 as i64
+                        }),
+                        161 => {
+                            JniValue::Float(f32::from_bits(jni_field_argument(uc, false) as u32))
+                        }
+                        _ => JniValue::Double(f64::from_bits(jni_field_argument(uc, true))),
                     };
                     bridge.set_static_field(self, &f.class_name, &f.name, &f.sig, val);
                 }
@@ -1155,11 +1260,12 @@ impl JniState {
             215 => {
                 let cls = self.get_class_name(a1);
                 let n = a3 as i32;
+                let word = uc.abi().word_size();
                 for i in 0..n.max(0) as u64 {
-                    let entry = a2 + i * 24;
-                    let name_ptr = uc.read_u64(entry).unwrap_or(0);
-                    let sig_ptr = uc.read_u64(entry + 8).unwrap_or(0);
-                    let fn_ptr = uc.read_u64(entry + 16).unwrap_or(0);
+                    let entry = a2 + i * 3 * word;
+                    let name_ptr = uc.read_word(entry).unwrap_or(0);
+                    let sig_ptr = uc.read_word(entry + word).unwrap_or(0);
+                    let fn_ptr = uc.read_word(entry + 2 * word).unwrap_or(0);
                     let mname = uc.read_c_string(name_ptr).unwrap_or_default();
                     let msig = uc.read_c_string(sig_ptr).unwrap_or_default();
                     if self.debug {
@@ -1177,7 +1283,7 @@ impl JniState {
             // 219: GetJavaVM(env, vm**)
             219 => {
                 if a1 != 0 {
-                    let _ = uc.write_u64(a1, self.javavm_ptr);
+                    let _ = uc.write_word(a1, self.javavm_ptr);
                 }
                 JNI_OK as u64
             }
@@ -1206,6 +1312,9 @@ impl JniState {
         };
 
         let _ = uc.reg_write_u64(reg::X0, ret);
+        if uc.abi() == ArmAbi::Arm32 {
+            let _ = uc.reg_write_u64(reg::X1, ret >> 32);
+        }
     }
 
     fn dispatch_instance_call<B: JniBridge>(

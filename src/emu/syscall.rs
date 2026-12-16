@@ -4,6 +4,7 @@ use std::os::fd::AsRawFd;
 use std::os::raw::c_void;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::emu::elf::ArmAbi;
 use crate::emu::unicorn::{reg, Unicorn, UC_PROT_ALL, UC_PROT_EXEC, UC_PROT_NONE, UC_PROT_READ, UC_PROT_WRITE};
 use crate::emu::vfs::{OpenFileKind, VirtualFs, EBADF, EINVAL, EIO, ENOENT};
 
@@ -11,6 +12,7 @@ const EAFNOSUPPORT: i64 = 97;
 const ENOSYS: i64 = 38;
 const ENOTTY: i64 = 25;
 const EFAULT: i64 = 14;
+pub(crate) const ANDROID_UID: u32 = 10281;
 #[cfg(target_os = "linux")]
 const RNDGETENTCNT: u64 = 0x8004_5200;
 
@@ -50,21 +52,24 @@ impl Drop for SyscallState {
 }
 
 impl SyscallState {
-    pub fn new(vfs: VirtualFs, debug: bool) -> Self {
+    pub fn new(vfs: VirtualFs, abi: ArmAbi, debug: bool) -> Self {
         let current_tid = vfs.pid;
         Self {
             vfs,
             brk_start: 0x2000_0000,
             brk_cur: 0x2000_0000,
             brk_mapped_end: 0x2000_0000,
-            mmap_next: 0x1_0000_0000,
+            mmap_next: match abi {
+                ArmAbi::Arm32 => 0x2800_0000,
+                ArmAbi::Arm64 => 0x1_0000_0000,
+            },
             mapped_regions: Vec::new(),
             debug,
             stop_reason: None,
             current_tid,
             monotonic_start: Instant::now(),
-            uid: 10281,
-            gid: 10281,
+            uid: ANDROID_UID,
+            gid: ANDROID_UID,
         }
     }
 
@@ -81,7 +86,11 @@ impl SyscallState {
         // Align large allocations (>= 2MB) to 4MB boundary for Android Bionic jemalloc chunks
         let align: u64 = if size >= 0x20_0000 { 0x40_0000 } else { 0x1_0000 };
         let addr = (self.mmap_next + align - 1) & !(align - 1);
-        self.mmap_next = (addr + size as u64 + 0xFFFF) & !0xFFFF;
+        let end = (addr + size as u64 + 0xFFFF) & !0xFFFF;
+        if uc.abi() == ArmAbi::Arm32 && end > 0x5000_0000 {
+            return Err(12); // ENOMEM
+        }
+        self.mmap_next = end;
         let uc_prot = linux_prot_to_uc(prot);
         let effective = if uc_prot == UC_PROT_NONE {
             UC_PROT_ALL
@@ -150,14 +159,23 @@ impl SyscallState {
         }
     }
 
+    pub(super) fn is_futex(&self, uc: &Unicorn) -> bool {
+        match uc.abi() {
+            ArmAbi::Arm32 => uc.reg_read_u64(reg::x(7)).ok() == Some(240),
+            ArmAbi::Arm64 => uc.reg_read_u64(reg::X8).ok() == Some(98),
+        }
+    }
+
     pub fn handle_syscall(&mut self, uc: &Unicorn) {
-        let nr = uc.reg_read_u64(reg::X8).unwrap_or(0);
-        let a0 = uc.reg_read_u64(reg::X0).unwrap_or(0);
-        let a1 = uc.reg_read_u64(reg::X1).unwrap_or(0);
-        let a2 = uc.reg_read_u64(reg::X2).unwrap_or(0);
-        let a3 = uc.reg_read_u64(reg::X3).unwrap_or(0);
-        let a4 = uc.reg_read_u64(reg::X4).unwrap_or(0);
-        let a5 = uc.reg_read_u64(reg::X5).unwrap_or(0);
+        let arm32 = uc.abi() == ArmAbi::Arm32;
+        let syscall_register = if arm32 { reg::x(7) } else { reg::X8 };
+        let original_nr = uc.reg_read_u64(syscall_register).unwrap_or(0);
+        let args = std::array::from_fn(|index| uc.reg_read_u64(reg::x(index)).unwrap_or(0));
+        let (nr, [a0, a1, a2, a3, a4, a5]) = if arm32 {
+            translate_arm_syscall(original_nr, args)
+        } else {
+            (original_nr, args)
+        };
 
         let ret: i64 = match nr {
             // getcwd(buf, size)
@@ -214,6 +232,17 @@ impl SyscallState {
                 }
                 0
             }
+            // renameat
+            38 => match (uc.read_c_string(a1), uc.read_c_string(a3)) {
+                (Ok(from), Ok(to))
+                    if (from.starts_with('/') || a0 as i32 == -100)
+                        && (to.starts_with('/') || a2 as i32 == -100) =>
+                {
+                    self.vfs.rename(&from, &to)
+                }
+                (Ok(_), Ok(_)) => -EBADF,
+                _ => -EFAULT,
+            },
             // statfs / fstatfs
             43 | 44 => {
                 let buf_addr = a1;
@@ -287,9 +316,13 @@ impl SyscallState {
             78 => {
                 let path = uc.read_c_string(a1).unwrap_or_default();
                 if path == "/proc/self/exe" {
-                    let target = b"/system/bin/app_process64";
+                    let target = if arm32 {
+                        "/system/bin/app_process32"
+                    } else {
+                        "/system/bin/app_process64"
+                    };
                     let n = target.len().min(a3 as usize);
-                    let _ = uc.mem_write(a2, &target[..n]);
+                    let _ = uc.mem_write(a2, &target.as_bytes()[..n]);
                     n as i64
                 } else {
                     -ENOENT
@@ -335,19 +368,20 @@ impl SyscallState {
             // clock_gettime(clk_id, tp)
             113 => {
                 let now = self.clock_time(a0);
-                let secs = now.as_secs() as i64;
-                let nsecs = now.subsec_nanos() as i64;
-                let mut buf = [0u8; 16];
-                buf[0..8].copy_from_slice(&secs.to_le_bytes());
-                buf[8..16].copy_from_slice(&nsecs.to_le_bytes());
-                let _ = uc.mem_write(a1, &buf);
+                write_guest_time(
+                    uc,
+                    a1,
+                    now.as_secs(),
+                    now.subsec_nanos(),
+                    original_nr == 403,
+                );
                 0
             }
             // clock_getres
             114 => {
-                let mut buf = [0u8; 16];
-                buf[8..16].copy_from_slice(&1i64.to_le_bytes());
-                let _ = uc.mem_write(a1, &buf);
+                if a1 != 0 {
+                    write_guest_time(uc, a1, 0, 1, original_nr == 406);
+                }
                 0
             }
             // sched_yield
@@ -382,10 +416,7 @@ impl SyscallState {
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default();
                 if a0 != 0 {
-                    let mut buf = [0u8; 16];
-                    buf[0..8].copy_from_slice(&(now.as_secs() as i64).to_le_bytes());
-                    buf[8..16].copy_from_slice(&(now.subsec_micros() as i64).to_le_bytes());
-                    let _ = uc.mem_write(a0, &buf);
+                    write_guest_time(uc, a0, now.as_secs(), now.subsec_micros(), false);
                 }
                 0
             }
@@ -398,6 +429,21 @@ impl SyscallState {
             174 | 175 => self.uid as i64,
             // getgid / getegid
             176 | 177 => self.gid as i64,
+            ARM_SET_TLS if arm32 => uc.reg_write_u64(reg::TPIDR_EL0, a0).map_or(-EINVAL, |_| 0),
+            ARM_LLSEEK if arm32 => {
+                let offset = (a1 << 32) | a2;
+                let position = self.sys_lseek(a0 as i32, offset as i64, a4 as i32);
+                if position < 0 {
+                    position
+                } else {
+                    uc.write_u64(a3, position as u64).map_or(-EFAULT, |_| 0)
+                }
+            }
+            ARM_UGETRLIMIT if arm32 => {
+                let _ = uc.write_u32(a1, 8 * 1024 * 1024);
+                let _ = uc.write_u32(a1 + 4, u32::MAX);
+                0
+            }
             // sysinfo(info)
             179 => {
                 let mut buf = [0u8; 112];
@@ -554,7 +600,7 @@ impl SyscallState {
                 if self.debug {
                     eprintln!(
                         "[syscall] UNHANDLED nr={} (a0=0x{:x}, a1=0x{:x}, a2=0x{:x})",
-                        nr, a0, a1, a2
+                        original_nr, a0, a1, a2
                     );
                 }
                 -ENOSYS
@@ -669,9 +715,11 @@ impl SyscallState {
 
     fn sys_writev(&mut self, uc: &Unicorn, fd: i32, iov_addr: u64, iovcnt: usize) -> i64 {
         let mut total = 0i64;
+        let word = uc.abi().word_size();
         for i in 0..iovcnt.min(64) {
-            let base = uc.read_u64(iov_addr + (i as u64) * 16).unwrap_or(0);
-            let len = uc.read_u64(iov_addr + (i as u64) * 16 + 8).unwrap_or(0) as usize;
+            let entry = iov_addr + i as u64 * 2 * word;
+            let base = uc.read_word(entry).unwrap_or(0);
+            let len = uc.read_word(entry + word).unwrap_or(0) as usize;
             if len > 0 {
                 let r = self.sys_write(uc, fd, base, len);
                 if r < 0 {
@@ -736,6 +784,92 @@ impl SyscallState {
     }
 }
 
+const ARM_UGETRLIMIT: u64 = 191;
+const ARM_LLSEEK: u64 = 140;
+const ARM_SET_TLS: u64 = 0xF0005;
+
+// Translate ARM EABI syscall numbers and argument layouts to the shared implementation.
+fn translate_arm_syscall(number: u64, args: [u64; 6]) -> (u64, [u64; 6]) {
+    let [a0, a1, a2, a3, a4, a5] = args;
+    let at_fdcwd = (-100i64) as u64;
+    let translated = match number {
+        1 => 93,                                                       // exit
+        3 => 63,                                                       // read
+        4 => 64,                                                       // write
+        5 => return (56, [at_fdcwd, a0, a1, a2, 0, 0]),                // open
+        6 => 57,                                                       // close
+        10 => return (35, [at_fdcwd, a0, 0, 0, 0, 0]),                 // unlink
+        19 => return (62, [a0, a1 as i32 as i64 as u64, a2, 0, 0, 0]), // lseek
+        20 => 172,                                                     // getpid
+        24 | 199 => 174,                                               // getuid / getuid32
+        33 => return (48, [at_fdcwd, a0, a1, 0, 0, 0]),                // access
+        37 => 129,                                                     // kill
+        38 => return (38, [at_fdcwd, a0, at_fdcwd, a1, 0, 0]),         // rename
+        41 => 23,                                                      // dup
+        45 => 214,                                                     // brk
+        47 | 200 => 176,                                               // getgid / getgid32
+        49 | 201 => 175,                                               // geteuid / geteuid32
+        50 | 202 => 177,                                               // getegid / getegid32
+        54 => 29,                                                      // ioctl
+        55 | 221 => 25,                                                // fcntl / fcntl64
+        64 => 173,                                                     // getppid
+        78 => 169,                                                     // gettimeofday
+        85 => return (78, [at_fdcwd, a0, a1, a2, 0, 0]),               // readlink
+        91 => 215,                                                     // munmap
+        93 => 46,                                                      // ftruncate
+        120 => 220,                                                    // clone
+        122 => 160,                                                    // uname
+        125 => 226,                                                    // mprotect
+        146 => 66,                                                     // writev
+        158 => 124,                                                    // sched_yield
+        162 => 101,                                                    // nanosleep
+        172 => 167,                                                    // prctl
+        174 => 134,                                                    // rt_sigaction
+        175 => 135,                                                    // rt_sigprocmask
+        180 => return (67, [a0, a1, a2, (a5 << 32) | a4, 0, 0]),       // pread64
+        183 => 17,                                                     // getcwd
+        186 => 132,                                                    // sigaltstack
+        192 => return (222, [a0, a1, a2, a3, a4, a5 << 12]),           // mmap2
+        195 | 196 => return (79, [at_fdcwd, a0, a1, 0, 0, 0]),         // stat64 / lstat64
+        197 => 80,                                                     // fstat64
+        217 => 61,                                                     // getdents64
+        220 => 233,                                                    // madvise
+        224 => 178,                                                    // gettid
+        238 => 130,                                                    // tkill
+        248 => 94,                                                     // exit_group
+        256 => 96,                                                     // set_tid_address
+        263 | 403 => 113, // clock_gettime / clock_gettime64
+        264 | 406 => 114, // clock_getres / clock_getres_time64
+        268 => 131,       // tgkill
+        281 => 198,       // socket
+        322 => 56,        // openat
+        323 => 34,        // mkdirat
+        327 => 79,        // fstatat64
+        328 => 35,        // unlinkat
+        329 => 38,        // renameat
+        332 => 78,        // readlinkat
+        334 => 48,        // faccessat
+        338 => 99,        // set_robust_list
+        358 => 24,        // dup3
+        369 => 261,       // prlimit64
+        384 => 278,       // getrandom
+        397 => 291,       // statx
+        ARM_UGETRLIMIT | ARM_LLSEEK | ARM_SET_TLS => number,
+        _ => u64::MAX,
+    };
+    (translated, args)
+}
+
+fn write_guest_time(uc: &Unicorn, address: u64, seconds: u64, fraction: u32, time64: bool) {
+    if time64 || uc.abi() == ArmAbi::Arm64 {
+        let _ = uc.write_u64(address, seconds);
+        let _ = uc.write_u64(address + 8, u64::from(fraction));
+    } else {
+        let _ = uc.write_u32(address, seconds as u32);
+        let _ = uc.write_u32(address + 4, fraction);
+    }
+}
+
 fn linux_prot_to_uc(prot: u32) -> u32 {
     let mut p = UC_PROT_NONE;
     if (prot & 1) != 0 {
@@ -751,6 +885,21 @@ fn linux_prot_to_uc(prot: u32) -> u32 {
 }
 
 fn write_stat(uc: &Unicorn, addr: u64, mode: u32, size: u64) {
+    if uc.abi() == ArmAbi::Arm32 {
+        let mut buf = [0u8; 104];
+        buf[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
+        buf[12..16].copy_from_slice(&1000u32.to_le_bytes()); // __st_ino
+        buf[16..20].copy_from_slice(&mode.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes()); // st_nlink
+        buf[24..28].copy_from_slice(&10281u32.to_le_bytes()); // st_uid
+        buf[28..32].copy_from_slice(&10281u32.to_le_bytes()); // st_gid
+        buf[48..56].copy_from_slice(&size.to_le_bytes());
+        buf[56..60].copy_from_slice(&4096u32.to_le_bytes());
+        buf[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());
+        buf[96..104].copy_from_slice(&1000u64.to_le_bytes()); // st_ino
+        let _ = uc.mem_write(addr, &buf);
+        return;
+    }
     let mut buf = [0u8; 128];
     buf[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
     buf[8..16].copy_from_slice(&1000u64.to_le_bytes()); // st_ino
@@ -778,7 +927,11 @@ fn write_uname(uc: &Unicorn, addr: u64) {
         "localhost",
         "5.10.168-android12-9-00010-g8e9c4a",
         "#1 SMP PREEMPT Thu Jun 15 10:21:14 UTC 2023",
-        "aarch64",
+        if uc.abi() == ArmAbi::Arm32 {
+            "armv7l"
+        } else {
+            "aarch64"
+        },
         "",
     ];
     for (i, f) in fields.iter().enumerate() {

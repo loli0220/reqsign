@@ -88,7 +88,12 @@ impl HttpRequest {
     }
 }
 
-const UNICORN_ENGINE: &str = "reqsign-rust-unicorn-arm64";
+fn unicorn_engine(manager: &SessionManager) -> &'static str {
+    match manager.assets.abi {
+        crate::emu::elf::ArmAbi::Arm32 => "reqsign-rust-unicorn-arm32",
+        crate::emu::elf::ArmAbi::Arm64 => "reqsign-rust-unicorn-arm64",
+    }
+}
 
 pub(crate) struct Instance {
     name: String,
@@ -129,7 +134,7 @@ impl Instance {
         if self.native.is_some() {
             return native_worker::ENGINE;
         }
-        UNICORN_ENGINE
+        unicorn_engine(&self.manager)
     }
 
     fn is_registered(&self, uin: i64) -> bool {
@@ -577,10 +582,16 @@ fn server_info(mgr: &SessionManager, engine: &str, registered: usize, active: us
 
 fn route_params(method: &str, path: &str, params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
     match (method, path) {
-        ("GET", "/") => server_info(mgr, UNICORN_ENGINE, mgr.registered_count(), mgr.active_vm_count()),
-        ("GET", "/health" | "/ping") => {
-            ok_json("ok", json!({"status": "healthy", "rss_kb": read_self_rss_kb()}))
-        }
+        ("GET", "/") => server_info(
+            mgr,
+            unicorn_engine(mgr),
+            mgr.registered_count(),
+            mgr.active_vm_count(),
+        ),
+        ("GET", "/health" | "/ping") => ok_json(
+            "ok",
+            json!({"status": "healthy", "rss_kb": read_self_rss_kb()}),
+        ),
         ("GET", "/ver") => {
             let protocol = &mgr.config.qq.protocol;
             ok_json("success", HashMap::from([(&protocol.package_name, [&protocol.version])]))

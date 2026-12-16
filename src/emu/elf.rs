@@ -1,31 +1,36 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashMap;
 use std::path::Path;
 
 use crate::emu::unicorn::{Unicorn, UC_PROT_ALL};
 
 const EI_MAG: [u8; 4] = [0x7F, b'E', b'L', b'F'];
+const ELFCLASS32: u8 = 1;
 const ELFCLASS64: u8 = 2;
+const EM_ARM: u16 = 40;
 const EM_AARCH64: u16 = 183;
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 
-const DT_NULL: i64 = 0;
-const DT_NEEDED: i64 = 1;
-const DT_PLTRELSZ: i64 = 2;
-const DT_HASH: i64 = 4;
-const DT_STRTAB: i64 = 5;
-const DT_SYMTAB: i64 = 6;
-const DT_RELA: i64 = 7;
-const DT_RELASZ: i64 = 8;
-const DT_STRSZ: i64 = 10;
-const DT_INIT: i64 = 12;
-const DT_SONAME: i64 = 14;
-const DT_JMPREL: i64 = 23;
-const DT_INIT_ARRAY: i64 = 25;
-const DT_INIT_ARRAYSZ: i64 = 27;
-const DT_GNU_HASH: i64 = 0x6ffffef5;
+const DT_NULL: u64 = 0;
+const DT_NEEDED: u64 = 1;
+const DT_PLTRELSZ: u64 = 2;
+const DT_HASH: u64 = 4;
+const DT_STRTAB: u64 = 5;
+const DT_SYMTAB: u64 = 6;
+const DT_RELA: u64 = 7;
+const DT_RELASZ: u64 = 8;
+const DT_STRSZ: u64 = 10;
+const DT_INIT: u64 = 12;
+const DT_SONAME: u64 = 14;
+const DT_REL: u64 = 17;
+const DT_RELSZ: u64 = 18;
+const DT_PLTREL: u64 = 20;
+const DT_JMPREL: u64 = 23;
+const DT_INIT_ARRAY: u64 = 25;
+const DT_INIT_ARRAYSZ: u64 = 27;
+const DT_GNU_HASH: u64 = 0x6ffffef5;
 
 const STB_WEAK: u8 = 2;
 const SHN_UNDEF: u16 = 0;
@@ -35,6 +40,46 @@ const R_AARCH64_ABS64: u32 = 257;
 const R_AARCH64_GLOB_DAT: u32 = 1025;
 const R_AARCH64_JUMP_SLOT: u32 = 1026;
 const R_AARCH64_RELATIVE: u32 = 1027;
+const R_ARM_NONE: u32 = 0;
+const R_ARM_ABS32: u32 = 2;
+const R_ARM_GLOB_DAT: u32 = 21;
+const R_ARM_JUMP_SLOT: u32 = 22;
+const R_ARM_RELATIVE: u32 = 23;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ArmAbi {
+    Arm32,
+    Arm64,
+}
+
+impl ArmAbi {
+    pub(crate) fn from_elf(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() >= 20 && bytes[..4] == EI_MAG,
+            "Invalid ELF header"
+        );
+        ensure!(bytes[5] == 1, "Expected a little-endian ELF");
+        match (bytes[4], u16_le(bytes, 18)) {
+            (ELFCLASS32, EM_ARM) => Ok(Self::Arm32),
+            (ELFCLASS64, EM_AARCH64) => Ok(Self::Arm64),
+            (class, machine) => bail!("Unsupported ELF class {class} and machine {machine}"),
+        }
+    }
+
+    pub(crate) const fn word_size(self) -> u64 {
+        match self {
+            Self::Arm32 => 4,
+            Self::Arm64 => 8,
+        }
+    }
+
+    fn read_word(self, bytes: &[u8], offset: usize) -> u64 {
+        match self {
+            Self::Arm32 => u64::from(u32_le(bytes, offset)),
+            Self::Arm64 => u64_le(bytes, offset),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct LoadedModule {
@@ -60,15 +105,16 @@ struct ElfSym {
 }
 
 #[derive(Debug)]
-struct ElfRela {
+struct ElfRelocation {
     offset: u64,
     r_type: u32,
     sym_idx: usize,
-    addend: i64,
+    addend: Option<u64>,
 }
 
 #[derive(Debug)]
 pub struct ParsedElf {
+    abi: ArmAbi,
     pub soname: Option<String>,
     pub needed: Vec<String>,
     pub phoff: u64,
@@ -80,8 +126,7 @@ pub struct ParsedElf {
     pub init_array_vaddr: Option<u64>,
     pub init_array_sz: u64,
     syms: Vec<ElfSym>,
-    relas: Vec<ElfRela>,
-    plt_relas: Vec<ElfRela>,
+    relocations: Vec<ElfRelocation>,
 }
 
 #[derive(Debug, Clone)]
@@ -113,11 +158,6 @@ fn u64_le(d: &[u8], off: usize) -> u64 {
         d[off + 7],
     ])
 }
-#[inline]
-fn i64_le(d: &[u8], off: usize) -> i64 {
-    u64_le(d, off) as i64
-}
-
 fn read_cstr(data: &[u8], off: usize) -> String {
     if off >= data.len() {
         return String::new();
@@ -136,33 +176,53 @@ fn vaddr_to_offset(loads: &[ProgramHeader], vaddr: u64) -> Option<usize> {
     None
 }
 
-pub fn parse_elf64_aarch64(bytes: &[u8]) -> Result<ParsedElf> {
-    if bytes.len() < 64 || bytes[0..4] != EI_MAG {
-        bail!("Not a valid ELF file");
-    }
-    if bytes[4] != ELFCLASS64 {
-        bail!("Only ELF64 is supported (got class {})", bytes[4]);
-    }
-    let e_machine = u16_le(bytes, 18);
-    if e_machine != EM_AARCH64 {
-        bail!("Expected EM_AARCH64 (183), got {}", e_machine);
-    }
-
-    let phoff = u64_le(bytes, 32);
-    let phent = u16_le(bytes, 54);
-    let phnum = u16_le(bytes, 56);
+pub fn parse_elf(bytes: &[u8], abi: ArmAbi) -> Result<ParsedElf> {
+    ensure!(
+        ArmAbi::from_elf(bytes)? == abi,
+        "ELF ABI does not match the runtime"
+    );
+    let (header_size, phoff_field, phent_field, segment_size) = match abi {
+        ArmAbi::Arm32 => (52, 28, 42, 32),
+        ArmAbi::Arm64 => (64, 32, 54, 56),
+    };
+    ensure!(bytes.len() >= header_size, "Truncated ELF header");
+    let phoff = abi.read_word(bytes, phoff_field);
+    let phent = usize::from(u16_le(bytes, phent_field));
+    let phnum = u16_le(bytes, phent_field + 2);
+    ensure!(phent >= segment_size, "Invalid ELF program header size");
+    let headers = bytes
+        .get(usize::try_from(phoff)?..)
+        .and_then(|tail| tail.get(..phent * usize::from(phnum)))
+        .context("Truncated ELF program headers")?;
 
     let mut loads = Vec::new();
     let mut dyn_off: Option<usize> = None;
     let mut dyn_sz: usize = 0;
 
-    for i in 0..phnum as usize {
-        let off = phoff as usize + i * (phent as usize);
-        let p_type = u32_le(bytes, off);
-        let p_offset = u64_le(bytes, off + 8);
-        let p_vaddr = u64_le(bytes, off + 16);
-        let p_filesz = u64_le(bytes, off + 32);
-        let p_memsz = u64_le(bytes, off + 40);
+    for entry in headers.chunks_exact(phent) {
+        let p_type = u32_le(entry, 0);
+        let (offset, vaddr, filesz, memsz) = match abi {
+            ArmAbi::Arm32 => (4, 8, 16, 20),
+            ArmAbi::Arm64 => (8, 16, 32, 40),
+        };
+        let p_offset = abi.read_word(entry, offset);
+        let p_vaddr = abi.read_word(entry, vaddr);
+        let p_filesz = abi.read_word(entry, filesz);
+        let p_memsz = abi.read_word(entry, memsz);
+        if matches!(p_type, PT_LOAD | PT_DYNAMIC) {
+            ensure!(
+                p_offset <= bytes.len() as u64 && p_filesz <= bytes.len() as u64 - p_offset,
+                "ELF segment exceeds file size"
+            );
+            ensure!(
+                p_filesz <= p_memsz
+                    && p_vaddr
+                        .checked_add(p_memsz)
+                        .and_then(|end| end.checked_add(0xfff))
+                        .is_some(),
+                "Invalid ELF segment memory size"
+            );
+        }
 
         match p_type {
             PT_LOAD => loads.push(ProgramHeader {
@@ -198,19 +258,21 @@ pub fn parse_elf64_aarch64(bytes: &[u8]) -> Result<ParsedElf> {
     let mut gnu_hash_va: Option<u64> = None;
     let mut rela_va: Option<u64> = None;
     let mut relasz: u64 = 0;
+    let mut rel_va = None;
+    let mut relsz = 0;
     let mut jmprel_va: Option<u64> = None;
     let mut pltrelsz: u64 = 0;
+    let mut pltrel = None;
     let mut init_vaddr: Option<u64> = None;
     let mut init_array_vaddr: Option<u64> = None;
     let mut init_array_sz: u64 = 0;
     let mut strsz: u64 = 0;
 
+    let word = abi.word_size() as usize;
     if let Some(doff) = dyn_off {
-        let mut cur = doff;
-        while cur + 16 <= doff + dyn_sz && cur + 16 <= bytes.len() {
-            let tag = i64_le(bytes, cur);
-            let val = u64_le(bytes, cur + 8);
-            cur += 16;
+        for entry in bytes[doff..doff + dyn_sz].chunks_exact(2 * word) {
+            let tag = abi.read_word(entry, 0);
+            let val = abi.read_word(entry, word);
             if tag == DT_NULL {
                 break;
             }
@@ -224,8 +286,11 @@ pub fn parse_elf64_aarch64(bytes: &[u8]) -> Result<ParsedElf> {
                 DT_GNU_HASH => gnu_hash_va = Some(val),
                 DT_RELA => rela_va = Some(val),
                 DT_RELASZ => relasz = val,
+                DT_REL => rel_va = Some(val),
+                DT_RELSZ => relsz = val,
                 DT_JMPREL => jmprel_va = Some(val),
                 DT_PLTRELSZ => pltrelsz = val,
+                DT_PLTREL => pltrel = Some(val),
                 DT_INIT => init_vaddr = Some(val),
                 DT_INIT_ARRAY => init_array_vaddr = Some(val),
                 DT_INIT_ARRAYSZ => init_array_sz = val,
@@ -237,7 +302,7 @@ pub fn parse_elf64_aarch64(bytes: &[u8]) -> Result<ParsedElf> {
     let strtab_off = strtab_va.and_then(|va| vaddr_to_offset(&loads, va));
     let strtab_slice: &[u8] = if let Some(off) = strtab_off {
         let end = if strsz > 0 {
-            (off + strsz as usize).min(bytes.len())
+            off.saturating_add(strsz as usize).min(bytes.len())
         } else {
             bytes.len()
         };
@@ -264,31 +329,45 @@ pub fn parse_elf64_aarch64(bytes: &[u8]) -> Result<ParsedElf> {
     if sym_count == 0 {
         if let Some(ghva) = gnu_hash_va {
             if let Some(ghoff) = vaddr_to_offset(&loads, ghva) {
-                sym_count = gnu_hash_sym_count(bytes, ghoff);
+                sym_count = gnu_hash_sym_count(bytes, ghoff, word);
             }
         }
     }
     // Also check max sym_idx referenced by relocations
-    let relas = parse_relas(bytes, &loads, rela_va, relasz);
-    let plt_relas = parse_relas(bytes, &loads, jmprel_va, pltrelsz);
-    for r in relas.iter().chain(plt_relas.iter()) {
+    let mut relocations = parse_relocations(bytes, &loads, abi, rela_va, relasz, true)?;
+    relocations.extend(parse_relocations(bytes, &loads, abi, rel_va, relsz, false)?);
+    let plt_has_addend = match pltrel {
+        Some(DT_RELA) => true,
+        Some(DT_REL) => false,
+        None => abi == ArmAbi::Arm64,
+        Some(tag) => bail!("Unsupported DT_PLTREL value {tag}"),
+    };
+    relocations.extend(parse_relocations(
+        bytes,
+        &loads,
+        abi,
+        jmprel_va,
+        pltrelsz,
+        plt_has_addend,
+    )?);
+    for r in &relocations {
         if r.sym_idx + 1 > sym_count {
             sym_count = r.sym_idx + 1;
         }
     }
 
-    let mut syms = Vec::with_capacity(sym_count);
+    let mut syms = Vec::new();
     if let Some(sva) = symtab_va {
         if let Some(soff) = vaddr_to_offset(&loads, sva) {
-            for i in 0..sym_count {
-                let off = soff + i * 24;
-                if off + 24 > bytes.len() {
-                    break;
-                }
-                let st_name = u32_le(bytes, off) as usize;
-                let st_info = bytes[off + 4];
-                let st_shndx = u16_le(bytes, off + 6);
-                let st_value = u64_le(bytes, off + 8);
+            let (entry_size, value, info, shndx) = match abi {
+                ArmAbi::Arm32 => (16, 4, 12, 14),
+                ArmAbi::Arm64 => (24, 8, 4, 6),
+            };
+            for entry in bytes[soff..].chunks_exact(entry_size).take(sym_count) {
+                let st_name = u32_le(entry, 0) as usize;
+                let st_info = entry[info];
+                let st_shndx = u16_le(entry, shndx);
+                let st_value = abi.read_word(entry, value);
                 syms.push(ElfSym {
                     name: read_cstr(strtab_slice, st_name),
                     bind: st_info >> 4,
@@ -300,6 +379,7 @@ pub fn parse_elf64_aarch64(bytes: &[u8]) -> Result<ParsedElf> {
     }
 
     Ok(ParsedElf {
+        abi,
         soname,
         needed,
         phoff,
@@ -311,20 +391,29 @@ pub fn parse_elf64_aarch64(bytes: &[u8]) -> Result<ParsedElf> {
         init_array_vaddr,
         init_array_sz,
         syms,
-        relas,
-        plt_relas,
+        relocations,
     })
 }
 
-fn gnu_hash_sym_count(bytes: &[u8], off: usize) -> usize {
+fn gnu_hash_sym_count(bytes: &[u8], off: usize, word_size: usize) -> usize {
     if off + 16 > bytes.len() {
         return 0;
     }
     let nbuckets = u32_le(bytes, off) as usize;
     let symoffset = u32_le(bytes, off + 4) as usize;
     let bloom_size = u32_le(bytes, off + 8) as usize;
-    let buckets_off = off + 16 + bloom_size * 8;
-    let chains_off = buckets_off + nbuckets * 4;
+    let Some(buckets_off) = bloom_size
+        .checked_mul(word_size)
+        .and_then(|n| off.checked_add(16 + n))
+    else {
+        return symoffset;
+    };
+    let Some(chains_off) = nbuckets
+        .checked_mul(4)
+        .and_then(|n| buckets_off.checked_add(n))
+    else {
+        return symoffset;
+    };
     if chains_off > bytes.len() {
         return symoffset;
     }
@@ -352,30 +441,45 @@ fn gnu_hash_sym_count(bytes: &[u8], off: usize) -> usize {
     max_sym
 }
 
-fn parse_relas(bytes: &[u8], loads: &[ProgramHeader], va: Option<u64>, sz: u64) -> Vec<ElfRela> {
-    let mut out = Vec::new();
-    let Some(va) = va else { return out };
-    let Some(off) = vaddr_to_offset(loads, va) else {
-        return out;
-    };
-    let count = (sz as usize) / 24;
-    out.reserve(count);
-    for i in 0..count {
-        let cur = off + i * 24;
-        if cur + 24 > bytes.len() {
-            break;
-        }
-        let r_offset = u64_le(bytes, cur);
-        let r_info = u64_le(bytes, cur + 8);
-        let r_addend = i64_le(bytes, cur + 16);
-        out.push(ElfRela {
-            offset: r_offset,
-            r_type: (r_info & 0xFFFF_FFFF) as u32,
-            sym_idx: (r_info >> 32) as usize,
-            addend: r_addend,
-        });
+fn parse_relocations(
+    bytes: &[u8],
+    loads: &[ProgramHeader],
+    abi: ArmAbi,
+    address: Option<u64>,
+    size: u64,
+    explicit_addend: bool,
+) -> Result<Vec<ElfRelocation>> {
+    if size == 0 {
+        return Ok(Vec::new());
     }
-    out
+    let begin = address
+        .and_then(|address| vaddr_to_offset(loads, address))
+        .context("Missing ELF relocation table")?;
+    let table = bytes[begin..]
+        .get(..usize::try_from(size)?)
+        .context("Truncated ELF relocation table")?;
+    let word = abi.word_size() as usize;
+    let entry_size = (2 + usize::from(explicit_addend)) * word;
+    ensure!(
+        table.len().is_multiple_of(entry_size),
+        "Invalid ELF relocation table size"
+    );
+    Ok(table
+        .chunks_exact(entry_size)
+        .map(|entry| {
+            let info = abi.read_word(entry, word);
+            let (r_type, sym_idx) = match abi {
+                ArmAbi::Arm32 => (info & 0xff, info >> 8),
+                ArmAbi::Arm64 => (info & 0xffff_ffff, info >> 32),
+            };
+            ElfRelocation {
+                offset: abi.read_word(entry, 0),
+                r_type: r_type as u32,
+                sym_idx: sym_idx as usize,
+                addend: explicit_addend.then(|| abi.read_word(entry, 2 * word)),
+            }
+        })
+        .collect())
 }
 
 /// Maps a parsed ELF into Unicorn memory at `load_base` (which is page-aligned),
@@ -424,57 +528,67 @@ where
     sym_by_addr.sort_by_key(|(a, _)| *a);
     sym_by_addr.dedup_by_key(|(a, _)| *a);
 
-    // Apply RELA & JMPREL relocations
-    for rela in parsed.relas.iter().chain(parsed.plt_relas.iter()) {
-        let target = bias.wrapping_add(rela.offset);
-        match rela.r_type {
-            R_AARCH64_NONE => {}
-            R_AARCH64_RELATIVE => {
-                let val = (bias as i64).wrapping_add(rela.addend) as u64;
-                uc.write_u64(target, val)?;
-            }
-            R_AARCH64_ABS64 | R_AARCH64_GLOB_DAT | R_AARCH64_JUMP_SLOT => {
-                let sym = parsed.syms.get(rela.sym_idx);
-                let sym_addr = if let Some(s) = sym {
-                    if s.shndx != SHN_UNDEF && s.value != 0 {
-                        // Prefer local definition unless overridden by global hook
-                        let overridden = resolve_sym(&s.name, true);
-                        if overridden != 0 {
-                            overridden
-                        } else {
-                            bias.wrapping_add(s.value)
+    use ArmAbi::{Arm32, Arm64};
+    for relocation in &parsed.relocations {
+        let target = bias.wrapping_add(relocation.offset);
+        let (base, in_place_addend) = match (parsed.abi, relocation.r_type) {
+            (Arm64, R_AARCH64_NONE) | (Arm32, R_ARM_NONE) => continue,
+            (Arm64, R_AARCH64_RELATIVE) | (Arm32, R_ARM_RELATIVE) => (bias, true),
+            (Arm64, R_AARCH64_ABS64 | R_AARCH64_GLOB_DAT | R_AARCH64_JUMP_SLOT)
+            | (Arm32, R_ARM_ABS32 | R_ARM_GLOB_DAT | R_ARM_JUMP_SLOT) => {
+                let symbol = parsed.syms.get(relocation.sym_idx);
+                let address = match symbol {
+                    Some(symbol) if symbol.shndx != SHN_UNDEF && symbol.value != 0 => {
+                        match resolve_sym(&symbol.name, true) {
+                            0 => bias.wrapping_add(symbol.value),
+                            address => address,
                         }
-                    } else if s.name.is_empty() {
-                        0
-                    } else {
-                        let is_weak = s.bind == STB_WEAK;
-                        resolve_sym(&s.name, is_weak)
                     }
-                } else {
-                    0
+                    Some(symbol) if !symbol.name.is_empty() => {
+                        resolve_sym(&symbol.name, symbol.bind == STB_WEAK)
+                    }
+                    _ => 0,
                 };
-                let val = (sym_addr as i64).wrapping_add(rela.addend) as u64;
-                uc.write_u64(target, val)?;
+                (
+                    address,
+                    !matches!(
+                        (parsed.abi, relocation.r_type),
+                        (Arm32, R_ARM_GLOB_DAT | R_ARM_JUMP_SLOT)
+                    ),
+                )
             }
-            other if debug => {
-                eprintln!(
-                    "[ELF] Unhandled relocation type {other} at {:#x} in {}",
-                    rela.offset,
-                    path.display()
-                );
+            (_, other) => {
+                if debug {
+                    eprintln!(
+                        "[ELF] Unhandled relocation type {other} at {:#x} in {}",
+                        relocation.offset,
+                        path.display()
+                    );
+                }
+                continue;
             }
-            _ => {}
-        }
+        };
+        let addend = match relocation.addend {
+            Some(addend) => addend,
+            None if in_place_addend => uc.read_word(target)?,
+            None => 0,
+        };
+        uc.write_word(target, base.wrapping_add(addend))?;
     }
 
     // Read relocated init_array pointers from mapped memory
     let mut init_array = Vec::new();
     if let Some(ia_va) = parsed.init_array_vaddr {
-        let count = (parsed.init_array_sz / 8) as usize;
+        let word = parsed.abi.word_size();
+        let count = parsed.init_array_sz / word;
         let ia_addr = bias.wrapping_add(ia_va);
         for i in 0..count {
-            let fn_ptr = uc.read_u64(ia_addr + (i as u64) * 8)?;
-            if fn_ptr != 0 && fn_ptr != u64::MAX {
+            let fn_ptr = uc.read_word(ia_addr + i * word)?;
+            let invalid_pointer = match parsed.abi {
+                Arm32 => u64::from(u32::MAX),
+                Arm64 => u64::MAX,
+            };
+            if fn_ptr != 0 && fn_ptr != invalid_pointer {
                 init_array.push(fn_ptr);
             }
         }
