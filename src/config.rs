@@ -37,7 +37,7 @@ fn default_http_workers() -> usize {
         .unwrap_or(16)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProtocolConfig {
     pub qua: String,
     pub version: String,
@@ -53,6 +53,32 @@ pub struct ProtocolConfig {
     /// Optional O3 command whitelist override for newer QQ versions
     #[serde(default)]
     pub cmd_whitelist: Vec<String>,
+    /// QQ protocol AppId (e.g. 16 for Android QQ, 1600001615/1600001604/1600001602 for PC QQNT)
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub app_id: u32,
+    /// Primary SubAppId extracted from APK `assets/appid.ini` or PC `package.json`
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub sub_id: u32,
+    /// Android Pad SubAppId extracted from APK `assets/appid.ini` when present
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub pad_sub_id: u32,
+    /// WtLogin SDK version extracted from APK DEX (e.g. "6.0.0.2591") or PC ("nt.wtlogin.0.0.1")
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sdk_ver: String,
+    /// Package build timestamp (Unix seconds) extracted from APK metadata when available
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub build_time: i64,
+    /// Build revision string extracted from APK `assets/revision.txt` when present
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub revision: String,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
 }
 
 fn default_package_name() -> String {

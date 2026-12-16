@@ -187,10 +187,127 @@ fn read_entry(
     }
 }
 
-fn read_manifest(archive: &mut ZipArchive<File>) -> Result<manifest::Manifest> {
+fn read_manifest(archive: &mut ZipArchive<File>) -> Result<(manifest::Manifest, i64)> {
+    let build_time = archive
+        .by_name("AndroidManifest.xml")
+        .ok()
+        .and_then(|e| e.last_modified())
+        .and_then(dos_datetime_to_unix)
+        .unwrap_or(0);
     let bytes = read_entry(archive, "AndroidManifest.xml", 8 * 1024 * 1024)?
         .context("APK has no AndroidManifest.xml")?;
-    manifest::read(&bytes)
+    Ok((manifest::read(&bytes)?, build_time))
+}
+
+fn dos_datetime_to_unix(dt: zip::DateTime) -> Option<i64> {
+    let year = i64::from(dt.year());
+    if year < 2015 {
+        // Ignore deterministic ZIP sentinel dates (e.g. 1980/1981).
+        return None;
+    }
+    let month = i64::from(dt.month());
+    let day = i64::from(dt.day());
+    // Howard Hinnant civil-from-days formula (UTC)
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400
+        + i64::from(dt.hour()) * 3_600
+        + i64::from(dt.minute()) * 60
+        + i64::from(dt.second());
+    Some(secs)
+}
+
+/// Extract (phone_sub_id, pad_sub_id) from `assets/appid.ini`, which contains concatenated JSON
+/// objects such as `{"appId":"537412625",...}{"appId":"537412636",...}`.
+fn read_app_sub_ids(archive: &mut ZipArchive<File>) -> Result<(u32, u32)> {
+    let Some(bytes) = read_entry(archive, "assets/appid.ini", 8192)? else {
+        return Ok((0, 0));
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut ids = Vec::new();
+    let mut rest = text.as_ref();
+    while let Some(pos) = rest.find("\"appId\"") {
+        rest = &rest[pos + 7..];
+        let Some(colon) = rest.find(':') else {
+            break;
+        };
+        rest = rest[colon + 1..].trim_start();
+        let digits: String = rest
+            .trim_start_matches('"')
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(id) = digits.parse::<u32>() {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    Ok((
+        ids.first().copied().unwrap_or(0),
+        ids.get(1).copied().unwrap_or(0),
+    ))
+}
+
+fn read_revision(archive: &mut ZipArchive<File>) -> Result<String> {
+    let Some(bytes) = read_entry(archive, "assets/revision.txt", 256)? else {
+        return Ok(String::new());
+    };
+    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
+}
+
+fn find_wtlogin_sdk_ver_in_bytes(bytes: &[u8]) -> Option<String> {
+    const PREFIX: &[u8] = b"6.0.0.";
+    let mut i = 0;
+    while i + 10 <= bytes.len() {
+        let Some(rel) = bytes[i..].windows(PREFIX.len()).position(|w| w == PREFIX) else {
+            break;
+        };
+        let pos = i + rel;
+        let tail = &bytes[pos + PREFIX.len()..];
+        if tail.len() >= 4
+            && tail[..4].iter().all(|b| b.is_ascii_digit())
+            && tail.get(4).is_none_or(|b| !b.is_ascii_digit())
+        {
+            if let Ok(s) = std::str::from_utf8(&bytes[pos..pos + 10]) {
+                return Some(s.to_owned());
+            }
+        }
+        i = pos + PREFIX.len();
+    }
+    None
+}
+
+fn read_wtlogin_sdk_ver(archive: &mut ZipArchive<File>) -> Result<String> {
+    let mut dex_files = Vec::new();
+    for name in archive.file_names() {
+        let name = name?;
+        let Some(index) = name
+            .strip_prefix("classes")
+            .and_then(|text| text.strip_suffix(".dex"))
+        else {
+            continue;
+        };
+        if let Ok(order) = if index.is_empty() {
+            Ok(1)
+        } else {
+            index.parse::<u32>()
+        } {
+            dex_files.push((order, name.into_owned()));
+        }
+    }
+    dex_files.sort_unstable();
+    for (_, name) in dex_files {
+        let bytes = read_entry(archive, &name, MAX_DEX_SIZE)?.context("Missing DEX entry")?;
+        if let Some(ver) = find_wtlogin_sdk_ver_in_bytes(&bytes) {
+            return Ok(ver);
+        }
+    }
+    Ok(String::new())
 }
 
 fn read_tables(archive: &mut ZipArchive<File>) -> Result<DtConfig> {
@@ -241,7 +358,7 @@ fn read_qua(
 }
 
 fn read_profile(archive: &mut ZipArchive<File>, certificate: &[u8]) -> Result<QqConfig> {
-    let manifest = read_manifest(archive)?;
+    let (manifest, build_time) = read_manifest(archive)?;
     let qua = read_qua(archive, &manifest)?.context("APK has no supported QQ QUA")?;
     let watch = manifest.package_name == WATCH_PACKAGE && qua.starts_with(WATCH_QUA_PREFIX);
     let (version, code) = if watch {
@@ -267,6 +384,9 @@ fn read_profile(archive: &mut ZipArchive<File>, certificate: &[u8]) -> Result<Qq
             .context("Missing QUA build code")?;
         (version.to_owned(), code.to_owned())
     };
+    let (sub_id, pad_sub_id) = read_app_sub_ids(archive).unwrap_or((0, 0));
+    let revision = read_revision(archive).unwrap_or_default();
+    let sdk_ver = read_wtlogin_sdk_ver(archive).unwrap_or_default();
     let mut device = DeviceConfig::default();
     if let Some(target_sdk) = manifest.target_sdk {
         device.target_sdk = target_sdk;
@@ -303,6 +423,12 @@ fn read_profile(archive: &mut ZipArchive<File>, certificate: &[u8]) -> Result<Qq
                     .map(|cmd| (*cmd).to_owned())
                     .collect()
             },
+            app_id: 16,
+            sub_id,
+            pad_sub_id,
+            sdk_ver,
+            build_time,
+            revision,
         },
         device,
         emulator: EmulatorConfig::default(),

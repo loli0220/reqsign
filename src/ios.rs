@@ -453,6 +453,8 @@ impl IosSessionManager {
             fe_version: "ios-fgesdk".to_string(),
             apk_signature_md5: String::new(),
             cmd_whitelist: Vec::new(),
+            app_id: 16,
+            ..ProtocolConfig::default()
         };
 
         let signer = IosSigner::load(&assets.binary_path, device_family, bundle, service.debug)?;

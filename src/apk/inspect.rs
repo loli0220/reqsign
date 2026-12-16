@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use zip::ZipArchive;
 
-use super::{read_entry, read_manifest, read_qua};
+use super::{read_app_sub_ids, read_entry, read_manifest, read_qua, read_wtlogin_sdk_ver};
 
 const MAX_METADATA_SIZE: u64 = 4 * 1024 * 1024;
 const MAX_MODULE_SIZE: u64 = 1024 * 1024 * 1024;
@@ -17,8 +17,10 @@ pub(crate) fn inspect(path: &Path) -> Result<Value> {
     let mut archive = ZipArchive::new(file)
         .with_context(|| format!("Read package archive {}", path.display()))?;
     if archive.index_for_name("AndroidManifest.xml").is_some() {
-        let manifest = read_manifest(&mut archive)?;
+        let (manifest, build_time) = read_manifest(&mut archive)?;
         let qua = read_qua(&mut archive, &manifest)?;
+        let (sub_id, pad_sub_id) = read_app_sub_ids(&mut archive).unwrap_or((0, 0));
+        let sdk_ver = read_wtlogin_sdk_ver(&mut archive).unwrap_or_default();
         let mut abis = BTreeSet::new();
         let mut fekit = Vec::new();
         for entry in archive.file_names() {
@@ -43,6 +45,10 @@ pub(crate) fn inspect(path: &Path) -> Result<Value> {
             "version_code": manifest.version_code,
             "target_sdk": manifest.target_sdk,
             "qua": qua,
+            "sub_id": sub_id,
+            "pad_sub_id": pad_sub_id,
+            "sdk_ver": sdk_ver,
+            "build_time": build_time,
             "abis": abis,
             "fekit_libraries": fekit,
         }));

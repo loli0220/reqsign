@@ -582,8 +582,10 @@ fn dispatch_backend(
     backend: &dyn SignBackend,
 ) -> (u16, Vec<u8>) {
     backend.inc_requests();
-    if let Some(reply) = backend.route_native_qsign(method, path, params) {
-        return reply;
+    if path != "/profile" {
+        if let Some(reply) = backend.route_native_qsign(method, path, params) {
+            return reply;
+        }
     }
     route_backend(method, path, params, backend)
 }
@@ -667,6 +669,7 @@ fn route_backend(
         ("GET" | "POST", "/lite_sign") => handle_lite_sign(params, backend),
         ("GET" | "POST", "/attach") => handle_attach(params, backend),
         ("GET" | "POST", "/get_tlv553") => handle_tlv553(params, backend),
+        ("GET" | "POST", "/profile") => handle_profile(params, backend),
         _ => (
             404,
             serde_json::to_vec(&ApiResult {
@@ -1178,6 +1181,179 @@ fn handle_tlv553(params: &HashMap<String, String>, backend: &dyn SignBackend) ->
     }
 }
 
+fn handle_profile(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (u16, Vec<u8>) {
+    use crate::backend::Platform;
+
+    let meta = backend.meta();
+    let proto = &meta.protocol;
+    let is_pad_sub = params
+        .get("sub_type")
+        .or_else(|| params.get("device_type"))
+        .is_some_and(|v| v.eq_ignore_ascii_case("pad"));
+
+    let mut device = backend.device_profile();
+    if let Some(obj) = device.as_object_mut() {
+        match meta.platform {
+            Platform::Android => {
+                obj.entry("os")
+                    .or_insert_with(|| Value::String(if is_pad_sub { "ANDROID" } else { "Android" }.into()));
+                obj.entry("vendor_os")
+                    .or_insert_with(|| Value::String("android".into()));
+                obj.entry("kernel").or_insert_with(|| Value::String(String::new()));
+            }
+            _ => {}
+        }
+        // If caller passes `uin`, derive deterministic `guid` (and Android `android_id`/`qimei36`)
+        // so clients can bootstrap a complete device identity immediately.
+        if let Some(uin_str) = params.get("uin").filter(|s| !s.is_empty()) {
+            if let Ok(uin) = uin_str.parse::<i64>() {
+                let seed = format!("reqsign:{}:{}:{uin}", meta.platform.slug(), meta.name);
+                let h1 = hex::md5_bytes(seed.as_bytes());
+                let h2 = hex::md5_bytes(format!("{seed}:qimei").as_bytes());
+                let guid = hex::encode_lower(&h1);
+                let android_id = hex::encode_lower(&h1[..8]);
+                let qimei36 = format!("{}{}", hex::encode_lower(&h2), &guid[..4]);
+                obj.entry("guid").or_insert_with(|| Value::String(guid));
+                if meta.platform == Platform::Android {
+                    obj.entry("android_id")
+                        .or_insert_with(|| Value::String(android_id));
+                    obj.entry("qimei36")
+                        .or_insert_with(|| Value::String(qimei36));
+                }
+            }
+        }
+    }
+
+    let (
+        app_id,
+        sub_id,
+        current_version,
+        pt_version,
+        sso_version,
+        sdk_ver,
+        app_client_version,
+        misc_bitmap,
+        main_sig_map,
+        sub_sig_map,
+        nt_login_type,
+    ) = match meta.platform {
+        Platform::Android => {
+            let sub_id = if is_pad_sub && proto.pad_sub_id != 0 {
+                proto.pad_sub_id
+            } else {
+                proto.sub_id
+            };
+            let current_version = if proto.revision.is_empty() {
+                proto.version.clone()
+            } else {
+                proto.revision.clone()
+            };
+            let sdk_ver = if proto.sdk_ver.is_empty() {
+                "6.0.0.2589".to_string()
+            } else {
+                proto.sdk_ver.clone()
+            };
+            (
+                if proto.app_id != 0 { proto.app_id } else { 16 },
+                sub_id,
+                current_version,
+                proto.version.clone(),
+                22u32,
+                sdk_ver,
+                0u32,
+                150_470_524u64,
+                16_724_722u64,
+                66_560u64,
+                0u32,
+            )
+        }
+        Platform::Linux | Platform::Windows | Platform::Mac => {
+            let (default_app_id, nt_login_type) = match meta.platform {
+                Platform::Linux => (1_600_001_615u32, 1u32),
+                Platform::Windows => (1_600_001_604u32, 5u32),
+                Platform::Mac => (1_600_001_602u32, 5u32),
+                _ => unreachable!(),
+            };
+            let sdk_ver = if proto.sdk_ver.is_empty() {
+                "nt.wtlogin.0.0.1".to_string()
+            } else {
+                proto.sdk_ver.clone()
+            };
+            (
+                if proto.app_id != 0 {
+                    proto.app_id
+                } else {
+                    default_app_id
+                },
+                proto.sub_id,
+                meta.display_version(),
+                "2.0.0".to_string(),
+                23u32,
+                sdk_ver,
+                proto.code.parse::<u32>().unwrap_or(0),
+                32_764u64,
+                169_742_560u64,
+                0u64,
+                nt_login_type,
+            )
+        }
+        Platform::IPhone | Platform::IPad => (
+            if proto.app_id != 0 { proto.app_id } else { 16 },
+            proto.sub_id,
+            meta.display_version(),
+            proto.version.clone(),
+            22u32,
+            proto.sdk_ver.clone(),
+            0u32,
+            0u64,
+            0u64,
+            0u64,
+            0u32,
+        ),
+    };
+
+    let apk_signature_md5_bytes: Vec<u8> = hex::decode(&proto.apk_signature_md5).unwrap_or_default();
+
+    ok_json(
+        "success",
+        json!({
+            "instance": {
+                "name": meta.name,
+                "path": format!("/instances/{}/", meta.name),
+                "platform": meta.platform.as_str(),
+                "mode": meta.mode,
+                "engine": meta.engine,
+                "capabilities": meta.capabilities,
+            },
+            "protocol": {
+                "qua": proto.qua,
+                "version": proto.version,
+                "current_version": current_version,
+                "pt_version": pt_version,
+                "code": proto.code,
+                "app_client_version": app_client_version,
+                "package_name": proto.package_name,
+                "fe_version": proto.fe_version,
+                "apk_signature_md5": proto.apk_signature_md5,
+                "apk_signature_md5_bytes": apk_signature_md5_bytes,
+                "app_id": app_id,
+                "sub_id": sub_id,
+                "pad_sub_id": proto.pad_sub_id,
+                "sso_version": sso_version,
+                "sdk_ver": sdk_ver,
+                "build_time": proto.build_time,
+                "revision": proto.revision,
+                "misc_bitmap": misc_bitmap,
+                "main_sig_map": main_sig_map,
+                "sub_sig_map": sub_sig_map,
+                "nt_login_type": nt_login_type,
+                "cmd_whitelist": proto.cmd_whitelist,
+            },
+            "device": device,
+        }),
+    )
+}
+
 pub fn read_self_rss_kb() -> u64 {
     if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
         for line in text.lines() {
@@ -1385,5 +1561,157 @@ mod tests {
         assert_eq!(s1, s2);
         assert!(s1.windows(b"6.0.0.2589".len()).any(|w| w == b"6.0.0.2589"));
         assert!(!s1.windows(b"9.3.90".len()).any(|w| w == b"9.3.90"));
+    }
+
+    #[test]
+    fn profile_endpoint_routes_by_platform_version_and_formats_presets() {
+        use crate::backend::{
+            BackendCapabilities, BackendError, BackendMeta, BackendStats, Platform, SignInput,
+            SignOutput,
+        };
+        use crate::config::{DeviceConfig, ProtocolConfig};
+
+        struct FakeProfileBackend {
+            meta: BackendMeta,
+            device: Value,
+        }
+        impl SignBackend for FakeProfileBackend {
+            fn meta(&self) -> &BackendMeta {
+                &self.meta
+            }
+            fn device_profile(&self) -> Value {
+                self.device.clone()
+            }
+            fn stats(&self) -> BackendStats {
+                BackendStats::default()
+            }
+            fn inc_requests(&self) {}
+            fn sign(&self, _: &SignInput) -> std::result::Result<SignOutput, BackendError> {
+                Err(BackendError::Unsupported("sign"))
+            }
+        }
+
+        let mut reg = BackendRegistry::new();
+        reg.register(Arc::new(FakeProfileBackend {
+            meta: BackendMeta {
+                name: "android-9.5.0".into(),
+                platform: Platform::Android,
+                mode: "native",
+                engine: "reqsign-rust-native-arm64",
+                source: "QQ-9.5.0.apk".into(),
+                protocol: ProtocolConfig {
+                    qua: "V1_AND_SQ_9.5.0_17388_HDBM_T".into(),
+                    version: "9.5.0".into(),
+                    code: "17388".into(),
+                    package_name: "com.tencent.mobileqq".into(),
+                    fe_version: "6.100.248".into(),
+                    apk_signature_md5: "A6B745BF24A2C277527716F6F36EB68D".into(),
+                    cmd_whitelist: vec!["wtlogin.login".into()],
+                    app_id: 16,
+                    sub_id: 537_412_625,
+                    pad_sub_id: 537_412_636,
+                    sdk_ver: "6.0.0.2591".into(),
+                    build_time: 1_797_297_446,
+                    revision: "9.5.0.cd3fdcbd".into(),
+                },
+                capabilities: BackendCapabilities::android(),
+            },
+            device: serde_json::to_value(DeviceConfig::default()).unwrap(),
+        }))
+        .unwrap();
+        reg.register(Arc::new(FakeProfileBackend {
+            meta: BackendMeta {
+                name: "mac-55173".into(),
+                platform: Platform::Mac,
+                mode: "local",
+                engine: "reqsign-rust-pc-mac-arm64",
+                source: "wrapper.node".into(),
+                protocol: ProtocolConfig {
+                    qua: "V1_MAC_NQ_7.0.5_55173_GW_B".into(),
+                    version: "7.0.5".into(),
+                    code: "55173".into(),
+                    package_name: "com.tencent.qq".into(),
+                    fe_version: "pc-wrapper".into(),
+                    apk_signature_md5: String::new(),
+                    cmd_whitelist: Vec::new(),
+                    app_id: 1_600_001_602,
+                    sub_id: 537_382_742,
+                    sdk_ver: "nt.wtlogin.0.0.1".into(),
+                    ..ProtocolConfig::default()
+                },
+                capabilities: BackendCapabilities::pc_only(),
+            },
+            device: json!({"os": "Mac", "kernel": "Darwin", "vendor_os": "macos"}),
+        }))
+        .unwrap();
+
+        // 1) Android profile with deterministic UIN device fields + all canonical protocol fields
+        let req = make_req(
+            "GET",
+            "/profile?platform=android&version=9.5.0&uin=10001",
+            &[],
+            b"",
+        );
+        let (st, body) = route_request(&req, &reg, "");
+        assert_eq!(st, 200);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["code"], 0);
+        assert_eq!(parsed["data"]["protocol"]["app_id"], 16);
+        assert_eq!(parsed["data"]["protocol"]["sub_id"], 537_412_625);
+        assert_eq!(parsed["data"]["protocol"]["pad_sub_id"], 537_412_636);
+        assert_eq!(parsed["data"]["protocol"]["sdk_ver"], "6.0.0.2591");
+        assert_eq!(parsed["data"]["protocol"]["sso_version"], 22);
+        assert_eq!(parsed["data"]["protocol"]["main_sig_map"], 16_724_722);
+        assert_eq!(parsed["data"]["protocol"]["sub_sig_map"], 66_560);
+        assert_eq!(parsed["data"]["protocol"]["misc_bitmap"], 150_470_524);
+        assert_eq!(
+            parsed["data"]["protocol"]["apk_signature_md5_bytes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            16
+        );
+        assert_eq!(parsed["data"]["device"]["os"], "Android");
+        assert_eq!(parsed["data"]["device"]["guid"].as_str().unwrap().len(), 32);
+        assert_eq!(
+            parsed["data"]["device"]["android_id"].as_str().unwrap().len(),
+            16
+        );
+
+        // 2) Android Pad sub_type switches sub_id and os directly in the unified payload
+        let req_pad = make_req(
+            "GET",
+            "/profile?platform=android&version=9.5.0&sub_type=pad",
+            &[],
+            b"",
+        );
+        let (st, body) = route_request(&req_pad, &reg, "");
+        assert_eq!(st, 200);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["data"]["device"]["os"], "ANDROID");
+        assert_eq!(parsed["data"]["protocol"]["sub_id"], 537_412_636);
+
+        // 3) Mac profile queried by build code (version=55173)
+        let req_mac = make_req(
+            "POST",
+            "/profile",
+            &[("Content-Type", "application/json")],
+            br#"{"platform":"mac","version":"55173"}"#,
+        );
+        let (st, body) = route_request(&req_mac, &reg, "");
+        assert_eq!(st, 200);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["data"]["device"]["os"], "Mac");
+        assert_eq!(parsed["data"]["protocol"]["app_id"], 1_600_001_602);
+        assert_eq!(parsed["data"]["protocol"]["sub_id"], 537_382_742);
+        assert_eq!(parsed["data"]["protocol"]["app_client_version"], 55173);
+        assert_eq!(parsed["data"]["protocol"]["nt_login_type"], 5);
+        assert_eq!(parsed["data"]["protocol"]["sso_version"], 23);
+
+        // 4) Non-matching platform returns error cleanly
+        let req_miss = make_req("GET", "/profile?platform=windows&version=9.9.35", &[], b"");
+        let (_, body) = route_request(&req_miss, &reg, "");
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_ne!(parsed["code"], 0);
     }
 }

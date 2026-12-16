@@ -40,6 +40,46 @@ fn pc_package_name(p: Platform) -> &'static str {
     }
 }
 
+fn pc_app_id(p: Platform) -> u32 {
+    match p {
+        Platform::Linux => 1_600_001_615,
+        Platform::Windows => 1_600_001_604,
+        Platform::Mac => 1_600_001_602,
+        _ => 0,
+    }
+}
+
+/// Detect `sub_id` (`SubAppId`) from sibling `package.json` `appid.{linux,win32,darwin}` if present.
+fn detect_pc_sub_id_near_wrapper(wrapper_path: &Path, platform: Platform) -> u32 {
+    let key = match platform {
+        Platform::Linux => "linux",
+        Platform::Windows => "win32",
+        Platform::Mac => "darwin",
+        _ => return 0,
+    };
+    let mut dir = wrapper_path.parent();
+    for _ in 0..3 {
+        let Some(d) = dir else {
+            break;
+        };
+        let pkg = d.join("package.json");
+        if let Ok(raw) = std::fs::read_to_string(&pkg) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(sub) = val.get("appid").and_then(|m| m.get(key)) {
+                    if let Some(id) = sub.as_u64() {
+                        return id as u32;
+                    }
+                    if let Some(id) = sub.as_str().and_then(|s| s.parse::<u32>().ok()) {
+                        return id;
+                    }
+                }
+            }
+        }
+        dir = d.parent();
+    }
+    0
+}
+
 /// Standardized local desktop QQNT signing backend (Linux x86_64 ELF, Windows x86_64 PE, macOS ARM64 Mach-O).
 pub struct LocalPcBackend {
     meta: BackendMeta,
@@ -92,6 +132,7 @@ impl LocalPcBackend {
         };
         let instance_name = name.filter(|s| !s.is_empty()).unwrap_or(default_name);
 
+        let sub_id = detect_pc_sub_id_near_wrapper(wrapper_path, platform);
         let protocol = ProtocolConfig {
             qua: qua.clone(),
             version: release.to_string(),
@@ -100,6 +141,10 @@ impl LocalPcBackend {
             fe_version: "pc-wrapper".to_string(),
             apk_signature_md5: String::new(),
             cmd_whitelist: Vec::new(),
+            app_id: pc_app_id(platform),
+            sub_id,
+            sdk_ver: "nt.wtlogin.0.0.1".to_string(),
+            ..ProtocolConfig::default()
         };
         let meta = BackendMeta {
             name: instance_name,

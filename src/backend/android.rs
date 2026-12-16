@@ -90,6 +90,10 @@ impl SignBackend for AndroidBackend {
         &self.meta
     }
 
+    fn device_profile(&self) -> serde_json::Value {
+        serde_json::to_value(&self.manager.config.qq.device).unwrap_or(serde_json::Value::Null)
+    }
+
     fn stats(&self) -> BackendStats {
         BackendStats {
             uptime_secs: self.manager.start_time.elapsed().as_secs(),

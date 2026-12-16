@@ -311,6 +311,35 @@ impl std::error::Error for BackendError {}
 /// Unified interface implemented by every signing backend (Android, iOS, PC, Remote Proxy).
 pub trait SignBackend: Send + Sync {
     fn meta(&self) -> &BackendMeta;
+
+    /// Device fingerprint / OS environment profile matching this backend's signing runtime.
+    fn device_profile(&self) -> serde_json::Value {
+        match self.meta().platform {
+            Platform::Linux => serde_json::json!({
+                "os": "Linux",
+                "kernel": "Linux",
+                "vendor_os": "linux",
+                "arch": "x86_64",
+            }),
+            Platform::Windows => serde_json::json!({
+                "os": "Windows",
+                "kernel": "Windows_NT",
+                "vendor_os": "win32",
+                "arch": "x86_64",
+            }),
+            Platform::Mac => serde_json::json!({
+                "os": "Mac",
+                "kernel": "Darwin",
+                "vendor_os": "macos",
+                "arch": "arm64",
+            }),
+            other => serde_json::json!({
+                "os": other.as_str(),
+                "vendor_os": other.slug(),
+            }),
+        }
+    }
+
     fn stats(&self) -> BackendStats;
     fn inc_requests(&self);
 
@@ -621,7 +650,9 @@ impl BackendRegistry {
         let Some(first) = self.backends.first() else {
             return Err("No QQ instances configured.");
         };
-        if self.backends.len() == 1 || matches!(path, "/" | "/health" | "/ping" | "/ver") {
+        if matches!(path, "/" | "/health" | "/ping" | "/ver")
+            || (self.backends.len() == 1 && path != "/profile")
+        {
             return Ok(first);
         }
 
@@ -632,7 +663,10 @@ impl BackendRegistry {
                 .filter(|value| !value.is_empty())
         };
 
-        let platform_hint = match field("platform").or_else(|| field("os")) {
+        let platform_hint = match field("platform")
+            .or_else(|| field("os"))
+            .or_else(|| (path == "/profile").then(|| field("device")).flatten())
+        {
             Some(raw) => Some(Platform::parse(raw).ok_or("Unknown platform selector.")?),
             None => None,
         };
@@ -649,7 +683,7 @@ impl BackendRegistry {
                 };
                 (None, version_hint, None)
             }
-            "/register" | "/sign" | "/get_tlv553" => {
+            "/register" | "/sign" | "/get_tlv553" | "/profile" => {
                 (field("ver"), field("version"), field("code"))
             }
             _ => (field("ver"), None, None),
@@ -665,11 +699,13 @@ impl BackendRegistry {
             let mut matches = self.backends.iter().filter(|backend| {
                 let meta = backend.meta();
                 let proto = &meta.protocol;
+                let matches_ver = |v: &str| {
+                    proto.version == v || proto.code == v || meta.display_version() == v
+                };
                 platform_hint.is_none_or(|p| meta.platform == p)
                     && qua_hint.is_none_or(|q| proto.qua == q)
-                    && ver_hint.is_none_or(|v| proto.version == v || meta.display_version() == v)
-                    && version_hint
-                        .is_none_or(|v| proto.version == v || meta.display_version() == v)
+                    && ver_hint.is_none_or(matches_ver)
+                    && version_hint.is_none_or(matches_ver)
                     && code_hint.is_none_or(|c| proto.code == c)
             });
             let found = matches
@@ -727,6 +763,7 @@ mod tests {
                         fe_version: "test".into(),
                         apk_signature_md5: String::new(),
                         cmd_whitelist: Vec::new(),
+                        ..ProtocolConfig::default()
                     },
                     capabilities: BackendCapabilities::pc_only(),
                 },

@@ -134,6 +134,7 @@ Protect all signing endpoints using constant-time key verification (keys must be
 | `/` | `GET` | Server info, protocol metadata, active sessions, and memory usage |
 | `/health`, `/ping` | `GET` | Health probes (no authentication required) |
 | `/instances` | `GET` | List all loaded instances (`platform`, `mode`, `engine`, `capabilities`, `protocol`) |
+| `/profile` | `GET`, `POST` | Return the full protocol and device configuration for a matched instance by `platform`, `version`/`code`, or `qua` (optional `sub_type=phone\|pad`, `uin`) |
 | `/ver` | `GET` | Loaded QQ versions grouped by package name |
 | `/api/sign/sec-sign` | `POST` (JSON) | Unified Lagrange V2 signing routed by `qua` across PC, iOS, and Android |
 | `/api/sign/backends` | `GET` | List all backends available for Lagrange V2 signing |

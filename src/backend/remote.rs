@@ -180,6 +180,7 @@ impl RemoteProxyBackend {
             fe_version: "remote-proxy".to_string(),
             apk_signature_md5: String::new(),
             cmd_whitelist: Vec::new(),
+            ..ProtocolConfig::default()
         };
         let meta = BackendMeta {
             name: instance_name,
