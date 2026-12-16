@@ -13,6 +13,8 @@ pub enum PcPlatform {
     Linux,
     Windows,
     Mac,
+    IPhone,
+    IPad,
 }
 
 impl PcPlatform {
@@ -21,6 +23,8 @@ impl PcPlatform {
             Self::Linux => "Linux",
             Self::Windows => "Windows",
             Self::Mac => "Mac",
+            Self::IPhone => "iPhone",
+            Self::IPad => "iPad",
         }
     }
 
@@ -29,23 +33,43 @@ impl PcPlatform {
             Self::Linux => "V1_LNX_NQ_",
             Self::Windows => "V1_WIN_NQ_",
             Self::Mac => "V1_MAC_NQ_",
+            Self::IPhone => "V1_IPH_SQ_",
+            Self::IPad => "V1_IPD_SQ_",
         }
     }
 
     pub fn parse_qua(qua: &str) -> Option<(Self, &str)> {
-        let (platform, version) = qua.strip_prefix("V1_")?.split_once("_NQ_")?;
-        let platform = match platform {
-            "LNX" => Self::Linux,
-            "WIN" => Self::Windows,
-            "MAC" => Self::Mac,
-            _ => return None,
-        };
-        let version = version.strip_suffix("_GW_B")?;
-        let (release, build) = version.rsplit_once('_')?;
-        if release.is_empty() || build.is_empty() || !build.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
+        let rest = qua.strip_prefix("V1_")?;
+        if let Some((platform, version)) = rest.split_once("_NQ_") {
+            let platform = match platform {
+                "LNX" => Self::Linux,
+                "WIN" => Self::Windows,
+                "MAC" => Self::Mac,
+                _ => return None,
+            };
+            let version = version.strip_suffix("_GW_B")?;
+            let (release, build) = version.rsplit_once('_')?;
+            if release.is_empty() || build.is_empty() || !build.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            return Some((platform, version));
         }
-        Some((platform, version))
+        if let Some((platform, version)) = rest.split_once("_SQ_") {
+            let platform = match platform {
+                "IPH" => Self::IPhone,
+                "IPD" => Self::IPad,
+                _ => return None,
+            };
+            let version = version
+                .strip_suffix("_APP_A")
+                .or_else(|| version.strip_suffix("_APP_B"))
+                .unwrap_or(version);
+            if version.is_empty() {
+                return None;
+            }
+            return Some((platform, version));
+        }
+        None
     }
 
     pub fn matches_label(self, label: &str) -> bool {
@@ -53,6 +77,8 @@ impl PcPlatform {
             Self::Linux => &["Linux", "LNX"],
             Self::Windows => &["Windows", "Win", "Win32", "Win64"],
             Self::Mac => &["Mac", "macOS", "Darwin"],
+            Self::IPhone => &["iPhone", "iOS", "IPH"],
+            Self::IPad => &["iPad", "iPadOS", "IPD"],
         };
         names.iter().any(|name| label.eq_ignore_ascii_case(name))
     }
@@ -139,6 +165,9 @@ impl LocalPcSigner {
                 wrapper_path,
                 debug,
             )?)),
+            PcPlatform::IPhone | PcPlatform::IPad => {
+                bail!("Use IosSigner for iOS IPA/Mach-O binaries")
+            }
         }
     }
 

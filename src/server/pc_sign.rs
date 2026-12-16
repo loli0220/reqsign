@@ -3,12 +3,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ureq::http::{HeaderValue, Uri};
 
-use crate::config::{PcSignApi, PcSignConfig, read_secret_env, validate_secret_token};
+use crate::config::{PcSignApi, PcSignConfig, ServiceConfig, read_secret_env, validate_secret_token};
 use crate::crypto::hex;
+use crate::ios::{IosAssets, IosSessionManager};
+use crate::pc::macho_arm64::IosDeviceFamily;
 use crate::pc::{LocalPcSigner, PcPlatform, detect_qua_near_wrapper};
 
 const RESPONSE_LIMIT: u64 = 64 * 1024;
@@ -110,6 +113,12 @@ enum Backend {
         wrapper_path: String,
         signer: Mutex<LocalPcSigner>,
     },
+    LocalIos {
+        platform: PcPlatform,
+        version: String,
+        ipa_path: String,
+        manager: Arc<IosSessionManager>,
+    },
     Remote {
         url: Uri,
         authorization: Option<HeaderValue>,
@@ -127,11 +136,13 @@ pub(super) struct PcSign {
 impl PcSign {
     pub(super) fn new(
         config: PcSignConfig,
-        blacklist: HashSet<i64>,
+        service: &ServiceConfig,
+        shared_ios: &HashMap<String, (String, Arc<IosSessionManager>)>,
         fallback_key: Option<&str>,
-        debug: bool,
     ) -> Result<Self> {
-        if config.backends.is_empty() {
+        let blacklist = service.blacklist_set();
+        let debug = service.debug;
+        if config.backends.is_empty() && shared_ios.is_empty() {
             bail!("pc_sign requires at least one backend");
         }
         if config.key_env.is_some() && config.key.is_some() {
@@ -149,9 +160,30 @@ impl PcSign {
         };
 
         let mut backends = HashMap::new();
+        let mut ipa_cache: HashMap<PathBuf, IosAssets> = HashMap::new();
+
+        for (qua, (ipa_path, manager)) in shared_ios {
+            let platform = match manager.device_family {
+                IosDeviceFamily::IPhone => PcPlatform::IPhone,
+                IosDeviceFamily::IPad => PcPlatform::IPad,
+            };
+            backends.insert(
+                qua.clone(),
+                Backend::LocalIos {
+                    platform,
+                    version: format!("{}-{}", manager.protocol.version, manager.protocol.code),
+                    ipa_path: ipa_path.clone(),
+                    manager: Arc::clone(manager),
+                },
+            );
+        }
+
         for backend in config.backends {
-            if backend.wrapper.is_some() == backend.url.is_some() {
-                bail!("Each pc_sign.backends entry requires exactly one of `wrapper` or `url`");
+            let source_count = usize::from(backend.wrapper.is_some())
+                + usize::from(backend.ipa.is_some())
+                + usize::from(backend.url.is_some());
+            if source_count != 1 {
+                bail!("Each pc_sign.backends entry requires exactly one of `wrapper`, `ipa`, or `url`");
             }
 
             if let Some(wrapper_path) = backend.wrapper {
@@ -197,6 +229,58 @@ impl PcSign {
                         version: version_dash,
                         wrapper_path: wrapper_path.display().to_string(),
                         signer: Mutex::new(signer),
+                    },
+                );
+            } else if let Some(ipa_path) = backend.ipa {
+                if backend.token_env.is_some() {
+                    bail!("Local iOS ipa backend does not accept `token_env`");
+                }
+                let family = if let Some(dev) = backend.device.as_deref() {
+                    IosDeviceFamily::parse(dev).with_context(|| {
+                        format!("Invalid iOS device {dev:?} (expected `iphone` or `ipad`)")
+                    })?
+                } else if let Some(q) = backend.qua.as_deref() {
+                    match PcPlatform::parse_qua(q) {
+                        Some((PcPlatform::IPad, _)) => IosDeviceFamily::IPad,
+                        _ => IosDeviceFamily::IPhone,
+                    }
+                } else {
+                    IosDeviceFamily::IPhone
+                };
+                let platform = match family {
+                    IosDeviceFamily::IPhone => PcPlatform::IPhone,
+                    IosDeviceFamily::IPad => PcPlatform::IPad,
+                };
+                let cache_key = ipa_path.canonicalize().unwrap_or_else(|_| ipa_path.clone());
+                let assets = if let Some(cached) = ipa_cache.get(&cache_key) {
+                    cached.share()
+                } else {
+                    let loaded = IosAssets::load(&ipa_path)
+                        .with_context(|| format!("Load iOS IPA {}", ipa_path.display()))?;
+                    let shared = loaded.share();
+                    ipa_cache.insert(cache_key, loaded);
+                    shared
+                };
+                let qua = backend
+                    .qua
+                    .unwrap_or_else(|| assets.default_qua(family));
+                if backends.contains_key(&qua) {
+                    bail!("Duplicate pc_sign backend for {qua:?}");
+                }
+                let manager = IosSessionManager::new(service.clone(), assets, family, Some(qua.clone()))?;
+                let version = format!("{}-{}", manager.protocol.version, manager.protocol.code);
+                println!(
+                    "iOS local signer: {qua} (platform={}, version={version}, source={})",
+                    platform.as_str(),
+                    ipa_path.display()
+                );
+                backends.insert(
+                    qua,
+                    Backend::LocalIos {
+                        platform,
+                        version,
+                        ipa_path: ipa_path.display().to_string(),
+                        manager,
                     },
                 );
             } else {
@@ -277,6 +361,18 @@ impl PcSign {
                     "version": version,
                     "wrapper": wrapper_path,
                 }),
+                Backend::LocalIos {
+                    platform,
+                    version,
+                    ipa_path,
+                    ..
+                } => json!({
+                    "qua": qua,
+                    "mode": "local_ios",
+                    "platform": platform.as_str(),
+                    "version": version,
+                    "ipa": ipa_path,
+                }),
                 Backend::Remote { url, .. } => json!({
                     "qua": qua,
                     "mode": "remote",
@@ -356,6 +452,49 @@ impl PcSign {
                     Err(err) => {
                         eprintln!("[pc_sign] local sign failed for {}: {err:#}", request.qua);
                         error(500, "Local PC signing failed")
+                    }
+                }
+            }
+            Backend::LocalIos {
+                platform,
+                version,
+                manager,
+                ..
+            } => {
+                let Ok(body_bytes) = hex::decode(&request.body) else {
+                    return error(400, "Invalid hexadecimal body");
+                };
+                match manager.sign(
+                    request.uin,
+                    &request.command,
+                    &body_bytes,
+                    request.seq as i32,
+                    &request.guid,
+                    "",
+                    Some(&request.qua),
+                ) {
+                    Ok(out) => {
+                        let value = SignValue {
+                            sec_sign: hex::encode_lower(&out.sign),
+                            sec_token: hex::encode_lower(&out.token),
+                            sec_extra: hex::encode_lower(&out.extra),
+                        };
+                        (
+                            200,
+                            serde_json::to_vec(&json!({
+                                "code": 0,
+                                "message": "",
+                                "platform": platform.as_str(),
+                                "version": version,
+                                "qua": request.qua,
+                                "value": value,
+                            }))
+                            .unwrap_or_default(),
+                        )
+                    }
+                    Err(err) => {
+                        eprintln!("[pc_sign] local iOS sign failed for {}: {err:#}", request.qua);
+                        error(500, "Local iOS signing failed")
                     }
                 }
             }
@@ -557,6 +696,8 @@ mod tests {
             backends: vec![crate::config::PcSignBackendConfig {
                 qua: Some("V1_LNX_NQ_3.2.33_52892_GW_B".into()),
                 wrapper: None,
+                ipa: None,
+                device: None,
                 url: Some("http://127.0.0.1:19999/api/sign/sec-sign".into()),
                 token_env: None,
                 api: PcSignApi::LagrangeV2,
@@ -566,7 +707,9 @@ mod tests {
 
     #[test]
     fn pc_sign_inherits_fallback_key_and_supports_override() {
-        let inherited = PcSign::new(remote_pc_config(None), HashSet::new(), Some("global-key"), false)
+        let svc = ServiceConfig::default();
+        let empty_ios = HashMap::new();
+        let inherited = PcSign::new(remote_pc_config(None), &svc, &empty_ios, Some("global-key"))
             .unwrap();
         assert!(inherited.has_key());
         assert_eq!(inherited.list_backends(None, None).0, 401);
@@ -589,9 +732,9 @@ mod tests {
 
         let overridden = PcSign::new(
             remote_pc_config(Some("pc-only-key")),
-            HashSet::new(),
+            &svc,
+            &empty_ios,
             Some("global-key"),
-            false,
         )
         .unwrap();
         assert!(overridden.has_key());
@@ -605,7 +748,7 @@ mod tests {
         );
         assert_eq!(overridden.list_backends(None, Some("pc-only-key")).0, 200);
 
-        let open = PcSign::new(remote_pc_config(None), HashSet::new(), None, false).unwrap();
+        let open = PcSign::new(remote_pc_config(None), &svc, &empty_ios, None).unwrap();
         assert!(!open.has_key());
         assert_eq!(open.list_backends(None, None).0, 200);
     }

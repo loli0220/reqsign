@@ -339,12 +339,16 @@ pub(crate) struct PcSignConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PcSignBackendConfig {
-    /// Full PC QUA (e.g. "V1_MAC_NQ_7.0.1_52892_GW_B"). Optional when `wrapper` has sibling
-    /// `package.json` or `major.node`.
+    /// Full QUA (e.g. "V1_MAC_NQ_7.0.1_52892_GW_B" or "V1_IPH_SQ_9.3.95_1_APP_A").
+    /// Optional when `wrapper` has sibling metadata or when `ipa` is used.
     pub qua: Option<String>,
     /// Local QQNT `wrapper.node` path (Linux ELF x86_64, Windows PE x86_64, or macOS Mach-O ARM64).
     pub wrapper: Option<PathBuf>,
-    /// Optional external signing service URL (mutually exclusive with `wrapper`).
+    /// Local iOS QQ `.ipa` archive, extracted directory, or `QQ` arm64 Mach-O binary.
+    pub ipa: Option<PathBuf>,
+    /// Optional iOS device family (`"iphone"` or `"ipad"`) when using `ipa`.
+    pub device: Option<String>,
+    /// Optional external signing service URL (mutually exclusive with `wrapper` and `ipa`).
     pub url: Option<String>,
     pub token_env: Option<String>,
     #[serde(default)]
@@ -365,6 +369,12 @@ pub(crate) struct InstanceConfig {
     pub name: String,
     pub apk: Option<PathBuf>,
     pub base_path: Option<PathBuf>,
+    /// Local iOS QQ `.ipa` archive, extracted directory, or `QQ` arm64 Mach-O binary.
+    pub ipa: Option<PathBuf>,
+    /// iOS device family when using `ipa` (`"iphone"` or `"ipad"`, default: `"iphone"`).
+    pub device: Option<String>,
+    /// Optional QUA override for iOS instances.
+    pub qua: Option<String>,
     pub qq_config: Option<PathBuf>,
     pub dtconfig: Option<PathBuf>,
 }
@@ -391,15 +401,25 @@ impl ServiceFile {
             if !names.insert(name) {
                 bail!("Duplicate instance name {name:?} in {}", path.display());
             }
-            if instance.apk.is_some() == instance.base_path.is_some() {
-                bail!("Instance {name:?} requires exactly one of apk and base_path");
+            let source_count = usize::from(instance.apk.is_some())
+                + usize::from(instance.base_path.is_some())
+                + usize::from(instance.ipa.is_some());
+            if source_count != 1 {
+                bail!("Instance {name:?} requires exactly one of apk, base_path, or ipa");
             }
             if instance.dtconfig.is_some() && instance.apk.is_none() {
                 bail!("Instance {name:?} requires apk to override dtconfig");
             }
+            if instance.ipa.is_some() && instance.qq_config.is_some() {
+                bail!("Instance {name:?} with ipa does not accept qq_config");
+            }
+            if instance.ipa.is_none() && (instance.device.is_some() || instance.qua.is_some()) {
+                bail!("Instance {name:?} fields `device` and `qua` require `ipa`");
+            }
             for asset in [
                 &mut instance.apk,
                 &mut instance.base_path,
+                &mut instance.ipa,
                 &mut instance.qq_config,
                 &mut instance.dtconfig,
             ]
@@ -413,6 +433,9 @@ impl ServiceFile {
             for backend in &mut pc_sign.backends {
                 if let Some(wrapper) = &mut backend.wrapper {
                     *wrapper = base.join(&*wrapper);
+                }
+                if let Some(ipa) = &mut backend.ipa {
+                    *ipa = base.join(&*ipa);
                 }
             }
         }

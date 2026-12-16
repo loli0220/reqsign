@@ -2,6 +2,7 @@ mod apk;
 mod config;
 mod crypto;
 mod emu;
+mod ios;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 mod native;
 mod pc;
@@ -11,6 +12,7 @@ mod session;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -19,6 +21,8 @@ use crate::config::{
     ServiceConfig, ServiceFile,
 };
 use crate::crypto::hex;
+use crate::ios::{IosAssets, IosSessionManager};
+use crate::pc::macho_arm64::{IosDeviceFamily, IosSigner};
 use crate::qsec::{QSecVm, SharedVmAssets, api};
 use crate::session::SessionManager;
 
@@ -29,6 +33,13 @@ enum Backend {
     Auto,
     Native,
     Unicorn,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum IosDeviceArg {
+    Iphone,
+    Ipad,
+    Both,
 }
 
 #[derive(Parser, Debug)]
@@ -44,6 +55,14 @@ struct Cli {
     /// Read QQ assets and protocol metadata directly from an APK
     #[arg(long)]
     apk: Option<PathBuf>,
+
+    /// Local iOS QQ .ipa archive, extracted directory, or arm64 QQ Mach-O executable
+    #[arg(long, value_name = "IPA_OR_BIN", conflicts_with_all = ["apk", "base_path"])]
+    ipa: Option<PathBuf>,
+
+    /// iOS device profile(s) to serve when using --ipa (iphone, ipad, or both)
+    #[arg(long = "ios-device", value_enum, default_value = "both")]
+    ios_device: IosDeviceArg,
 
     /// Local PC QQNT wrapper.node path (Linux ELF, Windows PE, or macOS Mach-O; repeatable)
     #[arg(long = "pc-wrapper", value_name = "WRAPPER_NODE")]
@@ -110,13 +129,16 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Action {
-    /// Inspect an APK, HAP, HSP, or HarmonyOS App Pack
+    /// Inspect an APK, IPA, HAP, HSP, or HarmonyOS App Pack
     Inspect { package: PathBuf },
 
-    /// Extract QQ ARM signing libraries, dtconfig.toml, and qq.toml from an APK
+    /// Extract QQ signing assets from an APK or IPA
     Dump {
-        #[arg(long)]
-        apk: PathBuf,
+        #[arg(long, conflicts_with = "ipa", required_unless_present = "ipa")]
+        apk: Option<PathBuf>,
+        /// Extract iOS QQ Mach-O executable and Info.plist from an IPA
+        #[arg(long, conflicts_with = "apk", required_unless_present = "apk")]
+        ipa: Option<PathBuf>,
         /// Destination directory, which must not already exist
         #[arg(short, long)]
         output: PathBuf,
@@ -133,18 +155,36 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Some(Action::Inspect { package }) => {
-            let report = apk::inspect(&package)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            if ios::is_ipa_path(&package) {
+                let report = ios::inspect_ipa(&package)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let report = apk::inspect(&package)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            }
             return Ok(());
         }
         Some(Action::Dump {
-            apk: source,
+            apk: source_apk,
+            ipa: source_ipa,
             output,
             qq_config,
             dtconfig,
         }) => {
-            apk::dump(&source, &output, qq_config.as_deref(), dtconfig.as_deref())?;
-            println!("Extracted QQ assets to {}", output.display());
+            if let Some(ipa) = source_ipa {
+                let (bin, bundle) = ios::dump_ipa(&ipa, &output)?;
+                println!(
+                    "Extracted iOS QQ {} ({}, qua={}) to {}",
+                    bundle.short_version,
+                    bundle.bundle_version,
+                    bundle.qua,
+                    bin.display()
+                );
+            } else {
+                let source = source_apk.unwrap();
+                apk::dump(&source, &output, qq_config.as_deref(), dtconfig.as_deref())?;
+                println!("Extracted QQ assets to {}", output.display());
+            }
             return Ok(());
         }
         None => {}
@@ -210,6 +250,8 @@ fn main() -> Result<()> {
             backends.push(PcSignBackendConfig {
                 qua: cli.pc_qua.clone(),
                 wrapper: Some(wrapper),
+                ipa: None,
+                device: None,
                 url: None,
                 token_env: None,
                 api: PcSignApi::LagrangeV2,
@@ -228,6 +270,30 @@ fn main() -> Result<()> {
         bail!("--pc-qua requires --pc-wrapper");
     }
 
+    if let Some(ipa_path) = cli.ipa {
+        let families: &[IosDeviceFamily] = match cli.ios_device {
+            IosDeviceArg::Iphone => &[IosDeviceFamily::IPhone],
+            IosDeviceArg::Ipad => &[IosDeviceFamily::IPad],
+            IosDeviceArg::Both => &[IosDeviceFamily::IPhone, IosDeviceFamily::IPad],
+        };
+        if cli.smoke_test {
+            return run_ios_smoke_test(&ipa_path, families, service.debug);
+        }
+        instances = families
+            .iter()
+            .map(|&family| InstanceConfig {
+                name: family.as_str().to_ascii_lowercase(),
+                base_path: None,
+                apk: None,
+                ipa: Some(ipa_path.clone()),
+                device: Some(family.as_str().to_ascii_lowercase()),
+                qua: None,
+                qq_config: None,
+                dtconfig: None,
+            })
+            .collect();
+    }
+
     let use_default_android = instances.is_empty()
         && (pc_sign.is_none()
             || cli.smoke_test
@@ -240,6 +306,9 @@ fn main() -> Result<()> {
             name: "default".into(),
             base_path: cli.apk.is_none().then_some(base_path),
             apk: cli.apk,
+            ipa: None,
+            device: None,
+            qua: None,
             qq_config: cli.qq_config,
             dtconfig: cli.dtconfig,
         }];
@@ -247,7 +316,7 @@ fn main() -> Result<()> {
         bail!("Use qq_config in the instance definition, or specify --apk or --basePath");
     }
     if cli.smoke_test && instances.len() != 1 {
-        bail!("Select one set of assets with --apk or --basePath for --smoke-test");
+        bail!("Select one set of assets with --apk, --basePath, or --ipa for --smoke-test");
     }
     if instances.len() > 1 && service.share_token {
         println!("Using per-account sessions for multi-version signing");
@@ -256,8 +325,56 @@ fn main() -> Result<()> {
 
     // The parent keeps extracted files available to every account worker.
     let mut extracted_dirs = Vec::new();
+    let mut ios_assets_cache: HashMap<PathBuf, IosAssets> = HashMap::new();
     let mut running = Vec::with_capacity(instances.len());
     for instance in instances {
+        if let Some(ipa_path) = &instance.ipa {
+            let family = match instance.device.as_deref() {
+                Some(dev) => IosDeviceFamily::parse(dev).with_context(|| {
+                    format!(
+                        "Instance {:?}: invalid iOS device {dev:?} (expected `iphone` or `ipad`)",
+                        instance.name
+                    )
+                })?,
+                None => IosDeviceFamily::IPhone,
+            };
+            let cache_key = ipa_path
+                .canonicalize()
+                .unwrap_or_else(|_| ipa_path.clone());
+            let assets = if let Some(cached) = ios_assets_cache.get(&cache_key) {
+                cached.share()
+            } else {
+                let loaded = IosAssets::load(ipa_path)
+                    .with_context(|| format!("Load iOS instance {:?} from {}", instance.name, ipa_path.display()))?;
+                let shared = loaded.share();
+                ios_assets_cache.insert(cache_key, loaded);
+                shared
+            };
+            let mgr = IosSessionManager::new(
+                service.clone(),
+                assets,
+                family,
+                instance.qua.clone(),
+            )
+            .with_context(|| format!("Initialize iOS instance {:?}", instance.name))?;
+            println!(
+                "Instance {}: {} (device={} version={} code={} qua={})",
+                instance.name,
+                mgr.protocol.package_name,
+                family.as_str(),
+                mgr.protocol.version,
+                mgr.protocol.code,
+                mgr.protocol.qua
+            );
+            println!("Backend = {} (Unicorn ARM64 Mach-O)", mgr.engine());
+            running.push(server::Instance::ios(
+                instance.name,
+                mgr,
+                ipa_path.display().to_string(),
+            ));
+            continue;
+        }
+
         let (cfg, assets, extracted) = load_instance(&instance, &runtime_dir, service.clone())
             .with_context(|| format!("Load QQ instance {:?}", instance.name))?;
         extracted_dirs.extend(extracted);
@@ -501,6 +618,77 @@ fn run_smoke_test(cfg: &QSignConfig, mut vm: QSecVm, start: Instant) -> Result<(
     );
     println!("[smoke] Process RSS: {} KB", server::read_self_rss_kb());
 
+    Ok(())
+}
+
+fn run_ios_smoke_test(
+    ipa_path: &Path,
+    families: &[IosDeviceFamily],
+    debug: bool,
+) -> Result<()> {
+    let t_extract = Instant::now();
+    let assets = IosAssets::load(ipa_path)
+        .with_context(|| format!("Load iOS IPA/binary {}", ipa_path.display()))?;
+    println!(
+        "[ios-smoke] loaded {} (bundle={} version={} build={} qua={}) in {:?}",
+        ipa_path.display(),
+        assets.bundle.bundle_id,
+        assets.bundle.short_version,
+        assets.bundle.bundle_version,
+        assets.bundle.qua,
+        t_extract.elapsed()
+    );
+
+    for &family in families {
+        let mut bundle = assets.bundle.clone();
+        bundle.qua = assets.default_qua(family);
+        let t0 = Instant::now();
+        let mut signer = IosSigner::load(&assets.binary_path, family, bundle.clone(), debug)?;
+        let load_dt = t0.elapsed();
+
+        let t1 = Instant::now();
+        let out1 = signer.sign(
+            "wtlogin.login",
+            &[0x02, 0x03, 0x48, 0x01, 0x02, 0x03],
+            1234,
+            &bundle.qua,
+            "114514",
+            "0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdef1234",
+        )?;
+        let cold_dt = t1.elapsed();
+
+        let t2 = Instant::now();
+        let out2 = signer.sign(
+            "MessageSvc.PbSendMsg",
+            &[0x0a, 0x04, 0xde, 0xad, 0xbe, 0xef],
+            1235,
+            &bundle.qua,
+            "114514",
+            "0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdef1234",
+        )?;
+        let warm_dt = t2.elapsed();
+        let wl = signer.cmd_whitelist().unwrap_or_default();
+
+        println!(
+            "[ios-smoke] {} ({}) | load={:?} cold={:?} warm={:?} | sign1={}B extra1={}B | sign2={}B | whitelist={}",
+            family.as_str(),
+            bundle.qua,
+            load_dt,
+            cold_dt,
+            warm_dt,
+            out1.sign.len(),
+            out1.extra.len(),
+            out2.sign.len(),
+            wl.len(),
+        );
+        let s1 = hex::encode_lower(&out1.sign);
+        let e1 = hex::encode_lower(&out1.extra);
+        println!("  sign1:  {}...", &s1[..s1.len().min(64)]);
+        println!("  extra1: {}", e1);
+    }
+    println!("[ios-smoke] Process RSS: {} KB", server::read_self_rss_kb());
     Ok(())
 }
 

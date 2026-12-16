@@ -135,6 +135,28 @@ You can also run a quick local self-test or launch a standalone PC signing serve
 
 For Yogurt, set `protocol.os` (`Linux`, `Windows`, or `Mac`), `protocol.version` (e.g. `52892`), `protocol.signApiUrl` to the reqsign base URL, and `protocol.pcLagrangeSignToken` to the value of `REQSIGN_PC_KEY` (or the global server `key` / `key_env` / `--key`, which `[pc_sign]` inherits when its own key is omitted). Existing `[mac_sign]` configurations and optional remote `url` proxy backends (`api = "lagrange_v2"` or `"lagrange_v1"`) remain supported. [Three-platform config example](config.example.toml) · [Yogurt signing API](https://acidify.ntqqrev.org/docs/yogurt/signing) · [Yogurt configuration](https://acidify.ntqqrev.org/docs/yogurt/configuration)
 
+## Local iOS signing (iPhone & iPad)
+
+Reqsign can run QQ's iOS `FGESDK` (`Payload/QQ.app/QQ`, decrypted `arm64` Mach-O) directly inside Unicorn ARM64 for both **iPhone** (`V1_IPH_SQ_...`) and **iPad** (`V1_IPD_SQ_...`), with zero-copy `mmap` loading (~170 ms load time).
+
+```bash
+# Inspect an IPA package (version, bundle ID, arm64 encryption status, UIDeviceFamily)
+./target/release/reqsign inspect com.tencent.mqq_9.3.95.ipa
+
+# Optional: extract QQ + Info.plist once for faster restarts (~170 ms vs unzipping IPA)
+./target/release/reqsign dump --ipa com.tencent.mqq_9.3.95.ipa --output txlib/ios-9.3.95
+
+# Run a local smoke test for both iPhone and iPad
+./target/release/reqsign --ipa com.tencent.mqq_9.3.95.ipa --smoke-test
+
+# Serve both iPhone and iPad locally (also supports --ios-device iphone | ipad | both)
+./target/release/reqsign --ipa txlib/ios-9.3.95
+```
+
+When serving iOS instances (via `--ipa` or `[[instances]]` with `ipa = "..."` and `device = "iphone" | "ipad"`), reqsign exposes them on **both**:
+- **Mobile QSign HTTP API**: `/instances/iphone/sign`, `/instances/ipad/sign`, `/register`, `/destroy`, `/submit`, `/request_token`, `/cmd_whitelist`, `/est`, `/lite_sign`, `/ver`, `/instances`
+- **Lagrange V2 API**: `POST /api/sign/sec-sign` & `GET /api/sign/backends` (matching `V1_IPH_SQ_...` / `V1_IPD_SQ_...` QUAs and sharing the same in-memory `FGESDK` session)
+
 ## Server API Key Authentication
 
 Set a server secret key to protect all HTTP endpoints (both Android QSign and PC `/api/sign/*` routes) using constant-time verification:

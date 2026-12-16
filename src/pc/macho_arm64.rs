@@ -10,6 +10,7 @@ use unicorn_engine::unicorn_const::{Arch, ControlType, HookType, Mode, Prot, uc_
 
 use crate::pc::PcSignOutput;
 use crate::pc::x86_emu::{GuestHeap, HostMmap, align_up, align_up_u64, le_i32, le_u32, le_u64};
+use crate::qsec::jni_impl::SsoPacket;
 
 const IMAGE_BASE: u64 = 0x0000_0001_0000_0000;
 const HEAP_BASE: u64 = 0x0000_0002_0000_0000;
@@ -23,7 +24,7 @@ const TLS_BASE: u64 = 0x0000_0005_0000_0000;
 const TLS_SIZE: usize = 64 * 1024;
 const RET_ADDR: u64 = 0x0000_0006_0000_0000;
 const SCRATCH_BASE: u64 = 0x0000_0006_0010_0000;
-const SCRATCH_SIZE: usize = 256 * 1024;
+const SCRATCH_SIZE: usize = 1024 * 1024;
 const OBJC_CLASS_BASE: u64 = 0x0000_0007_0000_0000;
 const OBJC_OBJ_BASE: u64 = 0x0000_0008_0000_0000;
 
@@ -407,6 +408,112 @@ struct ObjcClassInfo {
     class_methods: HashMap<String, u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IosDeviceFamily {
+    IPhone,
+    IPad,
+}
+
+impl IosDeviceFamily {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IPhone => "iPhone",
+            Self::IPad => "iPad",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "iphone" | "ios" | "iph" => Some(Self::IPhone),
+            "ipad" | "ipados" | "ipd" => Some(Self::IPad),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct IosBundleInfo {
+    pub bundle_id: String,
+    pub short_version: String,
+    pub bundle_version: String,
+    pub qua: String,
+}
+
+impl Default for IosBundleInfo {
+    fn default() -> Self {
+        Self {
+            bundle_id: "com.tencent.mqq".into(),
+            short_version: "9.3.95".into(),
+            bundle_version: "9.3.95.616".into(),
+            qua: "V1_IPH_SQ_9.3.95_1_APP_A".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct IosSignOutput {
+    pub sign: Vec<u8>,
+    pub extra: Vec<u8>,
+    pub token: Vec<u8>,
+    pub callbacks: Vec<SsoPacket>,
+}
+
+#[derive(Debug, Clone)]
+struct DarwinProfile {
+    bundle_id: String,
+    bundle_path: String,
+    exec_path: String,
+    short_version: String,
+    bundle_version: String,
+    machine: String,
+    hw_model: String,
+    model: String,
+    system_name: String,
+    system_version: String,
+    idiom: u64,
+    is_ios: bool,
+}
+
+impl DarwinProfile {
+    fn macos() -> Self {
+        Self {
+            bundle_id: "com.tencent.qq".into(),
+            bundle_path: "/Applications/QQ.app".into(),
+            exec_path: "./wrapper.node".into(),
+            short_version: "7.0.1".into(),
+            bundle_version: "52892".into(),
+            machine: "arm64".into(),
+            hw_model: "MacBookPro18,1".into(),
+            model: "Mac".into(),
+            system_name: "macOS".into(),
+            system_version: "14.5".into(),
+            idiom: 0,
+            is_ios: false,
+        }
+    }
+
+    fn ios(family: IosDeviceFamily, bundle: &IosBundleInfo) -> Self {
+        let (machine, hw_model, model, system_name, idiom) = match family {
+            IosDeviceFamily::IPhone => ("iPhone15,2", "D73AP", "iPhone", "iOS", 0),
+            IosDeviceFamily::IPad => ("iPad14,3", "J617AP", "iPad", "iPadOS", 1),
+        };
+        Self {
+            bundle_id: bundle.bundle_id.clone(),
+            bundle_path: "/var/containers/Bundle/Application/11223344-5566-4778-899A-AABBCCDDEEFF/QQ.app".into(),
+            exec_path: "/var/containers/Bundle/Application/11223344-5566-4778-899A-AABBCCDDEEFF/QQ.app/QQ".into(),
+            short_version: bundle.short_version.clone(),
+            bundle_version: bundle.bundle_version.clone(),
+            machine: machine.into(),
+            hw_model: hw_model.into(),
+            model: model.into(),
+            system_name: system_name.into(),
+            system_version: "17.5".into(),
+            idiom,
+            is_ios: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum SyntheticObj {
     String(String),
@@ -416,7 +523,8 @@ enum SyntheticObj {
     Number(i64),
     Date(f64),
     Null,
-    Singleton(String), // NSBundle, NSFileManager, NSProcessInfo, NSUserDefaults, etc.
+    Singleton(String), // NSBundle, NSFileManager, NSProcessInfo, NSUserDefaults, UIDevice, etc.
+    IosDelegate,       // Implements FGESDKChannelDelegate / PersistentDelegate / NotifyHostDelegate
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -449,8 +557,15 @@ struct MacEmuCtx {
     image_base: u64,
     image_end: u64,
     cfstring_class_addr: u64,
+    cfstring_range: (u64, u64),
+    intobj_range: (u64, u64),
+    arrayobj_range: (u64, u64),
+    dictobj_range: (u64, u64),
+    profile: DarwinProfile,
     errno_addr: u64,
-    // External (Foundation/Cocoa) class handles: handle -> class name
+    environ_addr: u64,
+    exec_path_addr: u64,
+    // External (Foundation/Cocoa/UIKit) class handles: handle -> class name
     ext_classes: HashMap<u64, String>,
     ext_class_by_name: HashMap<String, u64>,
     next_ext_class: u64,
@@ -469,6 +584,11 @@ struct MacEmuCtx {
     ffi_ret_stub: u64,
     // KV store + callbacks
     kv_store: HashMap<String, Vec<u8>>,
+    delegate_kv_str: HashMap<String, String>,
+    delegate_kv_bytes: HashMap<String, Vec<u8>>,
+    delegate_kv_dict: HashMap<String, u64>,
+    pending_callbacks: Vec<SsoPacket>,
+    current_guid: String,
     storage_read_cb: u64,
     storage_write_cb: u64,
     storage_free_cb: u64,
@@ -509,18 +629,17 @@ impl MacEmuCtx {
         }
         // Check if it's a Mach-O __cfstring constant NSString literal:
         // struct CFConstantString { void* isa; uint64_t flags; const char* data; uint64_t len; }
-        if handle >= self.image_base && handle < self.image_end {
-            if let Ok(isa) = uc.read_u64(handle) {
-                if isa == self.cfstring_class_addr {
-                    let data_ptr = uc.read_u64(handle + 16).unwrap_or(0);
-                    let len = uc.read_u64(handle + 24).unwrap_or(0) as usize;
-                    if data_ptr != 0 && len < 65536 {
-                        if let Ok(bytes) = uc.mem_read_vec(data_ptr, len) {
-                            return Some(String::from_utf8_lossy(&bytes).into_owned());
-                        }
+        let in_cfstring_sect = handle >= self.cfstring_range.0 && handle < self.cfstring_range.1;
+        if in_cfstring_sect || (handle >= self.image_base && handle < self.image_end) {
+            if in_cfstring_sect || uc.read_u64(handle).ok() == Some(self.cfstring_class_addr) {
+                let data_ptr = uc.read_u64(handle + 16).unwrap_or(0);
+                let len = uc.read_u64(handle + 24).unwrap_or(0) as usize;
+                if data_ptr != 0 && len < 65536 {
+                    if let Ok(bytes) = uc.mem_read_vec(data_ptr, len) {
+                        return Some(String::from_utf8_lossy(&bytes).into_owned());
                     }
-                    return Some(String::new());
                 }
+                return Some(String::new());
             }
         }
         None
@@ -680,6 +799,11 @@ impl MacPcSigner {
         uc.write_u64(stack_guard_addr, 0x59a3_7c1d_4e8b_0200)?;
         let errno_addr = SCRATCH_BASE + 0x110;
         uc.write_u32(errno_addr, 0)?;
+        let environ_addr = SCRATCH_BASE + 0x120;
+        uc.write_u64(environ_addr, SCRATCH_BASE + 0x128)?;
+        uc.write_u64(SCRATCH_BASE + 0x128, 0)?;
+        let exec_path_addr = SCRATCH_BASE + 0x180;
+        let _ = uc.mem_write(exec_path_addr, b"./wrapper.node\0");
         let dummy_data_base = SCRATCH_BASE + 0x200;
         let mut next_dummy_data = dummy_data_base;
 
@@ -860,7 +984,14 @@ impl MacPcSigner {
             image_base: IMAGE_BASE,
             image_end: IMAGE_BASE + image_size as u64,
             cfstring_class_addr,
+            cfstring_range: (0, 0),
+            intobj_range: (0, 0),
+            arrayobj_range: (0, 0),
+            dictobj_range: (0, 0),
+            profile: DarwinProfile::macos(),
             errno_addr,
+            environ_addr,
+            exec_path_addr,
             ext_classes,
             ext_class_by_name,
             next_ext_class,
@@ -874,6 +1005,11 @@ impl MacPcSigner {
             ffi_cifs: HashMap::new(),
             ffi_ret_stub,
             kv_store: HashMap::new(),
+            delegate_kv_str: HashMap::new(),
+            delegate_kv_bytes: HashMap::new(),
+            delegate_kv_dict: HashMap::new(),
+            pending_callbacks: Vec::new(),
+            current_guid: String::new(),
             storage_read_cb,
             storage_write_cb,
             storage_free_cb,
@@ -1894,6 +2030,25 @@ fn dispatch_mac_stub(
             if obj == 0 {
                 return 0;
             }
+            if let Some(SyntheticObj::IosDelegate) = ctx.synth_objs.get(&obj) {
+                return u64::from(matches!(
+                    sel.as_str(),
+                    "sendMessageWithCmd:data:callbackId:"
+                        | "getIsLogin"
+                        | "setStringValue:forKey:"
+                        | "getStringValueForKey:"
+                        | "setBytesValue:forKey:"
+                        | "getBytesValueForKey:"
+                        | "setDictValueForKey:forKey:"
+                        | "getDictValueForKey:"
+                        | "logHandler"
+                        | "onCMDWhiteListUpdate"
+                        | "updateGuid"
+                        | "asyncGetGuid:"
+                        | "updateQ36"
+                        | "continuousCrashCount"
+                ));
+            }
             if ctx.int_classes.contains_key(&obj) {
                 return u64::from(ctx.lookup_internal_imp(obj, &sel, true).is_some());
             }
@@ -1917,16 +2072,27 @@ fn dispatch_mac_stub(
                     return u64::from(match (so, cls_name.as_str()) {
                         (SyntheticObj::String(_), "NSString" | "NSMutableString" | "NSObject") => true,
                         (SyntheticObj::Data(_), "NSData" | "NSMutableData" | "NSObject") => true,
-                        (SyntheticObj::Array(_), "NSArray" | "NSMutableArray" | "NSObject") => true,
+                        (SyntheticObj::Array(_), "NSArray" | "NSMutableArray" | "NSSet" | "NSMutableSet" | "NSObject") => true,
                         (SyntheticObj::Dict(_), "NSDictionary" | "NSMutableDictionary" | "NSObject") => true,
                         (SyntheticObj::Number(_), "NSNumber" | "NSValue" | "NSObject") => true,
                         _ => cls_name == "NSObject",
                     });
                 }
-                if obj >= ctx.image_base && obj < ctx.image_end {
-                    if uc.read_u64(obj).unwrap_or(0) == ctx.cfstring_class_addr {
-                        return u64::from(matches!(cls_name.as_str(), "NSString" | "NSObject"));
-                    }
+                if (obj >= ctx.cfstring_range.0 && obj < ctx.cfstring_range.1)
+                    || (obj >= ctx.image_base
+                        && obj < ctx.image_end
+                        && uc.read_u64(obj).unwrap_or(0) == ctx.cfstring_class_addr)
+                {
+                    return u64::from(matches!(cls_name.as_str(), "NSString" | "NSObject"));
+                }
+                if obj >= ctx.intobj_range.0 && obj < ctx.intobj_range.1 {
+                    return u64::from(matches!(cls_name.as_str(), "NSNumber" | "NSValue" | "NSObject"));
+                }
+                if obj >= ctx.arrayobj_range.0 && obj < ctx.arrayobj_range.1 {
+                    return u64::from(matches!(cls_name.as_str(), "NSArray" | "NSObject"));
+                }
+                if obj >= ctx.dictobj_range.0 && obj < ctx.dictobj_range.1 {
+                    return u64::from(matches!(cls_name.as_str(), "NSDictionary" | "NSObject"));
                 }
             }
             0
@@ -2023,6 +2189,27 @@ fn dispatch_mac_stub(
             }
             0
         }
+        "_dispatch_once_f" => {
+            // void dispatch_once_f(dispatch_once_t *predicate, void *context, dispatch_function_t function)
+            let pred = uc.read_u64(a[0]).unwrap_or(0);
+            if pred == 0 {
+                let _ = uc.write_u64(a[0], u64::MAX);
+                if a[2] != 0 {
+                    let _ = uc.reg_write(reg64::X0, a[1]);
+                    *tail_call = Some(a[2]);
+                }
+            }
+            0
+        }
+        "_CFAbsoluteTimeGetCurrent" => {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(1_700_000_000.0)
+                - 978_307_200.0;
+            let _ = uc.reg_write(RegisterARM64::D0 as c_int, secs.to_bits());
+            0
+        }
         "_dispatch_semaphore_create" => 0x1000_0001,
         "_dispatch_semaphore_wait" | "_dispatch_semaphore_signal" => 0,
         "_dispatch_queue_create" | "_dispatch_get_global_queue" => 0x1000_0002,
@@ -2046,6 +2233,36 @@ fn dispatch_mac_stub(
                 let _ = uc.mem_write(a[2], &digest);
             }
             a[2]
+        }
+        "_CC_SHA256" => {
+            let data = uc.mem_read_vec(a[0], a[1] as usize).unwrap_or_default();
+            let digest = sha256_bytes(&data);
+            if a[2] != 0 {
+                let _ = uc.mem_write(a[2], &digest);
+            }
+            a[2]
+        }
+        "_SecItemCopyMatching" => (-25300i64) as u64, // errSecItemNotFound
+        "_SecItemAdd" | "_SecItemDelete" | "_SecItemUpdate" => 0,
+        "_CFUUIDCreate" => ctx.alloc_synth(SyntheticObj::Singleton("NSUUID".into())),
+        "_CFUUIDCreateString" => ctx.alloc_synth(SyntheticObj::String(
+            "11223344-5566-4778-899A-AABBCCDDEEFF".into(),
+        )),
+        "_CFStringCreateCopy" => {
+            let s = ctx.read_objc_string(uc, a[1]).unwrap_or_default();
+            ctx.alloc_synth(SyntheticObj::String(s))
+        }
+        "_CFRetain" => a[0],
+        "_CFRelease" => 0,
+        "_clock_gettime_nsec_np" => SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1_700_000_000_000_000_000),
+        "_pthread_threadid_np" => {
+            if a[1] != 0 {
+                let _ = uc.write_u64(a[1], 1);
+            }
+            0
         }
 
         // --- Heap / C++ ---
@@ -2122,6 +2339,43 @@ fn dispatch_mac_stub(
             cur.extend_from_slice(add.as_bytes());
             libcpp_darwin_string_write(ctx, uc, a[0], &cur);
             a[0]
+        }
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKcm" => {
+            let mut cur = libcpp_darwin_string_read(uc, a[0]);
+            let pos = (a[1] as usize).min(cur.len());
+            let add = uc
+                .mem_read_vec(a[2], (a[3] as usize).min(1024 * 1024))
+                .unwrap_or_default();
+            cur.splice(pos..pos, add);
+            libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+            a[0]
+        }
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKc" => {
+            let mut cur = libcpp_darwin_string_read(uc, a[0]);
+            let pos = (a[1] as usize).min(cur.len());
+            let add = uc.read_cstr(a[2], 1024 * 1024).unwrap_or_default();
+            cur.splice(pos..pos, add.bytes());
+            libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+            a[0]
+        }
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5eraseEmm" => {
+            let mut cur = libcpp_darwin_string_read(uc, a[0]);
+            let pos = (a[1] as usize).min(cur.len());
+            let n = (a[2] as usize).min(cur.len() - pos);
+            cur.drain(pos..pos + n);
+            libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+            a[0]
+        }
+        "__ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EEPKS6_RKS9_" => {
+            // std::string operator+(const char* lhs, const std::string& rhs) -> sret in X8
+            let mut out = uc.read_cstr(a[0], 1024 * 1024).unwrap_or_default().into_bytes();
+            let rhs = libcpp_darwin_string_read(uc, a[1]);
+            out.extend_from_slice(&rhs);
+            let out_ptr = uc.reg_read(reg64::X8).unwrap_or(0);
+            if out_ptr != 0 {
+                libcpp_darwin_string_write(ctx, uc, out_ptr, &out);
+            }
+            out_ptr
         }
         "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc" => {
             let mut cur = libcpp_darwin_string_read(uc, a[0]);
@@ -2243,10 +2497,20 @@ fn dispatch_mac_stub(
             }
             0
         }
-        "_mach_absolute_time" => SystemTime::now()
+        "_mach_absolute_time" | "_mach_continuous_time" => SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(1_700_000_000_000_000_000),
+        "_clock_gettime" => {
+            let dur = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            if a[1] != 0 {
+                let _ = uc.write_u64(a[1], dur.as_secs());
+                let _ = uc.write_u64(a[1] + 8, dur.subsec_nanos() as u64);
+            }
+            0
+        }
         "_open" => {
             let path = uc.read_cstr(a[0], 512).unwrap_or_default();
             if path == "/dev/urandom" || path == "/dev/random" {
@@ -2538,8 +2802,7 @@ fn dispatch_mac_stub(
         "_pthread_getspecific" => ctx.tls_keys.get(&a[0]).copied().unwrap_or(0),
         "_dladdr" => {
             if a[1] != 0 {
-                let fname = SCRATCH_BASE + 0x180;
-                let _ = uc.mem_write(fname, b"./wrapper.node\0");
+                let fname = ctx.exec_path_addr;
                 let _ = uc.write_u64(a[1], fname);
                 let _ = uc.write_u64(a[1] + 8, ctx.image_base);
                 let _ = uc.write_u64(a[1] + 16, fname);
@@ -2547,8 +2810,104 @@ fn dispatch_mac_stub(
             }
             1
         }
+        "__dyld_image_count" => 1,
+        "__dyld_get_image_name" => {
+            if a[0] == 0 {
+                ctx.exec_path_addr
+            } else {
+                0
+            }
+        }
+        "__NSGetEnviron" => ctx.environ_addr,
+        "_NSHomeDirectory" => ctx.alloc_synth(SyntheticObj::String(
+            "/var/mobile/Containers/Data/Application/11223344-5566-4778-899A-AABBCCDDEEFF".into(),
+        )),
         "_getpid" | "_getuid" | "_geteuid" => 1000,
-        "_sysctl" | "_sysctlbyname" => (-1i64) as u64,
+        "_getppid" => 1,
+        "_times" => {
+            if a[0] != 0 {
+                let _ = uc.mem_write(a[0], &[0u8; 32]);
+            }
+            100
+        }
+        "_getrusage" => {
+            if a[1] != 0 {
+                let _ = uc.mem_write(a[1], &[0u8; 144]);
+            }
+            0
+        }
+        "_uname" => {
+            // Darwin struct utsname: 5 fields of 256 bytes each (sysname, nodename, release, version, machine)
+            if a[0] != 0 {
+                let mut buf = [0u8; 256 * 5];
+                let write_field = |buf: &mut [u8], idx: usize, s: &str| {
+                    let b = s.as_bytes();
+                    let n = b.len().min(255);
+                    buf[idx * 256..idx * 256 + n].copy_from_slice(&b[..n]);
+                };
+                write_field(&mut buf, 0, "Darwin");
+                write_field(&mut buf, 1, &ctx.profile.model);
+                write_field(&mut buf, 2, "23.5.0");
+                write_field(&mut buf, 3, "Darwin Kernel Version 23.5.0: arm64");
+                write_field(&mut buf, 4, &ctx.profile.machine);
+                let _ = uc.mem_write(a[0], &buf);
+            }
+            0
+        }
+        "_stat" | "_lstat" | "_statfs" | "_access" => (-1i64) as u64,
+        "_getifaddrs" => {
+            if a[0] != 0 {
+                let _ = uc.write_u64(a[0], 0);
+            }
+            (-1i64) as u64
+        }
+        "_freeifaddrs" => 0,
+        "_mach_host_self" => 1,
+        "_host_info" | "_CFNetworkCopySystemProxySettings" | "_SCNetworkReachabilityCreateWithName" => 0,
+        "_sysctl" => (-1i64) as u64,
+        "_sysctlbyname" => {
+            let key = uc.read_cstr(a[0], 256).unwrap_or_default();
+            let oldp = a[1];
+            let oldlenp = a[2];
+            let str_val: Option<&str> = match key.as_str() {
+                "hw.machine" => Some(ctx.profile.machine.as_str()),
+                "hw.model" => Some(ctx.profile.hw_model.as_str()),
+                "kern.osversion" => Some("21F79"),
+                "kern.osrelease" => Some("23.5.0"),
+                _ => None,
+            };
+            if let Some(val) = str_val {
+                let bytes = val.as_bytes();
+                let need = (bytes.len() + 1) as u64;
+                if oldp != 0 && oldlenp != 0 {
+                    let cap = uc.read_u64(oldlenp).unwrap_or(0) as usize;
+                    let copy_len = bytes.len().min(cap.saturating_sub(1));
+                    let _ = uc.mem_write(oldp, &bytes[..copy_len]);
+                    if cap > 0 {
+                        let _ = uc.mem_write(oldp + copy_len as u64, &[0]);
+                    }
+                    let _ = uc.write_u64(oldlenp, (copy_len + 1) as u64);
+                } else if oldlenp != 0 {
+                    let _ = uc.write_u64(oldlenp, need);
+                }
+                0
+            } else if key == "kern.boottime" {
+                let boot = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs().saturating_sub(86400))
+                    .unwrap_or(1_700_000_000);
+                if oldp != 0 && oldlenp != 0 {
+                    let _ = uc.write_u64(oldp, boot);
+                    let _ = uc.write_u64(oldp + 8, 0);
+                    let _ = uc.write_u64(oldlenp, 16);
+                } else if oldlenp != 0 {
+                    let _ = uc.write_u64(oldlenp, 16);
+                }
+                0
+            } else {
+                (-1i64) as u64
+            }
+        }
         "_madvise" => 0,
         "_atoi" | "_atol" | "_atoll" => {
             let s = uc.read_cstr(a[0], 128).unwrap_or_default();
@@ -2599,7 +2958,9 @@ fn alloc_synthetic_for_class(ctx: &mut MacEmuCtx, cls_name: &str) -> u64 {
     match cls_name {
         "NSString" | "NSMutableString" => ctx.alloc_synth(SyntheticObj::String(String::new())),
         "NSData" | "NSMutableData" => ctx.alloc_synth(SyntheticObj::Data(Vec::new())),
-        "NSArray" | "NSMutableArray" => ctx.alloc_synth(SyntheticObj::Array(Vec::new())),
+        "NSArray" | "NSMutableArray" | "NSSet" | "NSMutableSet" => {
+            ctx.alloc_synth(SyntheticObj::Array(Vec::new()))
+        }
         "NSDictionary" | "NSMutableDictionary" => {
             ctx.alloc_synth(SyntheticObj::Dict(HashMap::new()))
         }
@@ -2702,10 +3063,44 @@ fn dispatch_objc_msg_send(
         return dispatch_ext_class_method(ctx, uc, &cls_name, &sel, a);
     }
 
-    // 4. Mach-O __cfstring constant NSString literal
+    // 4. Mach-O constant ObjC literals (__cfstring, __objc_intobj, __objc_arrayobj, __objc_dictobj)
     if receiver >= ctx.image_base && receiver < ctx.image_end {
         if let Some(s) = ctx.read_objc_string(uc, receiver) {
             return dispatch_nsstring_method(ctx, uc, receiver, &s, &sel, a);
+        }
+        if receiver >= ctx.intobj_range.0 && receiver < ctx.intobj_range.1 {
+            let n = uc.read_u64(receiver + 16).unwrap_or(0) as i64;
+            return match sel.as_str() {
+                "intValue" | "integerValue" | "longLongValue" | "unsignedIntegerValue"
+                | "unsignedIntValue" | "unsignedLongLongValue" => n as u64,
+                "boolValue" => u64::from(n != 0),
+                "stringValue" => ctx.alloc_synth(SyntheticObj::String(n.to_string())),
+                "copy" | "retain" | "autorelease" => receiver,
+                _ => 0,
+            };
+        }
+        if receiver >= ctx.arrayobj_range.0 && receiver < ctx.arrayobj_range.1 {
+            let count = uc.read_u64(receiver + 8).unwrap_or(0).min(4096) as usize;
+            let objs_ptr = uc.read_u64(receiver + 16).unwrap_or(0);
+            let mut items = Vec::with_capacity(count);
+            for i in 0..count {
+                items.push(uc.read_u64(objs_ptr + (i as u64) * 8).unwrap_or(0));
+            }
+            return dispatch_nsarray_method(ctx, uc, receiver, &items, &sel, a);
+        }
+        if receiver >= ctx.dictobj_range.0 && receiver < ctx.dictobj_range.1 {
+            let count = uc.read_u64(receiver + 16).unwrap_or(0).min(4096) as usize;
+            let keys_ptr = uc.read_u64(receiver + 24).unwrap_or(0);
+            let vals_ptr = uc.read_u64(receiver + 32).unwrap_or(0);
+            let mut map = HashMap::new();
+            for i in 0..count {
+                let k = uc.read_u64(keys_ptr + (i as u64) * 8).unwrap_or(0);
+                let v = uc.read_u64(vals_ptr + (i as u64) * 8).unwrap_or(0);
+                if let Some(ks) = ctx.read_objc_string(uc, k) {
+                    map.insert(ks, v);
+                }
+            }
+            return dispatch_nsdict_method(ctx, uc, receiver, &map, &sel, a);
         }
     }
 
@@ -2734,6 +3129,7 @@ fn dispatch_objc_msg_send(
             },
             SyntheticObj::Null => 0,
             SyntheticObj::Singleton(name) => dispatch_singleton_method(ctx, uc, &name, &sel, a),
+            SyntheticObj::IosDelegate => dispatch_ios_delegate_method(ctx, uc, &sel, a),
         };
     }
 
@@ -2754,7 +3150,7 @@ fn dispatch_ext_class_method(
         (_, "class" | "self") => a[0],
         (_, "alloc" | "allocWithZone:" | "new") => alloc_synthetic_for_class(ctx, cls),
         ("NSData" | "NSMutableData", "dataWithContentsOfFile:" | "dataWithContentsOfURL:") => 0,
-        ("NSString" | "NSMutableString", "string") => {
+        ("NSString" | "NSMutableString", "string" | "stringWithCapacity:") => {
             ctx.alloc_synth(SyntheticObj::String(String::new()))
         }
         ("NSString" | "NSMutableString", "stringWithUTF8String:" | "stringWithCString:encoding:") => {
@@ -2792,10 +3188,10 @@ fn dispatch_ext_class_method(
             };
             ctx.alloc_synth(SyntheticObj::Data(vec![0u8; len]))
         }
-        ("NSArray" | "NSMutableArray", "array") => {
+        ("NSArray" | "NSMutableArray" | "NSSet" | "NSMutableSet", "array" | "set") => {
             ctx.alloc_synth(SyntheticObj::Array(Vec::new()))
         }
-        ("NSArray" | "NSMutableArray", "arrayWithObjects:count:") => {
+        ("NSArray" | "NSMutableArray" | "NSSet" | "NSMutableSet", "arrayWithObjects:count:" | "setWithObjects:count:") => {
             let count = (a[3] as usize).min(4096);
             let mut items = Vec::with_capacity(count);
             for i in 0..count {
@@ -2803,7 +3199,14 @@ fn dispatch_ext_class_method(
             }
             ctx.alloc_synth(SyntheticObj::Array(items))
         }
-        ("NSDictionary" | "NSMutableDictionary", "dictionary" | "dictionaryWithCapacity:") => {
+        ("NSSet" | "NSMutableSet", "setWithArray:") => {
+            if let Some(SyntheticObj::Array(items)) = ctx.synth_objs.get(&a[2]).cloned() {
+                ctx.alloc_synth(SyntheticObj::Array(items))
+            } else {
+                ctx.alloc_synth(SyntheticObj::Array(Vec::new()))
+            }
+        }
+        ("NSDictionary" | "NSMutableDictionary", "dictionary" | "dictionaryWithCapacity:" | "dictionaryWithObjectsAndKeys:") => {
             ctx.alloc_synth(SyntheticObj::Dict(HashMap::new()))
         }
         ("NSDictionary" | "NSMutableDictionary", "dictionaryWithObjects:forKeys:count:") => {
@@ -2828,8 +3231,40 @@ fn dispatch_ext_class_method(
             | "numberWithUnsignedLongLong:"
             | "numberWithBool:",
         ) => ctx.alloc_synth(SyntheticObj::Number(a[2] as i64)),
+        ("NSNumber", "numberWithDouble:" | "numberWithFloat:") => {
+            let bits = uc.reg_read(RegisterARM64::D0 as c_int).unwrap_or(0);
+            let f = f64::from_bits(bits);
+            ctx.alloc_synth(SyntheticObj::Number(f as i64))
+        }
         ("NSDate", "date") => alloc_synthetic_for_class(ctx, "NSDate"),
+        ("NSDate", "dateWithTimeIntervalSince1970:") => {
+            let bits = uc.reg_read(RegisterARM64::D0 as c_int).unwrap_or(0);
+            ctx.alloc_synth(SyntheticObj::Date(f64::from_bits(bits)))
+        }
+        ("NSCharacterSet", "whitespaceCharacterSet" | "whitespaceAndNewlineCharacterSet") => {
+            ctx.alloc_synth(SyntheticObj::Singleton("NSCharacterSet".into()))
+        }
+        ("ASIdentifierManager", "sharedManager") => {
+            ctx.alloc_synth(SyntheticObj::Singleton("ASIdentifierManager".into()))
+        }
+        ("NSTimeZone", "resetSystemTimeZone") => 0,
+        ("NSLocale", "preferredLanguages") => {
+            let lang = ctx.alloc_synth(SyntheticObj::String("zh-Hans-CN".into()));
+            ctx.alloc_synth(SyntheticObj::Array(vec![lang]))
+        }
+        ("NSJSONSerialization", "isValidJSONObject:") => 1,
+        ("NSJSONSerialization", "dataWithJSONObject:options:error:") => {
+            ctx.alloc_synth(SyntheticObj::Data(b"{}".to_vec()))
+        }
+        ("NSKeyedArchiver", "archivedDataWithRootObject:" | "archivedDataWithRootObject:requiringSecureCoding:error:") => {
+            ctx.alloc_synth(SyntheticObj::Data(Vec::new()))
+        }
         ("NSBundle", "mainBundle") => ctx.alloc_synth(SyntheticObj::Singleton("NSBundle".into())),
+        ("UIDevice", "currentDevice") => ctx.alloc_synth(SyntheticObj::Singleton("UIDevice".into())),
+        ("UIScreen", "mainScreen") => ctx.alloc_synth(SyntheticObj::Singleton("UIScreen".into())),
+        ("UIApplication", "sharedApplication") => {
+            ctx.alloc_synth(SyntheticObj::Singleton("UIApplication".into()))
+        }
         ("NSProcessInfo", "processInfo") => {
             ctx.alloc_synth(SyntheticObj::Singleton("NSProcessInfo".into()))
         }
@@ -2848,6 +3283,9 @@ fn dispatch_ext_class_method(
         ("NSUUID", "UUID") => ctx.alloc_synth(SyntheticObj::Singleton("NSUUID".into())),
         ("NSNotificationCenter", "defaultCenter") => {
             ctx.alloc_synth(SyntheticObj::Singleton("NSNotificationCenter".into()))
+        }
+        ("NSError", "errorWithDomain:code:userInfo:") => {
+            ctx.alloc_synth(SyntheticObj::Singleton("NSError".into()))
         }
         ("NSNull", "null") => ctx.alloc_synth(SyntheticObj::Null),
         _ => {
@@ -2870,6 +3308,10 @@ fn dispatch_nsstring_method(
     match sel {
         "length" => s.len() as u64,
         "lengthOfBytesUsingEncoding:" => s.len() as u64,
+        "characterAtIndex:" => s.as_bytes().get(a[2] as usize).copied().unwrap_or(0) as u64,
+        "stringByTrimmingCharactersInSet:" => {
+            ctx.alloc_synth(SyntheticObj::String(s.trim().to_string()))
+        }
         "UTF8String" | "cStringUsingEncoding:" => {
             if let Some(&ptr) = ctx.cstr_cache.get(&handle) {
                 return ptr;
@@ -2908,6 +3350,12 @@ fn dispatch_nsstring_method(
             ctx.cstr_cache.remove(&handle);
             handle
         }
+        "initWithFormat:arguments:" => {
+            let fmt = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
+            ctx.synth_objs.insert(handle, SyntheticObj::String(fmt));
+            ctx.cstr_cache.remove(&handle);
+            handle
+        }
         "stringByAppendingString:" => {
             let other = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
             ctx.alloc_synth(SyntheticObj::String(format!("{s}{other}")))
@@ -2918,6 +3366,24 @@ fn dispatch_nsstring_method(
                 .insert(handle, SyntheticObj::String(format!("{s}{other}")));
             ctx.cstr_cache.remove(&handle);
             0
+        }
+        "appendFormat:" => {
+            let fmt = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
+            let rendered = format_nsstring(ctx, uc, &fmt, a[3]);
+            ctx.synth_objs
+                .insert(handle, SyntheticObj::String(format!("{s}{rendered}")));
+            ctx.cstr_cache.remove(&handle);
+            0
+        }
+        "stringByReplacingOccurrencesOfString:withString:" => {
+            let from = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
+            let to = ctx.read_objc_string(uc, a[3]).unwrap_or_default();
+            let replaced = if from.is_empty() {
+                s.to_string()
+            } else {
+                s.replace(&from, &to)
+            };
+            ctx.alloc_synth(SyntheticObj::String(replaced))
         }
         "lowercaseString" => ctx.alloc_synth(SyntheticObj::String(s.to_ascii_lowercase())),
         "uppercaseString" => ctx.alloc_synth(SyntheticObj::String(s.to_ascii_uppercase())),
@@ -3059,12 +3525,21 @@ fn dispatch_nsarray_method(
         "objectAtIndex:" | "objectAtIndexedSubscript:" => {
             arr.get(a[2] as usize).copied().unwrap_or(0)
         }
-        "firstObject" => arr.first().copied().unwrap_or(0),
+        "firstObject" | "anyObject" => arr.first().copied().unwrap_or(0),
         "lastObject" => arr.last().copied().unwrap_or(0),
+        "allObjects" => ctx.alloc_synth(SyntheticObj::Array(arr.to_vec())),
         "addObject:" => {
             let mut next = arr.to_vec();
             next.push(a[2]);
             ctx.synth_objs.insert(handle, SyntheticObj::Array(next));
+            0
+        }
+        "addObjectsFromArray:" => {
+            if let Some(SyntheticObj::Array(extra)) = ctx.synth_objs.get(&a[2]).cloned() {
+                let mut next = arr.to_vec();
+                next.extend_from_slice(&extra);
+                ctx.synth_objs.insert(handle, SyntheticObj::Array(next));
+            }
             0
         }
         "containsObject:" => {
@@ -3117,6 +3592,14 @@ fn dispatch_nsdict_method(
             ctx.synth_objs.insert(handle, SyntheticObj::Dict(next));
             0
         }
+        "addEntriesFromDictionary:" => {
+            if let Some(SyntheticObj::Dict(other)) = ctx.synth_objs.get(&a[2]).cloned() {
+                let mut next = map.clone();
+                next.extend(other);
+                ctx.synth_objs.insert(handle, SyntheticObj::Dict(next));
+            }
+            0
+        }
         "allKeys" => {
             let keys: Vec<u64> = map
                 .keys()
@@ -3145,33 +3628,117 @@ fn dispatch_singleton_method(
 ) -> u64 {
     match (name, sel) {
         ("NSBundle", "bundleIdentifier") => {
-            ctx.alloc_synth(SyntheticObj::String("com.tencent.qq".into()))
+            let bid = ctx.profile.bundle_id.clone();
+            ctx.alloc_synth(SyntheticObj::String(bid))
         }
         ("NSBundle", "bundlePath" | "resourcePath") => {
-            ctx.alloc_synth(SyntheticObj::String("/Applications/QQ.app".into()))
+            let bp = ctx.profile.bundle_path.clone();
+            ctx.alloc_synth(SyntheticObj::String(bp))
         }
+        ("NSBundle", "executablePath") => {
+            let ep = ctx.profile.exec_path.clone();
+            ctx.alloc_synth(SyntheticObj::String(ep))
+        }
+        ("NSBundle", "pathForResource:ofType:") => 0,
         ("NSBundle", "infoDictionary") => {
+            let bid = ctx.profile.bundle_id.clone();
+            let sv = ctx.profile.short_version.clone();
+            let bv = ctx.profile.bundle_version.clone();
             let mut m = HashMap::new();
             m.insert(
                 "CFBundleIdentifier".into(),
-                ctx.alloc_synth(SyntheticObj::String("com.tencent.qq".into())),
+                ctx.alloc_synth(SyntheticObj::String(bid)),
             );
             m.insert(
                 "CFBundleShortVersionString".into(),
-                ctx.alloc_synth(SyntheticObj::String("7.0.1".into())),
+                ctx.alloc_synth(SyntheticObj::String(sv)),
             );
             m.insert(
                 "CFBundleVersion".into(),
-                ctx.alloc_synth(SyntheticObj::String("52892".into())),
+                ctx.alloc_synth(SyntheticObj::String(bv)),
             );
             ctx.alloc_synth(SyntheticObj::Dict(m))
         }
+        ("UIDevice", "systemVersion") => {
+            let sv = ctx.profile.system_version.clone();
+            ctx.alloc_synth(SyntheticObj::String(sv))
+        }
+        ("UIDevice", "systemName") => {
+            let sn = ctx.profile.system_name.clone();
+            ctx.alloc_synth(SyntheticObj::String(sn))
+        }
+        ("UIDevice", "model" | "localizedModel" | "name") => {
+            let m = ctx.profile.model.clone();
+            ctx.alloc_synth(SyntheticObj::String(m))
+        }
+        ("UIDevice", "userInterfaceIdiom") => ctx.profile.idiom,
+        ("UIDevice", "identifierForVendor") => {
+            ctx.alloc_synth(SyntheticObj::Singleton("NSUUID".into()))
+        }
+        ("UIDevice", "batteryLevel") => {
+            let _ = _uc.reg_write(RegisterARM64::S0 as c_int, 0.85f32.to_bits() as u64);
+            0
+        }
+        ("UIDevice", "batteryState") => 1,
+        ("UIDevice", "setBatteryMonitoringEnabled:") => 0,
+        ("UIScreen", "bounds") => {
+            // CGRect { origin: (0,0), size: (w, h) } returned in D0..D3 on ARM64
+            let (w, h) = if ctx.profile.idiom == 1 {
+                (1024.0f64, 1366.0f64)
+            } else {
+                (393.0f64, 852.0f64)
+            };
+            let _ = _uc.reg_write(RegisterARM64::D0 as c_int, 0.0f64.to_bits());
+            let _ = _uc.reg_write(RegisterARM64::D1 as c_int, 0.0f64.to_bits());
+            let _ = _uc.reg_write(RegisterARM64::D2 as c_int, w.to_bits());
+            let _ = _uc.reg_write(RegisterARM64::D3 as c_int, h.to_bits());
+            0
+        }
+        ("UIScreen", "scale") => {
+            let s = if ctx.profile.idiom == 1 { 2.0f64 } else { 3.0f64 };
+            let _ = _uc.reg_write(RegisterARM64::D0 as c_int, s.to_bits());
+            0
+        }
+        ("UIScreen", "brightness") => {
+            let _ = _uc.reg_write(RegisterARM64::D0 as c_int, 0.5f64.to_bits());
+            0
+        }
+        ("ASIdentifierManager", "advertisingIdentifier") => {
+            ctx.alloc_synth(SyntheticObj::Singleton("NSUUID".into()))
+        }
+        ("ASIdentifierManager", "isAdvertisingTrackingEnabled") => 0,
+        ("NSProcessInfo", "physicalMemory") => 6u64 * 1024 * 1024 * 1024,
+        ("NSLocale", "objectForKey:") => ctx.alloc_synth(SyntheticObj::String("CN".into())),
+        ("NSNumberFormatter", "stringFromNumber:") => {
+            if let Some(SyntheticObj::Number(n)) = ctx.synth_objs.get(&_a[2]).cloned() {
+                ctx.alloc_synth(SyntheticObj::String(n.to_string()))
+            } else {
+                ctx.alloc_synth(SyntheticObj::String("0".into()))
+            }
+        }
+        ("NSFileManager", "attributesOfFileSystemForPath:error:") => {
+            ctx.alloc_synth(SyntheticObj::Dict(HashMap::new()))
+        }
         ("NSProcessInfo", "operatingSystemVersionString") => {
-            ctx.alloc_synth(SyntheticObj::String("Version 14.5 (Build 23F79)".into()))
+            let s = if ctx.profile.is_ios {
+                format!("Version {} (Build 21F79)", ctx.profile.system_version)
+            } else {
+                "Version 14.5 (Build 23F79)".into()
+            };
+            ctx.alloc_synth(SyntheticObj::String(s))
         }
         ("NSProcessInfo", "processName") => ctx.alloc_synth(SyntheticObj::String("QQ".into())),
         ("NSProcessInfo", "hostName") => {
-            ctx.alloc_synth(SyntheticObj::String("MacBook-Pro.local".into()))
+            let h = if ctx.profile.is_ios {
+                format!("{}.local", ctx.profile.model)
+            } else {
+                "MacBook-Pro.local".into()
+            };
+            ctx.alloc_synth(SyntheticObj::String(h))
+        }
+        ("NSProcessInfo", "systemUptime") => {
+            let _ = _uc.reg_write(RegisterARM64::D0 as c_int, 86400.0f64.to_bits());
+            0
         }
         ("NSUUID", "UUIDString") => ctx.alloc_synth(SyntheticObj::String(
             "11223344-5566-4778-899A-AABBCCDDEEFF".into(),
@@ -3181,12 +3748,116 @@ fn dispatch_singleton_method(
         }
         ("NSTimeZone", "secondsFromGMT") => 28800,
         ("NSLocale", "localeIdentifier") => ctx.alloc_synth(SyntheticObj::String("zh_CN".into())),
-        ("NSNotificationCenter", "addObserver:selector:name:object:") => 0,
-        ("NSUserDefaults", "dataForKey:" | "objectForKey:" | "stringForKey:") => 0,
-        ("NSUserDefaults", "setObject:forKey:" | "synchronize") => 1,
+        ("NSNotificationCenter", "addObserver:selector:name:object:" | "addObserverForName:object:queue:usingBlock:") => 0,
+        ("NSUserDefaults", "dataForKey:" | "objectForKey:" | "stringForKey:" | "dictionaryForKey:") => 0,
+        ("NSUserDefaults", "initWithSuiteName:") => {
+            ctx.alloc_synth(SyntheticObj::Singleton("NSUserDefaults".into()))
+        }
+        ("NSUserDefaults", "setObject:forKey:" | "synchronize" | "removeObjectForKey:") => 1,
+        ("NSError", "description" | "localizedDescription") => {
+            ctx.alloc_synth(SyntheticObj::String("Error".into()))
+        }
+        ("NSFileManager", "fileExistsAtPath:" | "fileExistsAtPath:isDirectory:") => 0,
+        ("UIApplication", "applicationState") => 0, // UIApplicationStateActive
         _ => {
             if ctx.unimpl_logged.insert(format!("-[{name} {sel}]")) {
                 eprintln!("[pc-mac] UNIMPL singleton -[{name} {sel}]");
+            }
+            0
+        }
+    }
+}
+
+fn dispatch_ios_delegate_method(
+    ctx: &mut MacEmuCtx,
+    uc: &UcArm64,
+    sel: &str,
+    a: [u64; 8],
+) -> u64 {
+    match sel {
+        "sendMessageWithCmd:data:callbackId:" => {
+            let cmd = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
+            let body = ctx.read_objc_data(uc, a[3]).unwrap_or_default();
+            let callback_id = a[4] as i64;
+            if ctx.debug {
+                eprintln!(
+                    "[ios] channel sendMessage cmd={cmd:?} body={}B callback_id={callback_id}",
+                    body.len()
+                );
+            }
+            ctx.pending_callbacks.push(SsoPacket {
+                cmd,
+                body: crate::crypto::hex::encode_lower(&body),
+                callback_id,
+            });
+            1
+        }
+        "getIsLogin" => 1,
+        "setStringValue:forKey:" => {
+            let val = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
+            let key = ctx.read_objc_string(uc, a[3]).unwrap_or_default();
+            ctx.delegate_kv_str.insert(key, val);
+            1
+        }
+        "getStringValueForKey:" => {
+            let key = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
+            if let Some(val) = ctx.delegate_kv_str.get(&key).cloned() {
+                ctx.alloc_synth(SyntheticObj::String(val))
+            } else {
+                0
+            }
+        }
+        "setBytesValue:forKey:" => {
+            let val = ctx.read_objc_data(uc, a[2]).unwrap_or_default();
+            let key = ctx.read_objc_string(uc, a[3]).unwrap_or_default();
+            ctx.delegate_kv_bytes.insert(key, val);
+            1
+        }
+        "getBytesValueForKey:" => {
+            let key = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
+            if let Some(val) = ctx.delegate_kv_bytes.get(&key).cloned() {
+                ctx.alloc_synth(SyntheticObj::Data(val))
+            } else {
+                0
+            }
+        }
+        "setDictValueForKey:forKey:" => {
+            let key = ctx.read_objc_string(uc, a[3]).unwrap_or_default();
+            ctx.delegate_kv_dict.insert(key, a[2]);
+            1
+        }
+        "getDictValueForKey:" => {
+            let key = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
+            ctx.delegate_kv_dict.get(&key).copied().unwrap_or(0)
+        }
+        "logHandler" => 0,
+        "onCMDWhiteListUpdate" | "updateGuid" | "asyncGetGuid:" | "updateQ36" => 0,
+        "continuousCrashCount" => 0,
+        "respondsToSelector:" => {
+            let q = uc.read_cstr(a[2], 256).unwrap_or_default();
+            u64::from(matches!(
+                q.as_str(),
+                "sendMessageWithCmd:data:callbackId:"
+                    | "getIsLogin"
+                    | "setStringValue:forKey:"
+                    | "getStringValueForKey:"
+                    | "setBytesValue:forKey:"
+                    | "getBytesValueForKey:"
+                    | "setDictValueForKey:forKey:"
+                    | "getDictValueForKey:"
+                    | "logHandler"
+                    | "onCMDWhiteListUpdate"
+                    | "updateGuid"
+                    | "asyncGetGuid:"
+                    | "updateQ36"
+                    | "continuousCrashCount"
+            ))
+        }
+        "retain" | "autorelease" | "self" => a[0],
+        "release" => 0,
+        _ => {
+            if ctx.debug && ctx.unimpl_logged.insert(format!("-[IosDelegate {sel}]")) {
+                eprintln!("[ios] UNIMPL delegate method {sel}");
             }
             0
         }
@@ -3452,7 +4123,1125 @@ fn next_prime(n: u64) -> u64 {
     }
 }
 
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
 #[allow(dead_code)]
 fn _unused_anyhow_marker() {
     let _ = anyhow!("ok");
+}
+
+struct MappedSeg {
+    vm_start: u64,
+    vm_end: u64,
+    prot: u32,
+    mem: HostMmap,
+}
+
+impl MappedSeg {
+    fn slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.mem.as_ptr().cast::<u8>(), self.mem.len()) }
+    }
+
+    fn write_u64(&mut self, va: u64, val: u64) -> bool {
+        if va < self.vm_start || va + 8 > self.vm_end {
+            return false;
+        }
+        let off = (va - self.vm_start) as usize;
+        let s = self.mem.as_mut_slice();
+        if off + 8 <= s.len() {
+            s[off..off + 8].copy_from_slice(&val.to_le_bytes());
+            return true;
+        }
+        false
+    }
+}
+
+fn segs_read_u64(segs: &[MappedSeg], va: u64) -> Option<u64> {
+    for seg in segs {
+        if va >= seg.vm_start && va + 8 <= seg.vm_end {
+            let off = (va - seg.vm_start) as usize;
+            let s = seg.slice();
+            return s
+                .get(off..off + 8)
+                .map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+        }
+    }
+    None
+}
+
+fn segs_read_u32(segs: &[MappedSeg], va: u64) -> Option<u32> {
+    for seg in segs {
+        if va >= seg.vm_start && va + 4 <= seg.vm_end {
+            let off = (va - seg.vm_start) as usize;
+            let s = seg.slice();
+            return s
+                .get(off..off + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        }
+    }
+    None
+}
+
+fn segs_read_i32(segs: &[MappedSeg], va: u64) -> Option<i32> {
+    segs_read_u32(segs, va).map(|v| v as i32)
+}
+
+fn segs_read_cstr(segs: &[MappedSeg], va: u64) -> String {
+    for seg in segs {
+        if va >= seg.vm_start && va < seg.vm_end {
+            let off = (va - seg.vm_start) as usize;
+            let s = seg.slice();
+            if off >= s.len() {
+                return String::new();
+            }
+            let max_end = (off + 512).min(s.len());
+            let end = s[off..max_end]
+                .iter()
+                .position(|&b| b == 0)
+                .map(|p| off + p)
+                .unwrap_or(max_end);
+            return String::from_utf8_lossy(&s[off..end]).into_owned();
+        }
+    }
+    String::new()
+}
+
+fn segs_write_u64(segs: &mut [MappedSeg], va: u64, val: u64) {
+    for seg in segs {
+        if seg.write_u64(va, val) {
+            return;
+        }
+    }
+}
+
+fn parse_ios_method_list(
+    segs: &[MappedSeg],
+    ml_va: u64,
+    out: &mut HashMap<String, u64>,
+) {
+    if ml_va == 0 {
+        return;
+    }
+    let Some(entsize_flags) = segs_read_u32(segs, ml_va) else {
+        return;
+    };
+    let Some(count) = segs_read_u32(segs, ml_va + 4) else {
+        return;
+    };
+    let is_small = (entsize_flags & 0x8000_0000) != 0;
+    let is_direct = (entsize_flags & 0x4000_0000) != 0;
+    let entsize = (entsize_flags & 0xffff) as u64;
+    if entsize == 0 {
+        return;
+    }
+    for i in 0..(count as u64).min(2048) {
+        let e_va = ml_va + 8 + i * entsize;
+        if is_small {
+            let Some(name_rel) = segs_read_i32(segs, e_va) else {
+                break;
+            };
+            let Some(imp_rel) = segs_read_i32(segs, e_va + 8) else {
+                break;
+            };
+            let sel_va = (e_va as i64 + name_rel as i64) as u64;
+            let sel_name = if is_direct {
+                segs_read_cstr(segs, sel_va)
+            } else if let Some(ptr) = segs_read_u64(segs, sel_va) {
+                segs_read_cstr(segs, ptr)
+            } else {
+                segs_read_cstr(segs, sel_va)
+            };
+            let imp_va = ((e_va as i64) + 8 + imp_rel as i64) as u64;
+            if !sel_name.is_empty() {
+                out.insert(sel_name, imp_va);
+            }
+        } else {
+            let Some(name_va) = segs_read_u64(segs, e_va) else {
+                break;
+            };
+            let Some(imp_va) = segs_read_u64(segs, e_va + 16) else {
+                break;
+            };
+            let sel_name = segs_read_cstr(segs, name_va);
+            if !sel_name.is_empty() {
+                out.insert(sel_name, imp_va);
+            }
+        }
+    }
+}
+
+fn parse_ios_objc_classes(
+    segs: &[MappedSeg],
+    cl_va: u64,
+    cl_sz: u64,
+    out: &mut HashMap<u64, ObjcClassInfo>,
+    by_name: &mut HashMap<String, u64>,
+) {
+    let count = (cl_sz / 8) as usize;
+    for i in 0..count {
+        let Some(cls_va) = segs_read_u64(segs, cl_va + (i as u64) * 8) else {
+            continue;
+        };
+        let Some(isa_va) = segs_read_u64(segs, cls_va) else {
+            continue;
+        };
+        let Some(super_va) = segs_read_u64(segs, cls_va + 8) else {
+            continue;
+        };
+        let Some(bits) = segs_read_u64(segs, cls_va + 32) else {
+            continue;
+        };
+        let ro_va = bits & !7;
+        let Some(name_va) = segs_read_u64(segs, ro_va + 24) else {
+            continue;
+        };
+        let name = segs_read_cstr(segs, name_va);
+        if !(name.starts_with("FGE")
+            || name.starts_with("O3")
+            || name.starts_with("QQSec")
+            || name.starts_with("Est"))
+        {
+            continue;
+        }
+        let instance_size = segs_read_u32(segs, ro_va + 8).unwrap_or(64) as usize;
+        let inst_ml_va = segs_read_u64(segs, ro_va + 32).unwrap_or(0);
+        let mut instance_methods = HashMap::new();
+        parse_ios_method_list(segs, inst_ml_va, &mut instance_methods);
+
+        let mut class_methods = HashMap::new();
+        if let Some(m_bits) = segs_read_u64(segs, isa_va + 32) {
+            let m_ro_va = m_bits & !7;
+            if let Some(cls_ml_va) = segs_read_u64(segs, m_ro_va + 32) {
+                parse_ios_method_list(segs, cls_ml_va, &mut class_methods);
+            }
+        }
+        by_name.insert(name.clone(), cls_va);
+        out.insert(
+            cls_va,
+            ObjcClassInfo {
+                name,
+                superclass: super_va,
+                instance_size,
+                instance_methods,
+                class_methods,
+            },
+        );
+    }
+}
+
+fn apply_ios_dyld_bind<F>(
+    stream: &[u8],
+    seg_vms: &[u64],
+    mapped: &mut [MappedSeg],
+    skip_ranges: &[(u64, u64)],
+    resolve: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&str, u64) -> Result<Option<u64>>,
+{
+    let mut p = 0usize;
+    let end = stream.len();
+    let mut seg_idx = 0usize;
+    let mut seg_off = 0u64;
+    let mut addend = 0i64;
+    let mut sym = String::new();
+
+    let mut do_bind = |mapped: &mut [MappedSeg],
+                       seg_idx: usize,
+                       seg_off: u64,
+                       sym: &str,
+                       addend: i64|
+     -> Result<()> {
+        if sym.is_empty() {
+            return Ok(());
+        }
+        let base = seg_vms.get(seg_idx).copied().unwrap_or(0);
+        let va = base.wrapping_add(seg_off);
+        for &(s, e) in skip_ranges {
+            if va >= s && va < e {
+                return Ok(());
+            }
+        }
+        if let Some(val) = resolve(sym, va)? {
+            segs_write_u64(mapped, va, val.wrapping_add(addend as u64));
+        }
+        Ok(())
+    };
+
+    while p < end {
+        let byte = stream[p];
+        p += 1;
+        let op = byte & 0xf0;
+        let imm = byte & 0x0f;
+        match op {
+            0x00 => {}
+            0x10 | 0x30 | 0x50 => {}
+            0x20 => {
+                let _ = read_uleb(stream, &mut p);
+            }
+            0x40 => {
+                let nul = stream[p..end]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map(|i| p + i)
+                    .unwrap_or(end);
+                sym = String::from_utf8_lossy(&stream[p..nul]).into_owned();
+                p = (nul + 1).min(end);
+            }
+            0x60 => addend = read_sleb(stream, &mut p),
+            0x70 => {
+                seg_idx = imm as usize;
+                seg_off = read_uleb(stream, &mut p);
+            }
+            0x80 => seg_off = seg_off.wrapping_add(read_uleb(stream, &mut p)),
+            0x90 => {
+                do_bind(mapped, seg_idx, seg_off, &sym, addend)?;
+                seg_off += 8;
+            }
+            0xa0 => {
+                let skip = read_uleb(stream, &mut p);
+                do_bind(mapped, seg_idx, seg_off, &sym, addend)?;
+                seg_off = seg_off.wrapping_add(8 + skip);
+            }
+            0xb0 => {
+                do_bind(mapped, seg_idx, seg_off, &sym, addend)?;
+                seg_off = seg_off.wrapping_add(8 + (imm as u64) * 8);
+            }
+            0xc0 => {
+                let count = read_uleb(stream, &mut p);
+                let skip = read_uleb(stream, &mut p);
+                for _ in 0..count {
+                    do_bind(mapped, seg_idx, seg_off, &sym, addend)?;
+                    seg_off = seg_off.wrapping_add(8 + skip);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Local Unicorn ARM64 signer for iOS (iPhone / iPad) QQ Mach-O executables (`Payload/QQ.app/QQ`).
+pub struct IosSigner {
+    uc: Box<UcArm64>,
+    ctx: Box<MacEmuCtx>,
+    bundle: IosBundleInfo,
+    fgesdk_cls: u64,
+    fgesdk_ctx_cls: u64,
+    delegate_handle: u64,
+    initialized: bool,
+    last_ctx_key: Option<(String, String, String, String)>,
+}
+
+unsafe impl Send for IosSigner {}
+
+impl IosSigner {
+    pub fn load(
+        binary_path: &Path,
+        device_family: IosDeviceFamily,
+        bundle: IosBundleInfo,
+        debug: bool,
+    ) -> Result<Self> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let mut file = std::fs::File::open(binary_path)
+            .with_context(|| format!("Open iOS QQ binary {}", binary_path.display()))?;
+        let file_len = file.metadata()?.len();
+        ensure!(file_len >= 4096, "iOS QQ binary too small");
+
+        // Read Mach-O header + load commands (up to 64 KB)
+        let hdr_len = (file_len as usize).min(64 * 1024);
+        let mut hdr = vec![0u8; hdr_len];
+        file.read_exact(&mut hdr)?;
+        ensure!(
+            le_u32(&hdr, 0)? == MH_MAGIC_64 && le_u32(&hdr, 4)? == CPU_TYPE_ARM64,
+            "Expected an arm64 iOS Mach-O executable at {}",
+            binary_path.display()
+        );
+        let ncmds = le_u32(&hdr, 16)? as usize;
+        let sizeofcmds = le_u32(&hdr, 20)? as usize;
+        if 32 + sizeofcmds > hdr.len() {
+            hdr.resize(32 + sizeofcmds, 0);
+            file.seek(SeekFrom::Start(0))?;
+            file.read_exact(&mut hdr)?;
+        }
+
+        let mut segments: Vec<(MachoSegment, u32)> = Vec::new();
+        let mut dyld_info: Option<[u32; 10]> = None;
+        let mut mod_init_sect: Option<(u64, u64)> = None;
+        let mut objc_classlist_sect: Option<(u64, u64)> = None;
+        let mut cfstring_range = (0u64, 0u64);
+        let mut intobj_range = (0u64, 0u64);
+        let mut arrayobj_range = (0u64, 0u64);
+        let mut dictobj_range = (0u64, 0u64);
+        let mut objc_data_range = (0u64, 0u64);
+        let mut doubleobj_range = (0u64, 0u64);
+        let mut floatobj_range = (0u64, 0u64);
+        let mut max_va = IMAGE_BASE;
+
+        let mut pos = 32usize;
+        for _ in 0..ncmds {
+            let cmd = le_u32(&hdr, pos)?;
+            let cmdsize = le_u32(&hdr, pos + 4)? as usize;
+            if cmd == LC_SEGMENT_64 {
+                let name = String::from_utf8_lossy(&hdr[pos + 8..pos + 24])
+                    .trim_end_matches('\0')
+                    .to_string();
+                let vmaddr = le_u64(&hdr, pos + 24)?;
+                let vmsize = le_u64(&hdr, pos + 32)?;
+                let fileoff = le_u64(&hdr, pos + 40)?;
+                let filesize = le_u64(&hdr, pos + 48)?;
+                let initprot = le_u32(&hdr, pos + 60)?;
+                let nsects = le_u32(&hdr, pos + 64)? as usize;
+                if name != "__PAGEZERO" && name != "__LINKEDIT" {
+                    max_va = max_va.max(align_up_u64(vmaddr + vmsize, 0x4000));
+                }
+                for si in 0..nsects {
+                    let so = pos + 72 + si * 80;
+                    let sname = String::from_utf8_lossy(&hdr[so..so + 16])
+                        .trim_end_matches('\0')
+                        .to_string();
+                    let saddr = le_u64(&hdr, so + 32)?;
+                    let ssize = le_u64(&hdr, so + 40)?;
+                    match sname.as_str() {
+                        "__mod_init_func" => mod_init_sect = Some((saddr, ssize)),
+                        "__objc_classlist" => objc_classlist_sect = Some((saddr, ssize)),
+                        "__cfstring" => cfstring_range = (saddr, saddr + ssize),
+                        "__objc_intobj" => intobj_range = (saddr, saddr + ssize),
+                        "__objc_doubleobj" => doubleobj_range = (saddr, saddr + ssize),
+                        "__objc_floatobj" => floatobj_range = (saddr, saddr + ssize),
+                        "__objc_arrayobj" => arrayobj_range = (saddr, saddr + ssize),
+                        "__objc_dictobj" => dictobj_range = (saddr, saddr + ssize),
+                        "__objc_data" => objc_data_range = (saddr, saddr + ssize),
+                        _ => {}
+                    }
+                }
+                segments.push((
+                    MachoSegment {
+                        name,
+                        vmaddr,
+                        vmsize,
+                        fileoff,
+                        filesize,
+                    },
+                    initprot,
+                ));
+            } else if cmd == LC_DYLD_INFO || cmd == LC_DYLD_INFO_ONLY {
+                let mut vals = [0u32; 10];
+                for (i, v) in vals.iter_mut().enumerate() {
+                    *v = le_u32(&hdr, pos + 8 + i * 4)?;
+                }
+                dyld_info = Some(vals);
+            }
+            pos += cmdsize;
+        }
+
+        ensure!(
+            max_va < HEAP_BASE,
+            "iOS binary image end {max_va:#x} overlaps HEAP_BASE {HEAP_BASE:#x}"
+        );
+
+        // Zero-copy mmap every loadable segment (excluding __PAGEZERO and __LINKEDIT)
+        let mut mapped: Vec<MappedSeg> = Vec::new();
+        for (seg, initprot) in &segments {
+            if seg.name == "__PAGEZERO" || seg.name == "__LINKEDIT" || seg.vmsize == 0 {
+                continue;
+            }
+            let prot = if (*initprot & 4) != 0 {
+                Prot::ALL.0
+            } else {
+                Prot::READ.0 | Prot::WRITE.0
+            };
+            if seg.filesize > 0 {
+                let file_aligned = align_up_u64(seg.filesize, 0x1000);
+                let mem = HostMmap::from_file_range(&file, seg.fileoff, file_aligned as usize)?;
+                mapped.push(MappedSeg {
+                    vm_start: seg.vmaddr,
+                    vm_end: seg.vmaddr + file_aligned,
+                    prot,
+                    mem,
+                });
+                let vm_aligned = align_up_u64(seg.vmsize, 0x1000);
+                if vm_aligned > file_aligned {
+                    let bss_len = (vm_aligned - file_aligned) as usize;
+                    let bss = HostMmap::new(bss_len)?;
+                    mapped.push(MappedSeg {
+                        vm_start: seg.vmaddr + file_aligned,
+                        vm_end: seg.vmaddr + vm_aligned,
+                        prot: Prot::READ.0 | Prot::WRITE.0,
+                        mem: bss,
+                    });
+                }
+            } else {
+                let vm_aligned = align_up_u64(seg.vmsize, 0x1000);
+                let bss = HostMmap::new(vm_aligned as usize)?;
+                mapped.push(MappedSeg {
+                    vm_start: seg.vmaddr,
+                    vm_end: seg.vmaddr + vm_aligned,
+                    prot: Prot::READ.0 | Prot::WRITE.0,
+                    mem: bss,
+                });
+            }
+        }
+
+        let mut uc = Box::new(UcArm64::new()?);
+        let prot_rw = Prot::READ.0 | Prot::WRITE.0;
+        let prot_all = Prot::ALL.0;
+        uc.mem_map(HEAP_BASE, HEAP_SIZE, prot_rw)?;
+        uc.mem_map(STACK_BASE, STACK_SIZE, prot_rw)?;
+        uc.mem_map(STUB_BASE, STUB_SIZE, prot_all)?;
+        uc.mem_map(TLS_BASE, TLS_SIZE, prot_rw)?;
+        uc.mem_map(RET_ADDR, 0x4000, prot_all)?;
+        uc.mem_map(SCRATCH_BASE, SCRATCH_SIZE, prot_rw)?;
+        uc.write_u32(RET_ADDR, ARM64_NOP)?;
+        uc.reg_write(reg64::TPIDR_EL0, TLS_BASE)?;
+
+        let profile = DarwinProfile::ios(device_family, &bundle);
+        let stack_guard_addr = SCRATCH_BASE + 0x100;
+        uc.write_u64(stack_guard_addr, 0x59a3_7c1d_4e8b_0200)?;
+        let errno_addr = SCRATCH_BASE + 0x110;
+        uc.write_u32(errno_addr, 0)?;
+        let environ_addr = SCRATCH_BASE + 0x120;
+        uc.write_u64(environ_addr, SCRATCH_BASE + 0x128)?;
+        uc.write_u64(SCRATCH_BASE + 0x128, 0)?;
+        let exec_path_addr = SCRATCH_BASE + 0x180;
+        uc.mem_write(exec_path_addr, profile.exec_path.as_bytes())?;
+        uc.mem_write(exec_path_addr + profile.exec_path.len() as u64, &[0])?;
+        let dummy_data_base = SCRATCH_BASE + 0x300;
+        let mut next_dummy_data = dummy_data_base;
+
+        let mut stubs = Arm64StubTable::new();
+        let storage_read_cb = stubs.intern(&uc, "__reqsign_storage_read")?;
+        let storage_write_cb = stubs.intern(&uc, "__reqsign_storage_write")?;
+        let storage_free_cb = stubs.intern(&uc, "__reqsign_storage_free")?;
+        let channel_cb = stubs.intern(&uc, "__reqsign_channel_send")?;
+        let ffi_ret_stub = stubs.intern(&uc, "__reqsign_ffi_ret")?;
+
+        let mut ext_classes: HashMap<u64, String> = HashMap::new();
+        let mut ext_class_by_name: HashMap<String, u64> = HashMap::new();
+        let mut next_ext_class = OBJC_CLASS_BASE;
+        let mut intern_ext = |name: &str| -> u64 {
+            if let Some(&h) = ext_class_by_name.get(name) {
+                return h;
+            }
+            let h = next_ext_class;
+            next_ext_class += 16;
+            ext_classes.insert(h, name.to_string());
+            ext_class_by_name.insert(name.to_string(), h);
+            h
+        };
+        let cfstring_class_addr = intern_ext("NSConstantString");
+        let global_block_addr = next_dummy_data;
+        next_dummy_data += 16;
+        let stack_block_addr = next_dummy_data;
+        next_dummy_data += 16;
+        let mut synth_objs: HashMap<u64, SyntheticObj> = HashMap::new();
+        let mut next_synth_obj = OBJC_OBJ_BASE;
+        let mut ext_const_slots: HashMap<String, u64> = HashMap::new();
+
+        // Apply dyld bind / weak_bind / lazy_bind (slide == 0 so rebase is a no-op!)
+        let seg_vms: Vec<u64> = segments.iter().map(|(s, _)| s.vmaddr).collect();
+        let skip_ranges = [
+            cfstring_range,
+            intobj_range,
+            doubleobj_range,
+            floatobj_range,
+            arrayobj_range,
+            dictobj_range,
+            objc_data_range,
+        ];
+        if let Some(info) = dyld_info {
+            let [_, _, bind_off, bind_sz, weak_off, weak_sz, lazy_off, lazy_sz, _, _] = info;
+            let mut resolve_bind = |sym: &str, _va: u64| -> Result<Option<u64>> {
+                if matches!(
+                    sym,
+                    "___CFConstantStringClassReference"
+                        | "__objc_empty_cache"
+                        | "_swift_deletedMethodError"
+                ) || sym.starts_with("_OBJC_METACLASS_$_")
+                {
+                    return Ok(None);
+                }
+                if let Some(cls) = sym.strip_prefix("_OBJC_CLASS_$_") {
+                    return Ok(Some(intern_ext(cls)));
+                }
+                match sym {
+                    "___stack_chk_guard" => Ok(Some(stack_guard_addr)),
+                    "__NSConcreteGlobalBlock" => Ok(Some(global_block_addr)),
+                    "__NSConcreteStackBlock" => Ok(Some(stack_block_addr)),
+                    "___stderrp" | "___stdoutp" | "___stdinp" | "_kCFAllocatorDefault"
+                    | "_kCFBooleanTrue" | "_kCFBooleanFalse" | "_kCFTypeDictionaryKeyCallBacks"
+                    | "_kCFTypeDictionaryValueCallBacks" => {
+                        let a = next_dummy_data;
+                        next_dummy_data += 16;
+                        Ok(Some(a))
+                    }
+                    _ if sym.starts_with("_kSec")
+                        || sym.starts_with("_kCF")
+                        || (sym.starts_with("_NS") && sym.ends_with("Notification"))
+                        || (sym.starts_with("_UI") && sym.ends_with("Notification")) =>
+                    {
+                        if let Some(&slot) = ext_const_slots.get(sym) {
+                            return Ok(Some(slot));
+                        }
+                        let h = next_synth_obj;
+                        next_synth_obj += 16;
+                        let clean = sym.strip_prefix('_').unwrap_or(sym).to_string();
+                        synth_objs.insert(h, SyntheticObj::String(clean));
+                        let slot = next_dummy_data;
+                        next_dummy_data += 16;
+                        uc.write_u64(slot, h)?;
+                        ext_const_slots.insert(sym.to_string(), slot);
+                        Ok(Some(slot))
+                    }
+                    _ => Ok(Some(stubs.intern(&uc, sym)?)),
+                }
+            };
+
+            for (off, sz) in [(bind_off, bind_sz), (weak_off, weak_sz), (lazy_off, lazy_sz)] {
+                if sz == 0 {
+                    continue;
+                }
+                let mut stream = vec![0u8; sz as usize];
+                file.seek(SeekFrom::Start(off as u64))?;
+                file.read_exact(&mut stream)?;
+                apply_ios_dyld_bind(&stream, &seg_vms, &mut mapped, &skip_ranges, &mut resolve_bind)?;
+            }
+        }
+
+        // Parse FGE* / O3* / QQSec* ObjC classes directly from mapped segments
+        let mut int_classes: HashMap<u64, ObjcClassInfo> = HashMap::new();
+        let mut int_class_by_name: HashMap<String, u64> = HashMap::new();
+        if let Some((cl_va, cl_sz)) = objc_classlist_sect {
+            parse_ios_objc_classes(&mapped, cl_va, cl_sz, &mut int_classes, &mut int_class_by_name);
+        }
+        let fgesdk_cls = *int_class_by_name
+            .get("FGESDK")
+            .context("Could not find FGESDK ObjC class in iOS QQ binary")?;
+        let fgesdk_ctx_cls = *int_class_by_name
+            .get("FGESDKContext")
+            .context("Could not find FGESDKContext ObjC class in iOS QQ binary")?;
+
+        let fgesdk_anchor = int_classes[&fgesdk_cls]
+            .class_methods
+            .get("getSecurityInfoWithModuleId:data:uin:seq:")
+            .copied()
+            .context("FGESDK missing getSecurityInfoWithModuleId:data:uin:seq:")?;
+
+        // Collect FEKit/FGE __mod_init_func static initializers (within +/- 0x200000 of FGESDK)
+        let mut fekit_inits = Vec::new();
+        if let Some((mi_va, mi_sz)) = mod_init_sect {
+            let count = (mi_sz / 8) as usize;
+            for i in 0..count {
+                if let Some(fn_ptr) = segs_read_u64(&mapped, mi_va + (i as u64) * 8) {
+                    if fn_ptr.abs_diff(fgesdk_anchor) < 0x20_0000 {
+                        fekit_inits.push(fn_ptr);
+                    }
+                }
+            }
+        }
+        if debug {
+            eprintln!(
+                "[ios-{}] loaded {} FGE/O3 ObjC classes, {} __mod_init_func inits, FGESDK={:#x} sign={:#x}",
+                device_family.as_str(),
+                int_classes.len(),
+                fekit_inits.len(),
+                fgesdk_cls,
+                fgesdk_anchor
+            );
+        }
+
+        // Map all segments into Unicorn zero-copy
+        for seg in mapped {
+            uc.mem_map_host(seg.vm_start, seg.mem, seg.prot)?;
+        }
+
+        let uc_ptr: *const UcArm64 = &*uc;
+        let mut ctx = Box::new(MacEmuCtx {
+            uc: uc_ptr,
+            heap: GuestHeap::new(HEAP_BASE, HEAP_SIZE as u64),
+            stubs,
+            image_base: IMAGE_BASE,
+            image_end: max_va,
+            cfstring_class_addr,
+            cfstring_range,
+            intobj_range,
+            arrayobj_range,
+            dictobj_range,
+            profile,
+            errno_addr,
+            environ_addr,
+            exec_path_addr,
+            ext_classes,
+            ext_class_by_name,
+            next_ext_class,
+            int_classes,
+            int_class_by_name,
+            synth_objs,
+            next_synth_obj,
+            cstr_cache: HashMap::new(),
+            data_cache: HashMap::new(),
+            ffi_types: HashMap::new(),
+            ffi_cifs: HashMap::new(),
+            ffi_ret_stub,
+            kv_store: HashMap::new(),
+            delegate_kv_str: HashMap::new(),
+            delegate_kv_bytes: HashMap::new(),
+            delegate_kv_dict: HashMap::new(),
+            pending_callbacks: Vec::new(),
+            current_guid: String::new(),
+            storage_read_cb,
+            storage_write_cb,
+            storage_free_cb,
+            channel_cb,
+            tls_keys: HashMap::new(),
+            next_tls_key: 1,
+            unimpl_logged: HashSet::new(),
+            debug,
+            last_fault: None,
+            rand_state: 0x9e37_79b9_7f4a_7c15,
+        });
+        let delegate_handle = ctx.alloc_synth(SyntheticObj::IosDelegate);
+
+        let ctx_ptr: *mut c_void = (&mut *ctx as *mut MacEmuCtx).cast();
+        uc.add_intr_hook(mac_intr_hook, ctx_ptr)?;
+        uc.add_mem_invalid_hook(mac_mem_invalid_hook, ctx_ptr)?;
+
+        let mut signer = Self {
+            uc,
+            ctx,
+            bundle,
+            fgesdk_cls,
+            fgesdk_ctx_cls,
+            delegate_handle,
+            initialized: false,
+            last_ctx_key: None,
+        };
+
+        for fn_ptr in fekit_inits {
+            let r = signer.call_arm64_stack(fn_ptr, &[], &[]);
+            if debug {
+                if let Err(e) = r {
+                    eprintln!("[ios] mod_init {fn_ptr:#x} err: {e}");
+                }
+            }
+        }
+
+        Ok(signer)
+    }
+
+    fn call_arm64_stack(&mut self, target: u64, args: &[u64], stack_args: &[u64]) -> Result<u64> {
+        self.ctx.last_fault = None;
+        let arg_regs = [
+            reg64::X0,
+            reg64::X1,
+            reg64::X2,
+            reg64::X3,
+            reg64::X4,
+            reg64::X5,
+            reg64::X6,
+            reg64::X7,
+        ];
+        for (i, &r) in arg_regs.iter().enumerate() {
+            self.uc.reg_write(r, args.get(i).copied().unwrap_or(0))?;
+        }
+        let sp = if stack_args.is_empty() {
+            STACK_TOP
+        } else {
+            let bytes = align_up(stack_args.len() * 8, 16) as u64;
+            let sp = STACK_TOP - bytes;
+            for (i, &v) in stack_args.iter().enumerate() {
+                self.uc.write_u64(sp + (i as u64) * 8, v)?;
+            }
+            sp
+        };
+        self.uc.reg_write(reg64::SP, sp)?;
+        self.uc.reg_write(reg64::FP, 0)?;
+        self.uc.reg_write(reg64::LR, RET_ADDR)?;
+
+        let res = self.uc.emu_start(target, RET_ADDR, 60_000_000, 0);
+        if let Err(e) = res {
+            let fault = self.ctx.last_fault.take().unwrap_or_default();
+            bail!(
+                "iOS ARM64 emu failed calling {target:#x}: {e} | {fault} | {}",
+                self.uc.dump_regs()
+            );
+        }
+        let pc = self.uc.reg_read(reg64::PC)?;
+        if pc != RET_ADDR {
+            bail!(
+                "iOS ARM64 emu did not reach RET_ADDR (stopped at pc={pc:#x}, off={:#x}) | {}",
+                pc.saturating_sub(IMAGE_BASE),
+                self.uc.dump_regs()
+            );
+        }
+        self.uc.reg_read(reg64::X0)
+    }
+
+    fn make_fge_context(&mut self, qua: &str, uin: &str, guid: &str, q36: &str) -> Result<u64> {
+        let info = self
+            .ctx
+            .int_classes
+            .get(&self.fgesdk_ctx_cls)
+            .cloned()
+            .context("Missing FGESDKContext class")?;
+        let sz = info.instance_size.max(256);
+        let obj = self
+            .ctx
+            .heap
+            .alloc(sz, 16)
+            .context("Out of guest heap for FGESDKContext")?;
+        self.uc.mem_write(obj, &vec![0u8; sz])?;
+        self.uc.write_u64(obj, self.fgesdk_ctx_cls)?;
+
+        let s_qua = self.ctx.alloc_synth(SyntheticObj::String(qua.to_string()));
+        let s_uin = self.ctx.alloc_synth(SyntheticObj::String(uin.to_string()));
+        let s_guid = self.ctx.alloc_synth(SyntheticObj::String(guid.to_string()));
+        let s_q36 = self.ctx.alloc_synth(SyntheticObj::String(q36.to_string()));
+
+        for (sel, val) in [
+            ("setQua:", s_qua),
+            ("setUin:", s_uin),
+            ("setGuid:", s_guid),
+            ("setQ36:", s_q36),
+        ] {
+            if let Some(imp) = self.ctx.lookup_internal_imp(self.fgesdk_ctx_cls, sel, false) {
+                self.call_arm64_stack(imp, &[obj, 0, val], &[])?;
+            }
+        }
+        Ok(obj)
+    }
+
+    pub fn ensure_init(&mut self, qua: &str, uin: &str, guid: &str, q36: &str) -> Result<()> {
+        let key = (
+            qua.to_string(),
+            uin.to_string(),
+            guid.to_string(),
+            q36.to_string(),
+        );
+        if self.initialized && self.last_ctx_key.as_ref() == Some(&key) {
+            return Ok(());
+        }
+        self.ctx.current_guid = guid.to_string();
+        let ctx_obj = self.make_fge_context(qua, uin, guid, q36)?;
+
+        if !self.initialized {
+            let init_imp = self
+                .ctx
+                .lookup_internal_imp(
+                    self.fgesdk_cls,
+                    "initSDKWithContext:channelDelegate:loggerDelegate:persistentDelegate:crashDataDelegate:notifyHostDelegate:networkAvailable:",
+                    true,
+                )
+                .context("FGESDK missing initSDKWithContext:...")?;
+            let del = self.delegate_handle;
+            if self.ctx.debug {
+                eprintln!("[ios] calling initSDKWithContext:...");
+            }
+            self.call_arm64_stack(
+                init_imp,
+                &[self.fgesdk_cls, 0, ctx_obj, del, 0, del, del, del],
+                &[1], // networkAvailable = YES
+            )?;
+            if self.ctx.debug {
+                eprintln!("[ios] initSDKWithContext finished!");
+            }
+            self.initialized = true;
+        } else if let Some(upd_imp) =
+            self.ctx
+                .lookup_internal_imp(self.fgesdk_cls, "updateInfoWithContext:", true)
+        {
+            self.call_arm64_stack(upd_imp, &[self.fgesdk_cls, 0, ctx_obj], &[])?;
+        }
+        self.last_ctx_key = Some(key);
+        Ok(())
+    }
+
+    pub fn sign(
+        &mut self,
+        cmd: &str,
+        body: &[u8],
+        seq: i32,
+        qua: &str,
+        uin: &str,
+        guid: &str,
+        q36: &str,
+    ) -> Result<IosSignOutput> {
+        let effective_qua = if qua.is_empty() {
+            self.bundle.qua.clone()
+        } else {
+            qua.to_string()
+        };
+        self.ensure_init(&effective_qua, uin, guid, q36)?;
+
+        let sign_imp = self
+            .ctx
+            .lookup_internal_imp(
+                self.fgesdk_cls,
+                "getSecurityInfoWithModuleId:data:uin:seq:",
+                true,
+            )
+            .context("FGESDK missing getSecurityInfoWithModuleId:data:uin:seq:")?;
+
+        let s_cmd = self.ctx.alloc_synth(SyntheticObj::String(cmd.to_string()));
+        let d_body = self.ctx.alloc_synth(SyntheticObj::Data(body.to_vec()));
+        let s_uin = self.ctx.alloc_synth(SyntheticObj::String(uin.to_string()));
+
+        let info_obj = self.call_arm64_stack(
+            sign_imp,
+            &[
+                self.fgesdk_cls,
+                0,
+                s_cmd,
+                d_body,
+                s_uin,
+                seq as u32 as u64,
+            ],
+            &[],
+        )?;
+        ensure!(info_obj != 0, "FGESDK getSecurityInfoWithModuleId returned nil");
+
+        let info_cls = self.uc.read_u64(info_obj)?;
+        let read_data_prop = |signer: &mut Self, sel: &str| -> Vec<u8> {
+            let Some(imp) = signer.ctx.lookup_internal_imp(info_cls, sel, false) else {
+                return Vec::new();
+            };
+            let Ok(h) = signer.call_arm64_stack(imp, &[info_obj, 0], &[]) else {
+                return Vec::new();
+            };
+            signer.ctx.read_objc_data(&signer.uc, h).unwrap_or_default()
+        };
+
+        let sign = read_data_prop(self, "sign");
+        let extra = read_data_prop(self, "extra");
+        let token = read_data_prop(self, "deviceToken");
+        let callbacks = std::mem::take(&mut self.ctx.pending_callbacks);
+
+        Ok(IosSignOutput {
+            sign,
+            extra,
+            token,
+            callbacks,
+        })
+    }
+
+    pub fn submit(&mut self, cmd: &str, body: &[u8], callback_id: i64) -> Result<Vec<SsoPacket>> {
+        let imp = self
+            .ctx
+            .lookup_internal_imp(
+                self.fgesdk_cls,
+                "responseData:cmd:success:failReason:callbackId:",
+                true,
+            )
+            .context("FGESDK missing responseData:cmd:success:failReason:callbackId:")?;
+        let d_body = self.ctx.alloc_synth(SyntheticObj::Data(body.to_vec()));
+        let s_cmd = self.ctx.alloc_synth(SyntheticObj::String(cmd.to_string()));
+        self.call_arm64_stack(
+            imp,
+            &[self.fgesdk_cls, 0, d_body, s_cmd, 1, 0, callback_id as u64],
+            &[],
+        )?;
+        Ok(std::mem::take(&mut self.ctx.pending_callbacks))
+    }
+
+    pub fn request_token(&mut self) -> Result<Vec<SsoPacket>> {
+        let imp = self
+            .ctx
+            .lookup_internal_imp(self.fgesdk_cls, "refreshDeviceToken", true)
+            .context("FGESDK missing refreshDeviceToken")?;
+        self.call_arm64_stack(imp, &[self.fgesdk_cls, 0], &[])?;
+        Ok(std::mem::take(&mut self.ctx.pending_callbacks))
+    }
+
+    pub fn cmd_whitelist(&mut self) -> Result<Vec<String>> {
+        let imp = self
+            .ctx
+            .lookup_internal_imp(self.fgesdk_cls, "getLogInfos", true)
+            .context("FGESDK missing getLogInfos")?;
+        let h = self.call_arm64_stack(imp, &[self.fgesdk_cls, 0], &[])?;
+        let mut out = Vec::new();
+        if let Some(SyntheticObj::Array(items)) = self.ctx.synth_objs.get(&h).cloned() {
+            for item in items {
+                if let Some(s) = self.ctx.read_objc_string(&self.uc, item) {
+                    out.push(s);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn est(&mut self, uin: &str) -> Result<Vec<u8>> {
+        let imp = self
+            .ctx
+            .lookup_internal_imp(self.fgesdk_cls, "estCollect:", true)
+            .context("FGESDK missing estCollect:")?;
+        let s_uin = self.ctx.alloc_synth(SyntheticObj::String(uin.to_string()));
+        let h = self.call_arm64_stack(imp, &[self.fgesdk_cls, 0, s_uin], &[])?;
+        Ok(self.ctx.read_objc_data(&self.uc, h).unwrap_or_default())
+    }
+
+    pub fn lite_sign(&mut self, uin: &str, cmd: &str, body: &[u8]) -> Result<Vec<u8>> {
+        let imp = self
+            .ctx
+            .lookup_internal_imp(self.fgesdk_cls, "signWithUserId:moduleId:data:", true)
+            .context("FGESDK missing signWithUserId:moduleId:data:")?;
+        let s_uin = self.ctx.alloc_synth(SyntheticObj::String(uin.to_string()));
+        let s_cmd = self.ctx.alloc_synth(SyntheticObj::String(cmd.to_string()));
+        let d_body = self.ctx.alloc_synth(SyntheticObj::Data(body.to_vec()));
+        let h = self.call_arm64_stack(imp, &[self.fgesdk_cls, 0, s_uin, s_cmd, d_body], &[])?;
+        Ok(self.ctx.read_objc_data(&self.uc, h).unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod ios_tests {
+    use super::*;
+    use crate::crypto::hex;
+    use std::time::Instant;
+
+    #[test]
+    #[ignore = "requires extracted iOS QQ 9.3.95 Mach-O at target/apple-research/ios-9.3.95/QQ"]
+    fn test_ios_iphone_and_ipad_local_sign() {
+        let bin = Path::new("target/apple-research/ios-9.3.95/QQ");
+        for family in [IosDeviceFamily::IPhone, IosDeviceFamily::IPad] {
+            let t0 = Instant::now();
+            let mut signer = IosSigner::load(bin, family, IosBundleInfo::default(), true)
+                .expect("load iOS QQ binary");
+            let load_dt = t0.elapsed();
+
+            let t1 = Instant::now();
+            let out1 = signer
+                .sign(
+                    "wtlogin.login",
+                    &[0x02, 0x03, 0x48, 0x01, 0x02, 0x03],
+                    1234,
+                    "V1_IPH_SQ_9.3.95_1_APP_A",
+                    "114514",
+                    "0123456789abcdef0123456789abcdef",
+                    "0123456789abcdef0123456789abcdef1234",
+                )
+                .expect("cold iOS sign");
+            let cold_dt = t1.elapsed();
+
+            let t2 = Instant::now();
+            let out2 = signer
+                .sign(
+                    "MessageSvc.PbSendMsg",
+                    &[0x0a, 0x04, 0xde, 0xad, 0xbe, 0xef],
+                    1235,
+                    "V1_IPH_SQ_9.3.95_1_APP_A",
+                    "114514",
+                    "0123456789abcdef0123456789abcdef",
+                    "0123456789abcdef0123456789abcdef1234",
+                )
+                .expect("warm iOS sign");
+            let warm_dt = t2.elapsed();
+
+            let wl = signer.cmd_whitelist().unwrap_or_default();
+            let tok_cbs = signer.request_token().unwrap_or_default();
+            let est = signer.est("114514").unwrap_or_default();
+            let lite = signer
+                .lite_sign("114514", "wtlogin.login", &[0x02, 0x03, 0x48])
+                .unwrap_or_default();
+
+            eprintln!(
+                "[ios-{}] load={load_dt:?} cold={cold_dt:?} warm={warm_dt:?} | sign1={}B extra1={}B tok1={}B cbs1={} tok_cbs={} | sign2={}B | wl={} est={}B lite={}B",
+                family.as_str(),
+                out1.sign.len(),
+                out1.extra.len(),
+                out1.token.len(),
+                out1.callbacks.len(),
+                tok_cbs.len(),
+                out2.sign.len(),
+                wl.len(),
+                est.len(),
+                lite.len()
+            );
+            for cb in &tok_cbs {
+                eprintln!("  tok_cb: cmd={} id={} body={}B", cb.cmd, cb.callback_id, cb.body.len() / 2);
+            }
+            eprintln!("  sign1:  {}", hex::encode_lower(&out1.sign));
+            eprintln!("  extra1: {}", hex::encode_lower(&out1.extra));
+            eprintln!("  tok1:   {}", hex::encode_lower(&out1.token));
+            eprintln!("  sign2:  {}", hex::encode_lower(&out2.sign));
+            if !wl.is_empty() {
+                eprintln!("  wl[..5]: {:?}", &wl[..wl.len().min(5)]);
+            }
+            assert!(out1.sign.len() >= 20, "sign1 too short (fallback MD5?)");
+            assert!(out2.sign.len() >= 20, "sign2 too short");
+            assert_ne!(out1.sign, out2.sign, "signatures must differ for different inputs");
+        }
+    }
 }

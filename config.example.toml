@@ -22,6 +22,19 @@ workers = 16
 # [[instances]]
 # name = "9.3.60"
 # base_path = "txlib/9.3.60"
+#
+# Local iOS (iPhone / iPad) signing directly from a decrypted QQ `.ipa` (or extracted directory / `QQ` binary).
+# iOS instances are exposed on both QSign endpoints (`/instances/iphone/sign`, `/instances/ipad/sign`, etc.)
+# and Lagrange V2 (`POST /api/sign/sec-sign` with `V1_IPH_SQ_...` / `V1_IPD_SQ_...`).
+# [[instances]]
+# name = "iphone"
+# ipa = "com.tencent.mqq_9.3.95.ipa" # or extracted dir from `reqsign dump --ipa ...`
+# device = "iphone"
+#
+# [[instances]]
+# name = "ipad"
+# ipa = "com.tencent.mqq_9.3.95.ipa"
+# device = "ipad"
 
 # Local PC signing for Linux, Windows, and macOS QQNT (no external sign server required).
 # Point each backend to the extracted official `wrapper.node` (ELF x86_64, PE x86_64, or Mach-O ARM64).

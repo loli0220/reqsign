@@ -11,6 +11,7 @@ use subtle::ConstantTimeEq;
 
 use crate::config::{EnvData, PcSignConfig, ProtocolConfig, ServerConfig, ServiceConfig};
 use crate::crypto::{crypt, hex};
+use crate::ios::IosSessionManager;
 use crate::qsec::api;
 use crate::qsec::jni_impl::SsoPacket;
 use crate::session::{SessionError, SessionManager};
@@ -97,20 +98,32 @@ fn unicorn_engine(manager: &SessionManager) -> &'static str {
     }
 }
 
+enum InstanceKind {
+    Android {
+        manager: Arc<SessionManager>,
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        native: Option<native_worker::Router>,
+    },
+    Ios {
+        manager: Arc<IosSessionManager>,
+        source: String,
+    },
+}
+
 pub(crate) struct Instance {
     name: String,
-    manager: Arc<SessionManager>,
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    native: Option<native_worker::Router>,
+    kind: InstanceKind,
 }
 
 impl Instance {
     pub(crate) fn unicorn(name: String, manager: Arc<SessionManager>) -> Self {
         Self {
             name,
-            manager,
-            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-            native: None,
+            kind: InstanceKind::Android {
+                manager,
+                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                native: None,
+            },
         }
     }
 
@@ -122,29 +135,59 @@ impl Instance {
     ) -> Result<Self> {
         Ok(Self {
             name,
-            manager,
-            native: Some(native_worker::Router::new(loader)?),
+            kind: InstanceKind::Android {
+                manager,
+                native: Some(native_worker::Router::new(loader)?),
+            },
         })
     }
 
+    pub(crate) fn ios(name: String, manager: Arc<IosSessionManager>, source: String) -> Self {
+        Self {
+            name,
+            kind: InstanceKind::Ios { manager, source },
+        }
+    }
+
     fn protocol(&self) -> &ProtocolConfig {
-        &self.manager.config.qq.protocol
+        match &self.kind {
+            InstanceKind::Android { manager, .. } => &manager.config.qq.protocol,
+            InstanceKind::Ios { manager, .. } => &manager.protocol,
+        }
     }
 
     fn engine(&self) -> &'static str {
-        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-        if self.native.is_some() {
-            return native_worker::ENGINE;
+        match &self.kind {
+            InstanceKind::Android {
+                manager,
+                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                native,
+            } => {
+                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                if native.is_some() {
+                    return native_worker::ENGINE;
+                }
+                unicorn_engine(manager)
+            }
+            InstanceKind::Ios { manager, .. } => manager.engine(),
         }
-        unicorn_engine(&self.manager)
     }
 
     fn is_registered(&self, uin: i64) -> bool {
-        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-        if let Some(router) = &self.native {
-            return router.is_registered(uin);
+        match &self.kind {
+            InstanceKind::Android {
+                manager,
+                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                native,
+            } => {
+                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                if let Some(router) = native {
+                    return router.is_registered(uin);
+                }
+                manager.is_registered(uin)
+            }
+            InstanceKind::Ios { manager, .. } => manager.is_registered(uin),
         }
-        self.manager.is_registered(uin)
     }
 
     fn route(
@@ -153,12 +196,24 @@ impl Instance {
         path: &str,
         params: HashMap<String, String>,
     ) -> (u16, Vec<u8>) {
-        self.manager.inc_requests();
-        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-        if let Some(router) = &self.native {
-            return router.route(method, path, params, &self.manager);
+        match &self.kind {
+            InstanceKind::Android {
+                manager,
+                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                native,
+            } => {
+                manager.inc_requests();
+                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                if let Some(router) = native {
+                    return router.route(method, path, params, manager);
+                }
+                route_params(method, path, &params, manager)
+            }
+            InstanceKind::Ios { manager, .. } => {
+                manager.inc_requests();
+                route_ios_params(method, path, &params, manager)
+            }
         }
-        route_params(method, path, &params, &self.manager)
     }
 }
 
@@ -168,8 +223,25 @@ pub(crate) fn run_server(
     pc_sign: Option<PcSignConfig>,
 ) -> Result<()> {
     let fallback_key = (!config.key.is_empty()).then_some(config.key.as_str());
-    let pc_sign = pc_sign
-        .map(|pc| pc_sign::PcSign::new(pc, config.blacklist_set(), fallback_key, config.debug))
+    let mut shared_ios: HashMap<String, (String, Arc<IosSessionManager>)> = HashMap::new();
+    for inst in &instances {
+        if let InstanceKind::Ios { manager, source } = &inst.kind {
+            shared_ios
+                .entry(manager.protocol.qua.clone())
+                .or_insert_with(|| (source.clone(), Arc::clone(manager)));
+        }
+    }
+    let pc_sign_cfg = match (pc_sign, shared_ios.is_empty()) {
+        (Some(pc), _) => Some(pc),
+        (None, false) => Some(PcSignConfig {
+            key_env: None,
+            key: None,
+            backends: Vec::new(),
+        }),
+        (None, true) => None,
+    };
+    let pc_sign = pc_sign_cfg
+        .map(|pc| pc_sign::PcSign::new(pc, config, &shared_ios, fallback_key))
         .transpose()?;
     if instances.is_empty() && pc_sign.is_none() {
         bail!("No QQ instances configured");
@@ -1268,6 +1340,211 @@ fn handle_attach(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16
     match api::qsec_get_fekit_attach(guard.vm_mut(), uin_str, cmd, sub_cmd) {
         Ok(out) => ok_json("success", hex::encode_lower(&out)),
         Err(e) => err_json(-1, format!("attach failed: {}", e), Value::Null),
+    }
+}
+
+fn route_ios_params(
+    method: &str,
+    path: &str,
+    params: &HashMap<String, String>,
+    mgr: &IosSessionManager,
+) -> (u16, Vec<u8>) {
+    match (method, path) {
+        ("GET", "/") => {
+            let info = ApiInfo {
+                version: env!("CARGO_PKG_VERSION"),
+                engine: mgr.engine(),
+                protocol: &mgr.protocol,
+                pid: std::process::id(),
+                uptime_secs: mgr.start_time.elapsed().as_secs(),
+                registered_uins: mgr.registered_count(),
+                active_vms: 1,
+                total_requests: mgr
+                    .total_requests
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                rss_kb: read_self_rss_kb(),
+            };
+            ok_json("IAA 云天明 章北海", info)
+        }
+        ("GET", "/health" | "/ping") => health(),
+        ("GET", "/ver") => ok_json(
+            "success",
+            HashMap::from([(&mgr.protocol.package_name, [&mgr.protocol.version])]),
+        ),
+        ("GET" | "POST", "/register") => {
+            let uin: i64 = match req_param(params, "uin")
+                .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+            {
+                Ok(v) => v,
+                Err((c, m)) => return err_json(c, m, Value::Null),
+            };
+            let guid = params
+                .get("guid")
+                .map(|s| s.to_lowercase())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("{:032x}", uin as u64));
+            let q36 = request_qimei36(params).to_lowercase();
+            let qua = params.get("qua").cloned();
+            match mgr.register(uin, guid, q36, qua) {
+                Ok(true) => ok_json(
+                    "The QQ has already loaded an instance, so this time it is deleting the existing instance and creating a new one.",
+                    "",
+                ),
+                Ok(false) => ok_json("Instance loaded successfully.", ""),
+                Err(e) => err_json(1, e.to_string(), Value::Null),
+            }
+        }
+        ("GET" | "POST", "/destroy") => {
+            let uin: i64 = match req_param(params, "uin")
+                .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+            {
+                Ok(v) => v,
+                Err((c, m)) => return err_json(c, m, Value::Null),
+            };
+            if mgr.close(uin) {
+                ok_json("Instance destroyed successfully.", "")
+            } else {
+                err_json(1, "Instance does not exist.", Value::Null)
+            }
+        }
+        ("GET" | "POST", "/sign") => {
+            let uin: i64 = match req_param(params, "uin")
+                .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+            {
+                Ok(v) => v,
+                Err((c, m)) => return err_json(c, m, Value::Null),
+            };
+            let cmd = match req_param(params, "cmd") {
+                Ok(v) => v,
+                Err((c, m)) => return err_json(c, m, Value::Null),
+            };
+            let seq: i32 = match req_param(params, "seq")
+                .and_then(|s| s.parse().map_err(|_| (-1, "invalid seq".into())))
+            {
+                Ok(v) => v,
+                Err((c, m)) => return err_json(c, m, Value::Null),
+            };
+            let buffer_param = params.get("buffer");
+            let Some(buf_hex) = buffer_param
+                .filter(|value| !value.is_empty())
+                .or_else(|| params.get("src"))
+                .or(buffer_param)
+            else {
+                return err_json(-1, "lack of src", Value::Null);
+            };
+            let buffer = match hex::decode(buf_hex) {
+                Ok(b) => b,
+                Err(e) => return err_json(-1, format!("invalid buffer hex: {}", e), Value::Null),
+            };
+            let guid = params.get("guid").map(String::as_str).unwrap_or("");
+            let q36 = request_qimei36(params);
+            let qua = params.get("qua").map(String::as_str);
+            match mgr.sign(uin, cmd, &buffer, seq, guid, q36, qua) {
+                Ok(res) => ok_json(
+                    "success",
+                    SignResponse {
+                        token: hex::encode_lower(&res.token),
+                        extra: hex::encode_lower(&res.extra),
+                        sign: hex::encode_lower(&res.sign),
+                        o3did: String::new(),
+                        request_callback: res.callbacks,
+                    },
+                ),
+                Err(e) => err_json(-1, format!("ios sign failed: {}", e), Value::Null),
+            }
+        }
+        ("GET" | "POST", "/submit") => {
+            let cmd = match req_param(params, "cmd") {
+                Ok(v) => v,
+                Err((c, m)) => return err_json(c, m, Value::Null),
+            };
+            let callback_id: i64 = match req_param(params, "callback_id")
+                .or_else(|_| req_param(params, "callbackId"))
+                .and_then(|s| s.parse().map_err(|_| (-1, "invalid callback_id".into())))
+            {
+                Ok(v) => v,
+                Err((c, m)) => return err_json(c, m, Value::Null),
+            };
+            let buf_hex = match req_param(params, "buffer").or_else(|_| req_param(params, "src")) {
+                Ok(v) => v,
+                Err((c, m)) => return err_json(c, m, Value::Null),
+            };
+            let buffer = match hex::decode(buf_hex) {
+                Ok(b) => b,
+                Err(e) => return err_json(-1, format!("invalid buffer hex: {}", e), Value::Null),
+            };
+            match mgr.submit(cmd, &buffer, callback_id) {
+                Ok(callbacks) => ok_json("submit", json!({ "requestCallback": callbacks })),
+                Err(e) => err_json(-1, format!("ios submit failed: {}", e), Value::Null),
+            }
+        }
+        ("GET" | "POST", "/request_token") => {
+            let uin: i64 = match req_param(params, "uin")
+                .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+            {
+                Ok(v) => v,
+                Err((c, m)) => return err_json(c, m, Value::Null),
+            };
+            let guid = params.get("guid").map(String::as_str).unwrap_or("");
+            let q36 = request_qimei36(params);
+            match mgr.request_token(uin, guid, q36) {
+                Ok(callbacks) => ok_json("submit", callbacks),
+                Err(e) => err_json(-1, format!("ios request_token failed: {}", e), Value::Null),
+            }
+        }
+        ("GET", "/cmd_whitelist") => match mgr.cmd_whitelist() {
+            Ok(list) => ok_json("success", json!({ "list": list })),
+            Err(e) => err_json(-1, format!("ios cmd_whitelist failed: {}", e), Value::Null),
+        },
+        ("GET", "/est") => {
+            let uin: i64 = match req_param(params, "uin")
+                .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+            {
+                Ok(v) => v,
+                Err((c, m)) => return err_json(c, m, Value::Null),
+            };
+            let guid = params.get("guid").map(String::as_str).unwrap_or("");
+            let q36 = request_qimei36(params);
+            match mgr.est(uin, guid, q36) {
+                Ok(out) => ok_json("success", hex::encode_lower(&out)),
+                Err(e) => err_json(-1, format!("ios est failed: {}", e), Value::Null),
+            }
+        }
+        ("GET" | "POST", "/lite_sign") => {
+            let uin: i64 = match req_param(params, "uin")
+                .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+            {
+                Ok(v) => v,
+                Err((c, m)) => return err_json(c, m, Value::Null),
+            };
+            let cmd = match req_param(params, "cmd") {
+                Ok(v) => v,
+                Err((c, m)) => return err_json(c, m, Value::Null),
+            };
+            let buf_hex = match req_param(params, "buffer").or_else(|_| req_param(params, "src")) {
+                Ok(v) => v,
+                Err((c, m)) => return err_json(c, m, Value::Null),
+            };
+            let buffer = match hex::decode(buf_hex) {
+                Ok(b) => b,
+                Err(e) => return err_json(-1, format!("invalid buffer: {}", e), Value::Null),
+            };
+            let guid = params.get("guid").map(String::as_str).unwrap_or("");
+            let q36 = request_qimei36(params);
+            match mgr.lite_sign(uin, cmd, &buffer, guid, q36) {
+                Ok(out) => ok_json("success", hex::encode_lower(&out)),
+                Err(e) => err_json(-1, format!("ios lite_sign failed: {}", e), Value::Null),
+            }
+        }
+        _ => (
+            404,
+            serde_json::to_vec(&ApiResult {
+                code: 404,
+                msg: format!("Route not found: {method} {path}"),
+                data: Value::Null,
+            })
+            .unwrap_or_default(),
+        ),
     }
 }
 

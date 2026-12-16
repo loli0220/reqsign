@@ -132,6 +132,33 @@ impl HostMmap {
         })
     }
 
+    /// Map a page-aligned range of a file with copy-on-write (`MAP_PRIVATE`) so large
+    /// binaries (e.g. 650 MB iOS Mach-O executables) are demand-paged without copying into RAM.
+    pub fn from_file_range(file: &std::fs::File, offset: u64, len: usize) -> Result<Self> {
+        use std::os::fd::AsRawFd;
+        let aligned = align_up(len.max(0x1000), 0x1000);
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                aligned,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                offset as libc::off_t,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            bail!(
+                "mmap(file off={offset:#x} len={aligned:#x}) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(Self {
+            ptr: ptr.cast(),
+            len: aligned,
+        })
+    }
+
     pub fn as_ptr(&self) -> *mut c_void {
         self.ptr.cast()
     }
