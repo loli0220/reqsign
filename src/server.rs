@@ -135,7 +135,11 @@ fn serve(
     backend_count: usize,
     route: impl Fn(&HttpRequest) -> (u16, Vec<u8>) + Send + Sync + 'static,
 ) -> Result<()> {
-    let bind_addr = format!("{}:{}", config.host, config.port);
+    let bind_addr = if config.host.contains(':') && !config.host.starts_with('[') {
+        format!("[{}]:{}", config.host, config.port)
+    } else {
+        format!("{}:{}", config.host, config.port)
+    };
     let listener = TcpListener::bind(&bind_addr)?;
     let num_workers = config.workers.max(4);
 

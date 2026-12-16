@@ -100,6 +100,10 @@ struct Cli {
     #[arg(long, hide = true, requires = "native_worker")]
     apk_source: Option<PathBuf>,
 
+    /// Optional listen host override (overrides config.toml server.host, e.g. 0.0.0.0)
+    #[arg(long)]
+    host: Option<String>,
+
     /// Optional port override (overrides config.toml server.port)
     #[arg(long)]
     port: Option<u16>,
@@ -201,6 +205,9 @@ fn main() -> Result<()> {
         mut pc_sign,
     } = ServiceFile::load(cli.config.as_deref())?;
     service.debug |= cli.debug;
+    if let Some(host) = cli.host {
+        service.server.host = host;
+    }
     if let Some(port) = cli.port {
         service.server.port = port;
     }

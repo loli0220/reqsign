@@ -124,7 +124,7 @@ Protect all signing endpoints using constant-time key verification (keys must be
 ## Common CLI Options
 
 - `--config PATH`: path to the service config file (default: `./config.toml`).
-- `--port PORT` / `--key SECRET`: override listen port and API key.
+- `--host HOST` / `--port PORT` / `--key SECRET`: override listen host (e.g. `0.0.0.0`), port, and API key.
 - `--backend auto|native|dynarmic`: select Android execution mode (`auto` uses the built-in pure-Rust native ARM64 loader on ARM64 Linux for ARM64 APKs and Dynarmic JIT elsewhere; zero external runtime `.so` files required).
 - `--ios-device both|iphone|ipad`: choose which iOS device families to load for CLI `--ipa` (default: `both`).
 
