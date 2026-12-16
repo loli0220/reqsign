@@ -18,9 +18,11 @@ md-5 = "0.11.0"
 percent-encoding = "2.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+subtle = "2.6.1"
 tempfile = "3.27"
 toml = "1.2.3"
-unicorn-engine = { version = "2.1", default-features = false, features = ["arch_arm", "arch_aarch64"] }
+unicorn-engine = { version = "2.1", default-features = false, features = ["arch_arm", "arch_aarch64", "arch_x86"] }
+ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.release]

@@ -282,6 +282,41 @@ pub(crate) struct ServiceFile {
     pub service: ServiceConfig,
     #[serde(default)]
     pub instances: Vec<InstanceConfig>,
+    #[serde(alias = "mac_sign")]
+    pub pc_sign: Option<PcSignConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PcSignConfig {
+    #[serde(default)]
+    pub key_env: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    pub backends: Vec<PcSignBackendConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PcSignBackendConfig {
+    /// Full PC QUA (e.g. "V1_MAC_NQ_7.0.1_52892_GW_B"). Optional when `wrapper` has sibling
+    /// `package.json` or `major.node`.
+    pub qua: Option<String>,
+    /// Local QQNT `wrapper.node` path (Linux ELF x86_64, Windows PE x86_64, or macOS Mach-O ARM64).
+    pub wrapper: Option<PathBuf>,
+    /// Optional external signing service URL (mutually exclusive with `wrapper`).
+    pub url: Option<String>,
+    pub token_env: Option<String>,
+    #[serde(default)]
+    pub api: PcSignApi,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PcSignApi {
+    LagrangeV1,
+    #[default]
+    LagrangeV2,
 }
 
 #[derive(Debug, Deserialize)]
@@ -332,6 +367,13 @@ impl ServiceFile {
             .flatten()
             {
                 *asset = base.join(&*asset);
+            }
+        }
+        if let Some(pc_sign) = &mut file.pc_sign {
+            for backend in &mut pc_sign.backends {
+                if let Some(wrapper) = &mut backend.wrapper {
+                    *wrapper = base.join(&*wrapper);
+                }
             }
         }
         Ok(file)

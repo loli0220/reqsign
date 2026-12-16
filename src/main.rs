@@ -4,6 +4,7 @@ mod crypto;
 mod emu;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 mod native;
+mod pc;
 mod qsec;
 mod server;
 mod session;
@@ -13,7 +14,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::config::{EnvData, InstanceConfig, QSignConfig, QqConfig, ServiceConfig, ServiceFile};
+use crate::config::{
+    EnvData, InstanceConfig, PcSignApi, PcSignBackendConfig, PcSignConfig, QSignConfig, QqConfig,
+    ServiceConfig, ServiceFile,
+};
 use crate::crypto::hex;
 use crate::qsec::{QSecVm, SharedVmAssets, api};
 use crate::session::SessionManager;
@@ -40,6 +44,14 @@ struct Cli {
     /// Read QQ assets and protocol metadata directly from an APK
     #[arg(long)]
     apk: Option<PathBuf>,
+
+    /// Local PC QQNT wrapper.node path (Linux ELF, Windows PE, or macOS Mach-O; repeatable)
+    #[arg(long = "pc-wrapper", value_name = "WRAPPER_NODE")]
+    pc_wrappers: Vec<PathBuf>,
+
+    /// Optional QUA override when using a single --pc-wrapper without sibling metadata
+    #[arg(long = "pc-qua", value_name = "QUA")]
+    pc_qua: Option<String>,
 
     /// Service configuration file (default: ./config.toml when present)
     #[arg(long)]
@@ -94,6 +106,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Action {
+    /// Inspect an APK, HAP, HSP, or HarmonyOS App Pack
+    Inspect { package: PathBuf },
+
     /// Extract QQ ARM signing libraries, dtconfig.toml, and qq.toml from an APK
     Dump {
         #[arg(long)]
@@ -112,16 +127,23 @@ enum Action {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Some(Action::Dump {
-        apk: source,
-        output,
-        qq_config,
-        dtconfig,
-    }) = cli.command
-    {
-        apk::dump(&source, &output, qq_config.as_deref(), dtconfig.as_deref())?;
-        println!("Extracted QQ assets to {}", output.display());
-        return Ok(());
+    match cli.command {
+        Some(Action::Inspect { package }) => {
+            let report = apk::inspect(&package)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(());
+        }
+        Some(Action::Dump {
+            apk: source,
+            output,
+            qq_config,
+            dtconfig,
+        }) => {
+            apk::dump(&source, &output, qq_config.as_deref(), dtconfig.as_deref())?;
+            println!("Extracted QQ assets to {}", output.display());
+            return Ok(());
+        }
+        None => {}
     }
 
     if cli.backend == Backend::Unicorn && cli.native_loader.is_some() {
@@ -163,6 +185,7 @@ fn main() -> Result<()> {
     let ServiceFile {
         mut service,
         mut instances,
+        mut pc_sign,
     } = ServiceFile::load(cli.config.as_deref())?;
     service.debug |= cli.debug;
     if let Some(port) = cli.port {
@@ -170,7 +193,44 @@ fn main() -> Result<()> {
     }
     service.validate()?;
 
-    if instances.is_empty() || cli.apk.is_some() || cli.base_path.is_some() {
+    if !cli.pc_wrappers.is_empty() {
+        if cli.pc_qua.is_some() && cli.pc_wrappers.len() > 1 {
+            bail!("--pc-qua can only be used with a single --pc-wrapper");
+        }
+        if cli.smoke_test {
+            return run_pc_smoke_test(&cli.pc_wrappers, cli.pc_qua.as_deref(), service.debug);
+        }
+        let mut backends = Vec::with_capacity(cli.pc_wrappers.len());
+        for wrapper in cli.pc_wrappers {
+            backends.push(PcSignBackendConfig {
+                qua: cli.pc_qua.clone(),
+                wrapper: Some(wrapper),
+                url: None,
+                token_env: None,
+                api: PcSignApi::LagrangeV2,
+            });
+        }
+        if let Some(existing) = &mut pc_sign {
+            existing.backends.extend(backends);
+        } else {
+            pc_sign = Some(PcSignConfig {
+                key_env: None,
+                key: None,
+                backends,
+            });
+        }
+    } else if cli.pc_qua.is_some() {
+        bail!("--pc-qua requires --pc-wrapper");
+    }
+
+    let use_default_android = instances.is_empty()
+        && (pc_sign.is_none()
+            || cli.smoke_test
+            || cli.qq_config.is_some()
+            || cli.runtime_dir.is_some()
+            || cli.backend != Backend::Auto
+            || cli.native_loader.is_some());
+    if use_default_android || cli.apk.is_some() || cli.base_path.is_some() {
         instances = vec![InstanceConfig {
             name: "default".into(),
             base_path: cli.apk.is_none().then_some(base_path),
@@ -239,7 +299,7 @@ fn main() -> Result<()> {
             SessionManager::new(cfg, assets),
         ));
     }
-    server::run_server(&service.server, running)
+    server::run_server(&service, running, pc_sign)
 }
 
 fn load_instance(
@@ -311,6 +371,71 @@ fn sample_env(cfg: &QSignConfig) -> EnvData {
         None,
         None,
     )
+}
+
+fn run_pc_smoke_test(
+    wrappers: &[PathBuf],
+    qua_override: Option<&str>,
+    debug: bool,
+) -> Result<()> {
+    let payload = [0x02u8, 0x03, 0x48, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+    for wrapper in wrappers {
+        let t0 = Instant::now();
+        let mut signer = pc::LocalPcSigner::load(wrapper, debug)
+            .with_context(|| format!("Load PC wrapper {}", wrapper.display()))?;
+        let platform = signer.platform();
+        let qua = match qua_override {
+            Some(q) => q.to_string(),
+            None => pc::detect_qua_near_wrapper(wrapper, platform).unwrap_or_else(|| {
+                format!("{}0.0.0_0_GW_B", platform.qua_prefix())
+            }),
+        };
+        println!(
+            "[pc-smoke] loaded {} ({}, qua={}) in {:?}",
+            wrapper.display(),
+            platform.as_str(),
+            qua,
+            t0.elapsed()
+        );
+
+        let t1 = Instant::now();
+        let cold = signer.sign(
+            "wtlogin.login",
+            &payload,
+            2333,
+            &qua,
+            "114514",
+            "0123456789abcdef0123456789abcdef",
+        )?;
+        println!(
+            "[pc-smoke] cold sign: {:?} | sign={}B extra={}B token={}B | sign={}...",
+            t1.elapsed(),
+            cold.sec_sign.len(),
+            cold.sec_extra.len(),
+            cold.sec_token.len(),
+            &hex::encode_lower(&cold.sec_sign)[..24.min(cold.sec_sign.len() * 2)]
+        );
+
+        let t2 = Instant::now();
+        let warm = signer.sign(
+            "MessageSvc.PbSendMsg",
+            &payload,
+            2334,
+            &qua,
+            "114514",
+            "0123456789abcdef0123456789abcdef",
+        )?;
+        println!(
+            "[pc-smoke] warm sign: {:?} | sign={}B extra={}B token={}B | sign={}...",
+            t2.elapsed(),
+            warm.sec_sign.len(),
+            warm.sec_extra.len(),
+            warm.sec_token.len(),
+            &hex::encode_lower(&warm.sec_sign)[..24.min(warm.sec_sign.len() * 2)]
+        );
+    }
+    println!("[pc-smoke] Process RSS: {} KB", server::read_self_rss_kb());
+    Ok(())
 }
 
 fn run_smoke_test(cfg: &QSignConfig, mut vm: QSecVm, start: Instant) -> Result<()> {

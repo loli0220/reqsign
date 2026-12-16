@@ -8,7 +8,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::config::{EnvData, ProtocolConfig, ServerConfig};
+use crate::config::{EnvData, PcSignConfig, ProtocolConfig, ServerConfig, ServiceConfig};
 use crate::crypto::{crypt, hex};
 use crate::qsec::api;
 use crate::qsec::jni_impl::SsoPacket;
@@ -16,6 +16,7 @@ use crate::session::{SessionError, SessionManager};
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 pub(crate) mod native_worker;
+mod pc_sign;
 
 #[derive(Serialize)]
 struct ApiResult<T: Serialize> {
@@ -160,11 +161,33 @@ impl Instance {
     }
 }
 
-pub(crate) fn run_server(config: &ServerConfig, instances: Vec<Instance>) -> Result<()> {
-    if instances.is_empty() {
+pub(crate) fn run_server(
+    config: &ServiceConfig,
+    instances: Vec<Instance>,
+    pc_sign: Option<PcSignConfig>,
+) -> Result<()> {
+    let pc_sign = pc_sign
+        .map(|pc| pc_sign::PcSign::new(pc, config.blacklist_set(), config.debug))
+        .transpose()?;
+    if instances.is_empty() && pc_sign.is_none() {
         bail!("No QQ instances configured");
     }
-    serve(config, move |request| route_request(request, &instances))
+    serve(&config.server, move |request| {
+        if request.method == "POST" && request.path == "/api/sign/sec-sign" {
+            let auth = request.headers.get("authorization").map(String::as_str);
+            return match &pc_sign {
+                Some(signer) => signer.sign(auth, &request.body),
+                None => pc_sign::error(404, "PC signing is disabled"),
+            };
+        }
+        if request.method == "GET" && request.path == "/api/sign/backends" {
+            return match &pc_sign {
+                Some(signer) => signer.list_backends(),
+                None => pc_sign::error(404, "PC signing is disabled"),
+            };
+        }
+        route_request(request, &instances)
+    })
 }
 
 fn serve(
@@ -397,12 +420,21 @@ fn write_raw_json_response(
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        502 => "Bad Gateway",
+        504 => "Gateway Timeout",
         _ => "Internal Server Error",
     };
     let conn = if keep_alive { "keep-alive" } else { "close" };
+    let auth_header = if status == 401 {
+        "WWW-Authenticate: Bearer\r\n"
+    } else {
+        ""
+    };
     let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: {}\r\n{auth_header}\r\n",
         status,
         reason,
         json_bytes.len(),
@@ -488,9 +520,18 @@ fn route_request(req: &HttpRequest, instances: &[Instance]) -> (u16, Vec<u8>) {
             .collect();
         return ok_json(
             "success",
-            json!({ "default": instances[0].name, "instances": listing }),
+            json!({ "default": instances.first().map(|instance| &instance.name), "instances": listing }),
         );
     }
+    let Some(default_instance) = instances.first() else {
+        return match (method, path) {
+            ("GET", "/health" | "/ping") => health(),
+            _ => (
+                404,
+                err_json(404, format!("Route not found: {method} {path}"), Value::Null).1,
+            ),
+        };
+    };
     if (method, path) == ("GET", "/ver") && instances.len() > 1 {
         let mut versions: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for instance in instances {
@@ -504,7 +545,7 @@ fn route_request(req: &HttpRequest, instances: &[Instance]) -> (u16, Vec<u8>) {
     }
 
     let selected = if instances.len() == 1 || matches!(path, "/" | "/health" | "/ping" | "/ver") {
-        Ok(&instances[0])
+        Ok(default_instance)
     } else {
         select_instance(instances, path, &params)
     };
@@ -588,10 +629,7 @@ fn route_params(method: &str, path: &str, params: &HashMap<String, String>, mgr:
             mgr.registered_count(),
             mgr.active_vm_count(),
         ),
-        ("GET", "/health" | "/ping") => ok_json(
-            "ok",
-            json!({"status": "healthy", "rss_kb": read_self_rss_kb()}),
-        ),
+        ("GET", "/health" | "/ping") => health(),
         ("GET", "/ver") => {
             let protocol = &mgr.config.qq.protocol;
             ok_json("success", HashMap::from([(&protocol.package_name, [&protocol.version])]))
@@ -621,6 +659,10 @@ fn route_params(method: &str, path: &str, params: &HashMap<String, String>, mgr:
             .unwrap_or_default(),
         ),
     }
+}
+
+fn health() -> (u16, Vec<u8>) {
+    ok_json("ok", json!({"status": "healthy", "rss_kb": read_self_rss_kb()}))
 }
 
 fn map_session_err(e: SessionError) -> (u16, Vec<u8>) {

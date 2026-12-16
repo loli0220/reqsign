@@ -61,7 +61,9 @@ cargo test --release test_vm_sign_and_energy -- --ignored
 
 Direct APK mode extracts the libraries into a temporary directory. The QQ profile uses the protocol version and build code from `assets/qua.ini`, the package and target SDK from the Android manifest, and the certificate MD5 from the APK v2/v3 signing block. The generated profile also includes reqsign's defaults for device properties, FEKit report version, and command whitelist. Use `--qq-config PATH` or `--dtconfig PATH` to supply overrides for a particular APK. Extracted directories can optionally include the original APK as `QQ.apk`.
 
-QQ Watch 9.0.7 builds 2564 and 2591 use an ARM32 `libfekit.so`. `dump` reads their QUA from `classes.dex`, the version and build from the manifest, and the FEBound tables from the DEX files. Reqsign automatically selects ARM32 Unicorn for these APKs. Place the Android API 23 ARM32 `libc.so` and `libm.so` in `runtime/android/arm/`, or pass their directory to `--runtime-dir`. A runtime root containing both `arm/` and `arm64/` also works with `--runtime-dir` in multi-version mode.
+`reqsign inspect PATH` reports the package format, version, and native library information for Android APKs, HarmonyOS HAPs and HSPs, and HarmonyOS App Packs.
+
+QQ Watch 9.0.7 builds 2564 and 2591 use an ARM32 `libfekit.so`. `dump` reads their QUA from `classes.dex`, the version and build from the manifest, and the FEBound tables from the DEX files. Reqsign automatically selects ARM32 Unicorn for these APKs. Both builds require ARM32 `libc.so` and `libm.so` on disk and were validated with Android API 23 libraries. Unicorn supplies their `libdl.so` and `liblog.so` calls through emulator hooks. Place the two libraries in `runtime/android/arm/`, or pass their directory to `--runtime-dir`. A runtime root containing both `arm/` and `arm64/` also works with `--runtime-dir` in multi-version mode.
 
 The `rootfs/lib/` libraries from the unidroid release were used for ARM32 validation. In icqqjs, select the Watch 9.0.7 profile. If both watch builds are configured, use an instance URL because they share the same QUA. [Tested runtime source](https://github.com/zhoupb01/unidroid/releases/tag/v0.8.1)
 
@@ -91,6 +93,48 @@ With multiple instances configured, unprefixed requests can select a build by th
 
 Instance assets, account registrations, and FEKit state are isolated. Multi-version mode keeps one session per UIN per instance. The backend is selected for each build using the normal automatic detection. `--apk` and `--basePath` select a single session service from the command line.
 
+## Local PC signing (Linux, Windows, macOS)
+
+Reqsign can sign Lagrange V2 (`POST /api/sign/sec-sign`) requests locally for all three desktop QQNT platforms (Linux x86_64 ELF, Windows x86_64 PE, and macOS ARM64 Mach-O) directly inside Unicorn — with no external signing server, no Node.js/Electron, no Wine, and no Darling required.
+
+Point each `[[pc_sign.backends]]` entry to the official QQNT `wrapper.node` extracted from the corresponding `.deb`, `.exe`, or `.dmg` package. Reqsign automatically detects the binary format, locates the internal `FEKit` / `FGESDK` initialization and signing entry points, and infers the full QUA when sibling `package.json` or `major.node` is present.
+
+```toml
+[pc_sign]
+key_env = "REQSIGN_PC_KEY"
+
+[[pc_sign.backends]]
+qua = "V1_LNX_NQ_3.2.33_52892_GW_B"
+wrapper = "txlib/pc/linux-52892/wrapper.node"
+
+[[pc_sign.backends]]
+qua = "V1_WIN_NQ_9.9.35_52892_GW_B"
+wrapper = "txlib/pc/windows-52892/wrapper.node"
+
+[[pc_sign.backends]]
+qua = "V1_MAC_NQ_7.0.1_52892_GW_B"
+wrapper = "txlib/pc/macos-52892/wrapper.node"
+```
+
+You can also run a quick local self-test or launch a standalone PC signing server directly from the CLI:
+
+```bash
+# Local smoke test across all three platforms
+./target/release/reqsign \
+  --pc-wrapper txlib/pc/linux-52892/wrapper.node \
+  --pc-wrapper txlib/pc/windows-52892/wrapper.node \
+  --pc-wrapper txlib/pc/macos-52892/wrapper.node \
+  --smoke-test
+
+# Serve all three platforms locally on http://127.0.0.1:8080/api/sign/sec-sign
+./target/release/reqsign \
+  --pc-wrapper txlib/pc/linux-52892/wrapper.node \
+  --pc-wrapper txlib/pc/windows-52892/wrapper.node \
+  --pc-wrapper txlib/pc/macos-52892/wrapper.node
+```
+
+For Yogurt, set `protocol.os` (`Linux`, `Windows`, or `Mac`), `protocol.version` (e.g. `52892`), `protocol.signApiUrl` to the reqsign base URL, and `protocol.pcLagrangeSignToken` to the value of `REQSIGN_PC_KEY` (when `key_env` or `key` is set). Omit both `key_env` and `key` for open loopback usage. Existing `[mac_sign]` configurations and optional remote `url` proxy backends (`api = "lagrange_v2"` or `"lagrange_v1"`) remain supported. [Three-platform config example](config.example.toml) · [Yogurt signing API](https://acidify.ntqqrev.org/docs/yogurt/signing) · [Yogurt configuration](https://acidify.ntqqrev.org/docs/yogurt/configuration)
+
 ## Native ARM64 Linux
 
 On ARM64 Linux, reqsign automatically uses libhybris for Android ARM64 libraries when a compatible loader is available. The fallback is Unicorn. Install libhybris with its Android API 23 `mm.so` linker plugin, or place `libhybris-common.so.1` and `mm.so` beside the reqsign executable. [libhybris build guide](https://github.com/libhybris/libhybris/wiki/building)
@@ -103,6 +147,8 @@ Use `--backend=unicorn` to run with Unicorn or `--backend=native` to require lib
 
 `--runtime-dir` selects the Android libraries. Libhybris uses that directory when `HYBRIS_LD_LIBRARY_PATH` is unset. Native mode uses a dedicated process per account, even with `share_token` enabled in the configuration. Re-registering replaces that process, and destroying the account ends it. Add `--smoke-test` to check initialization, signing, and energy with the selected backend.
 
+You can deploy the executable with the Bionic libraries in a separate directory and pass that directory to `--runtime-dir`. The native backend for QQ 9.3.85 and 9.3.90 uses the bundled ARM64 `libc.so`, `libm.so`, `liblog.so`, `libz.so`, `libc++.so`, and `libstdcpp.so`. The libhybris API 23 linker provides `libdl.so` internally.
+
 ## HTTP API Endpoints
 
 The default configuration gives each registered account one FEKit instance. Signing, SSO callbacks, and token refresh for that account run serially on the same instance. Separate accounts can run in parallel. The `share_token` option selects a shared worker pool, whose size and reload interval are configured by `count` and `reload_interval`.
@@ -114,6 +160,8 @@ The default configuration gives each registered account one FEKit instance. Sign
 | `/ping` | `GET` | icqq health check |
 | `/ver` | `GET` | Loaded QQ versions keyed by Android package name. An instance URL reports its own version |
 | `/instances` | `GET` | Instance URLs, QQ profiles, selected backends, and the default instance |
+| `/api/sign/sec-sign` | `POST` (JSON) | Local (or proxied) Lagrange V2 signing for Linux, Windows, and macOS QQNT builds |
+| `/api/sign/backends` | `GET` | Configured local/remote PC signing backends, platforms, versions, and QUAs |
 | `/register` | `GET`, `POST` | Register UIN (`uin`, `android_id`, `guid`, `qimei36`, `key`, optional `qua`/`version`/`code`/`o3did`) |
 | `/destroy` | `GET`, `POST` | Destroy UIN session (`uin`, `key`) |
 | `/sign` | `GET`, `POST` (form/JSON) | Compute `sign`, `extra`, `token`, `o3did`, `requestCallback` (`uin`, `cmd`, `seq`, `buffer`/`src`, optional `qua`/`qimei36`/`android_id`/`guid`) |

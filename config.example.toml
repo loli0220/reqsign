@@ -19,3 +19,28 @@ workers = 16
 # [[instances]]
 # name = "9.3.60"
 # base_path = "txlib/9.3.60"
+
+# Local PC signing for Linux, Windows, and macOS QQNT (no external sign server required).
+# Point each backend to the extracted official `wrapper.node` (ELF x86_64, PE x86_64, or Mach-O ARM64).
+# `qua` can be omitted if sibling `package.json` or `major.node` is alongside `wrapper.node`.
+# [pc_sign]
+# key_env = "REQSIGN_PC_KEY"   # Optional Bearer token env var (or use `key = "..."`, or omit for local open access).
+#
+# [[pc_sign.backends]]
+# qua = "V1_LNX_NQ_3.2.33_52892_GW_B"
+# wrapper = "txlib/pc/linux-52892/wrapper.node"
+#
+# [[pc_sign.backends]]
+# qua = "V1_WIN_NQ_9.9.35_52892_GW_B"
+# wrapper = "txlib/pc/windows-52892/wrapper.node"
+#
+# [[pc_sign.backends]]
+# qua = "V1_MAC_NQ_7.0.1_52892_GW_B"
+# wrapper = "txlib/pc/macos-52892/wrapper.node"
+#
+# Optional remote proxy backend (if forwarding a specific QUA to an external service):
+# [[pc_sign.backends]]
+# qua = "V1_MAC_NQ_7.0.5_55173_GW_B"
+# url = "https://mac-signer.example/api/sign/sec-sign"
+# token_env = "REQSIGN_MAC_55173_TOKEN"
+# api = "lagrange_v2" # Use "lagrange_v1" with a V1 service's signing URL.

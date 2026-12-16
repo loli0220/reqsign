@@ -1,4 +1,5 @@
 mod dex;
+mod inspect;
 mod manifest;
 
 use std::fs::{self, File};
@@ -23,6 +24,8 @@ const WATCH_QUA_PREFIX: &str = "V1_WAT_SQ_";
 const QQ_LIBRARIES: [&str; 2] = ["libfekit.so", "libQSec.so"];
 const PROFILE: &str = "qq.toml";
 const TABLES: &str = "dtconfig.toml";
+
+pub(crate) use inspect::inspect;
 
 pub(crate) fn dump(
     apk: &Path,
@@ -60,6 +63,14 @@ pub(crate) fn extract(
     let file = File::open(apk).with_context(|| format!("Open APK {}", apk.display()))?;
     let mut archive = ZipArchive::new(file.try_clone()?)
         .with_context(|| format!("Read APK archive {}", apk.display()))?;
+    if archive.index_for_name("AndroidManifest.xml").is_none()
+        && (archive.index_for_name("module.json").is_some()
+            || archive.index_for_name("pack.info").is_some())
+    {
+        bail!(
+            "Cannot load a HarmonyOS package as an Android APK. Use reqsign inspect for package metadata."
+        );
+    }
     let (lib_dir, elf_class, machine) = [(ARM64_DIR, 2, 183), (ARM32_DIR, 1, 40)]
         .into_iter()
         .find(|(dir, _, _)| {
@@ -156,19 +167,23 @@ fn read_limited(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn read_entry(archive: &mut ZipArchive<File>, name: &str, limit: u64) -> Result<Option<Vec<u8>>> {
+fn read_entry(
+    archive: &mut ZipArchive<impl Read + Seek>,
+    name: &str,
+    limit: u64,
+) -> Result<Option<Vec<u8>>> {
     match archive.by_name(name) {
         Ok(entry) => {
             ensure!(
                 entry.size() <= limit,
-                "APK entry {name} exceeds {limit} bytes"
+                "Archive entry {name} exceeds {limit} bytes"
             );
             Ok(Some(
                 read_limited(entry, limit).with_context(|| format!("Read {name}"))?,
             ))
         }
         Err(ZipError::FileNotFound) => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("Open APK entry {name}")),
+        Err(error) => Err(error).with_context(|| format!("Open archive entry {name}")),
     }
 }
 
