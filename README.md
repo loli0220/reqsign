@@ -6,7 +6,7 @@ A standalone **Rust** multi-platform, multi-version signing service for **QQ** w
 
 | Platform | Asset Source | Supported APIs | Notes |
 |---|---|---|---|
-| **Android** (ARM64 / Watch ARM32) | Official `.apk` or `dump` directory | QSign / Yogurt Android (`/sign`, `/energy`, `/get_tlv553`) & Lagrange V2 | Automatically uses native libhybris acceleration on ARM64 Linux; falls back to Unicorn elsewhere |
+| **Android** (ARM64 / Watch ARM32) | Official `.apk` or `dump` directory | QSign / Yogurt Android (`/sign`, `/energy`, `/get_tlv553`) & Lagrange V2 | Automatically uses built-in pure-Rust native ARM64 loader on ARM64 Linux and Dynarmic JIT elsewhere — zero external `.so` dependencies |
 | **iPhone / iPad** | Decrypted `.ipa` or `dump --ipa` directory | QSign & Lagrange V2 (`V1_IPH_SQ_*` / `V1_IPD_SQ_*`) | A single `[[instances]]` entry enables both iPhone and iPad by default |
 | **Linux / Windows / macOS** (QQNT) | Extracted official `wrapper.node` | Lagrange V2 (`/api/sign/sec-sign`) & QSign | 100% local signing — no external sign server, Wine, or Darling required |
 | **Remote Proxy** | External Lagrange V1/V2 URL | Lagrange V2 & QSign | Optional forwarding for specific QUAs |
@@ -14,6 +14,8 @@ A standalone **Rust** multi-platform, multi-version signing service for **QQ** w
 ## Quick Start
 
 ### 1. Build
+
+Requires a C++20 compiler, CMake, and Boost headers (e.g. `libboost-dev` on Debian/Ubuntu, `boost` on Arch, `brew install boost` on macOS, or `BOOST_ROOT=/path/to/boost`).
 
 ```bash
 cargo build --release
@@ -123,8 +125,7 @@ Protect all signing endpoints using constant-time key verification (keys must be
 
 - `--config PATH`: path to the service config file (default: `./config.toml`).
 - `--port PORT` / `--key SECRET`: override listen port and API key.
-- `--backend auto|native|unicorn`: select Android execution mode (`auto` prefers libhybris on ARM64 Linux; use `--native-loader PATH` for a custom loader).
-- `--runtime-dir PATH`: path to Android Bionic runtime libraries (default: `runtime/android/arm64/`; Watch ARM32 builds require `libc.so` and `libm.so` under `runtime/android/arm/`).
+- `--backend auto|native|dynarmic`: select Android execution mode (`auto` uses the built-in pure-Rust native ARM64 loader on ARM64 Linux for ARM64 APKs and Dynarmic JIT elsewhere; zero external runtime `.so` files required).
 - `--ios-device both|iphone|ipad`: choose which iOS device families to load for CLI `--ipa` (default: `both`).
 
 ## HTTP API Reference
