@@ -621,7 +621,7 @@ fn route_params(
     params: &HashMap<String, String>,
     mgr: &Arc<SessionManager>,
 ) -> (u16, Vec<u8>) {
-    let backend = AndroidBackend::unicorn("worker".into(), Arc::clone(mgr), String::new());
+    let backend = AndroidBackend::dynarmic("worker".into(), Arc::clone(mgr), String::new());
     route_backend(method, path, params, backend.as_ref())
 }
 

@@ -4,7 +4,7 @@ use std::ffi::c_int;
 use anyhow::Result;
 
 use crate::emu::elf::ArmAbi;
-use crate::emu::unicorn::{reg, Unicorn};
+use crate::emu::dynarmic::{Dynarmic, reg};
 
 pub(crate) trait JniCallFrame {
     fn abi(&self) -> ArmAbi {
@@ -68,33 +68,33 @@ pub(crate) trait JniCallFrame {
     }
 }
 
-impl JniCallFrame for Unicorn {
+impl JniCallFrame for Dynarmic {
     fn abi(&self) -> ArmAbi {
-        Unicorn::abi(self)
+        Dynarmic::abi(self)
     }
 
     fn reg_read_u64(&self, register: c_int) -> Result<u64> {
-        Unicorn::reg_read_u64(self, register)
+        Dynarmic::reg_read_u64(self, register)
     }
 
     fn reg_write_u64(&self, register: c_int, value: u64) -> Result<()> {
-        Unicorn::reg_write_u64(self, register, value)
+        Dynarmic::reg_write_u64(self, register, value)
     }
 
     fn mem_read(&self, address: u64, bytes: &mut [u8]) -> Result<()> {
-        Unicorn::mem_read(self, address, bytes)
+        Dynarmic::mem_read(self, address, bytes)
     }
 
     fn mem_write(&self, address: u64, bytes: &[u8]) -> Result<()> {
-        Unicorn::mem_write(self, address, bytes)
+        Dynarmic::mem_write(self, address, bytes)
     }
 
     fn read_c_string(&self, address: u64) -> Result<String> {
-        Unicorn::read_c_string(self, address)
+        Dynarmic::read_c_string(self, address)
     }
 
     fn emu_stop(&self) -> Result<()> {
-        Unicorn::emu_stop(self)
+        Dynarmic::emu_stop(self)
     }
 }
 

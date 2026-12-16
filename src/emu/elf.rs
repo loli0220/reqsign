@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::emu::unicorn::{Unicorn, UC_PROT_ALL};
+use crate::emu::dynarmic::{Dynarmic, PROT_ALL};
 
 const EI_MAG: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS32: u8 = 1;
@@ -12,6 +12,7 @@ const EM_AARCH64: u16 = 183;
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PF_X: u32 = 1;
 
 const DT_NULL: u64 = 0;
 const DT_NEEDED: u64 = 1;
@@ -131,6 +132,7 @@ pub struct ParsedElf {
 
 #[derive(Debug, Clone)]
 pub struct ProgramHeader {
+    pub flags: u32,
     pub offset: u64,
     pub vaddr: u64,
     pub filesz: u64,
@@ -201,10 +203,11 @@ pub fn parse_elf(bytes: &[u8], abi: ArmAbi) -> Result<ParsedElf> {
 
     for entry in headers.chunks_exact(phent) {
         let p_type = u32_le(entry, 0);
-        let (offset, vaddr, filesz, memsz) = match abi {
-            ArmAbi::Arm32 => (4, 8, 16, 20),
-            ArmAbi::Arm64 => (8, 16, 32, 40),
+        let (flags_off, offset, vaddr, filesz, memsz) = match abi {
+            ArmAbi::Arm32 => (24, 4, 8, 16, 20),
+            ArmAbi::Arm64 => (4, 8, 16, 32, 40),
         };
+        let p_flags = u32_le(entry, flags_off);
         let p_offset = abi.read_word(entry, offset);
         let p_vaddr = abi.read_word(entry, vaddr);
         let p_filesz = abi.read_word(entry, filesz);
@@ -226,6 +229,7 @@ pub fn parse_elf(bytes: &[u8], abi: ArmAbi) -> Result<ParsedElf> {
 
         match p_type {
             PT_LOAD => loads.push(ProgramHeader {
+                flags: p_flags,
                 offset: p_offset,
                 vaddr: p_vaddr,
                 filesz: p_filesz,
@@ -482,10 +486,10 @@ fn parse_relocations(
         .collect())
 }
 
-/// Maps a parsed ELF into Unicorn memory at `load_base` (which is page-aligned),
+/// Maps a parsed ELF into Dynarmic memory at `load_base` (which is page-aligned),
 /// applies all relocations via `resolve_sym`, and returns the `LoadedModule`.
 pub fn map_and_relocate<F>(
-    uc: &Unicorn,
+    uc: &Dynarmic,
     path: &Path,
     bytes: &[u8],
     parsed: &ParsedElf,
@@ -498,7 +502,7 @@ where
 {
     let total_size = parsed.max_vaddr - parsed.min_vaddr;
     // Map full span RWX for simplicity & speed (avoids RELRO/plt write faults during reloc)
-    uc.mem_map(load_base, total_size as usize, UC_PROT_ALL)
+    uc.mem_map(load_base, total_size as usize, PROT_ALL)
         .with_context(|| format!("Failed to map ELF {}", path.display()))?;
 
     let bias = load_base.wrapping_sub(parsed.min_vaddr);
@@ -511,6 +515,18 @@ where
                 bail!("ELF segment out of file bounds in {}", path.display());
             }
             uc.mem_write(dst, &bytes[foff..foff + fsz])?;
+            // Dynarmic's A64 MRS decoder supports CNTPCT_EL0 (0xD53B_E020 | Rt) but not
+            // CNTVCT_EL0 (0xD53B_E040 | Rt); in Linux EL0 both read the same monotonic counter.
+            if parsed.abi == ArmAbi::Arm64 && (ph.flags & PF_X) != 0 {
+                let seg = &bytes[foff..foff + fsz];
+                for (i, chunk) in seg.chunks_exact(4).enumerate() {
+                    let insn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    if (insn & 0xFFFF_FFE0) == 0xD53B_E040 {
+                        let patched = 0xD53B_E020 | (insn & 0x1F);
+                        uc.write_u32(dst + (i as u64) * 4, patched)?;
+                    }
+                }
+            }
         }
         // Zero-fill BSS (memsz > filesz) — uc_mem_map already zero-initializes, but be explicit if needed
     }
@@ -603,6 +619,8 @@ where
     // Program header virtual address (assuming phoff is inside first PT_LOAD at offset 0)
     let phdr_addr = bias.wrapping_add(parsed.min_vaddr).wrapping_add(parsed.phoff);
 
+    uc.invalidate_cache_range(load_base, total_size as usize);
+
     Ok(LoadedModule {
         name,
         path: path.to_string_lossy().into_owned(),
@@ -615,4 +633,187 @@ where
         exports,
         sym_by_addr,
     })
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+unsafe fn clear_arm64_icache(start: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let ctr: u64;
+    unsafe {
+        std::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+    }
+    let dline = 4usize << ((ctr >> 16) & 0xf);
+    let iline = 4usize << (ctr & 0xf);
+    let end = start.saturating_add(len);
+
+    let mut addr = start & !(dline - 1);
+    while addr < end {
+        unsafe {
+            std::arch::asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags));
+        }
+        addr += dline;
+    }
+    unsafe {
+        std::arch::asm!("dsb ish", options(nostack, preserves_flags));
+    }
+    let mut addr = start & !(iline - 1);
+    while addr < end {
+        unsafe {
+            std::arch::asm!("ic ivau, {}", in(reg) addr, options(nostack, preserves_flags));
+        }
+        addr += iline;
+    }
+    unsafe {
+        std::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
+    }
+}
+
+/// Maps an ARM64 Android ELF directly into the current Linux ARM64 process via `mmap`,
+/// applies all relocations via `resolve_sym`, flushes the instruction cache, and returns
+/// the `LoadedModule` ready for native execution (no `libhybris` or external Bionic `.so`).
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+pub(crate) fn map_native_arm64<F>(
+    path: &Path,
+    bytes: &[u8],
+    parsed: &ParsedElf,
+    debug: bool,
+    mut resolve_sym: F,
+) -> Result<(LoadedModule, u64)>
+where
+    F: FnMut(&str, bool) -> u64,
+{
+    ensure!(
+        parsed.abi == ArmAbi::Arm64,
+        "Native loader requires an ARM64 ELF ({})",
+        path.display()
+    );
+    let total_size = usize::try_from(parsed.max_vaddr - parsed.min_vaddr)
+        .context("ELF memory span overflows usize")?;
+    let mapped = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            total_size,
+            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if mapped == libc::MAP_FAILED {
+        bail!(
+            "mmap(0x{:x}) failed for {}: {}",
+            total_size,
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+
+    let load_base = mapped as usize as u64;
+    let bias = load_base.wrapping_sub(parsed.min_vaddr);
+
+    for ph in &parsed.loads {
+        let dst = bias.wrapping_add(ph.vaddr) as usize as *mut u8;
+        let foff = ph.offset as usize;
+        let fsz = ph.filesz as usize;
+        if fsz > 0 {
+            ensure!(
+                foff + fsz <= bytes.len(),
+                "ELF segment out of file bounds in {}",
+                path.display()
+            );
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr().add(foff), dst, fsz);
+            }
+        }
+    }
+
+    let mut exports = HashMap::new();
+    let mut sym_by_addr = Vec::new();
+    for sym in &parsed.syms {
+        if sym.shndx != SHN_UNDEF && !sym.name.is_empty() && sym.value != 0 {
+            let addr = bias.wrapping_add(sym.value);
+            exports.insert(sym.name.clone(), addr);
+            sym_by_addr.push((addr, sym.name.clone()));
+        }
+    }
+    sym_by_addr.sort_by_key(|(a, _)| *a);
+    sym_by_addr.dedup_by_key(|(a, _)| *a);
+
+    for relocation in &parsed.relocations {
+        let target = bias.wrapping_add(relocation.offset) as usize as *mut u64;
+        let base = match relocation.r_type {
+            R_AARCH64_NONE => continue,
+            R_AARCH64_RELATIVE => bias,
+            R_AARCH64_ABS64 | R_AARCH64_GLOB_DAT | R_AARCH64_JUMP_SLOT => {
+                let symbol = parsed.syms.get(relocation.sym_idx);
+                match symbol {
+                    Some(symbol) if symbol.shndx != SHN_UNDEF && symbol.value != 0 => {
+                        match resolve_sym(&symbol.name, true) {
+                            0 => bias.wrapping_add(symbol.value),
+                            address => address,
+                        }
+                    }
+                    Some(symbol) if !symbol.name.is_empty() => {
+                        resolve_sym(&symbol.name, symbol.bind == STB_WEAK)
+                    }
+                    _ => 0,
+                }
+            }
+            other => {
+                if debug {
+                    eprintln!(
+                        "[native-elf] Unhandled relocation type {other} at {:#x} in {}",
+                        relocation.offset,
+                        path.display()
+                    );
+                }
+                continue;
+            }
+        };
+        let addend = relocation
+            .addend
+            .unwrap_or_else(|| unsafe { target.read_unaligned() });
+        unsafe {
+            target.write_unaligned(base.wrapping_add(addend));
+        }
+    }
+
+    let mut init_array = Vec::new();
+    if let Some(ia_va) = parsed.init_array_vaddr {
+        let count = (parsed.init_array_sz / 8) as usize;
+        let ia_ptr = bias.wrapping_add(ia_va) as usize as *const u64;
+        for i in 0..count {
+            let fn_ptr = unsafe { ia_ptr.add(i).read_unaligned() };
+            if fn_ptr != 0 && fn_ptr != u64::MAX {
+                init_array.push(fn_ptr);
+            }
+        }
+    }
+
+    unsafe { clear_arm64_icache(load_base as usize, total_size) };
+
+    let name = parsed.soname.clone().unwrap_or_else(|| {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "unknown.so".to_string())
+    });
+    let phdr_addr = bias.wrapping_add(parsed.min_vaddr).wrapping_add(parsed.phoff);
+
+    Ok((
+        LoadedModule {
+            name,
+            path: path.to_string_lossy().into_owned(),
+            base: load_base,
+            size: total_size as u64,
+            phdr_addr,
+            phnum: parsed.phnum,
+            init_fn: parsed.init_vaddr.map(|v| bias.wrapping_add(v)),
+            init_array,
+            exports,
+            sym_by_addr,
+        },
+        bias,
+    ))
 }

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use super::elf::ArmAbi;
 use super::jni::JniBridge;
 use super::syscall::SyscallState;
-use super::unicorn::{CpuContext, UC_PROT_READ, UC_PROT_WRITE, Unicorn, reg};
+use super::dynarmic::{CpuContext, Dynarmic, PROT_READ, PROT_WRITE, reg};
 use super::{AndroidEmulator, CALL_RETURN_ADDR, SYS_DATA_BASE};
 
 const STACK_SIZE: usize = 2 * 1024 * 1024;
@@ -28,14 +28,25 @@ enum Wait {
         mask: u32,
         deadline: Option<Instant>,
     },
+    Cond {
+        address: u64,
+        deadline: Option<Instant>,
+    },
     Join(u64),
 }
 
 impl Wait {
     fn deadline(self) -> Option<Instant> {
         match self {
-            Self::Futex { deadline, .. } => deadline,
+            Self::Futex { deadline, .. } | Self::Cond { deadline, .. } => deadline,
             Self::Join(_) => None,
+        }
+    }
+
+    fn timeout_ret(self) -> u64 {
+        match self {
+            Self::Cond { .. } => ETIMEDOUT as u64,
+            _ => (-ETIMEDOUT) as u64,
         }
     }
 
@@ -84,7 +95,7 @@ impl GuestThreads {
 
     pub(super) fn create(
         &mut self,
-        uc: &Unicorn,
+        uc: &Dynarmic,
         syscall: &SyscallState,
         out: u64,
         pc: u64,
@@ -102,7 +113,7 @@ impl GuestThreads {
             return EAGAIN;
         }
         if uc
-            .mem_map(region, STACK_SIZE, UC_PROT_READ | UC_PROT_WRITE)
+            .mem_map(region, STACK_SIZE, PROT_READ | PROT_WRITE)
             .is_err()
         {
             return EAGAIN;
@@ -143,7 +154,7 @@ impl GuestThreads {
         0
     }
 
-    pub(super) fn join(&mut self, uc: &Unicorn, thread: u64, result: u64) -> i64 {
+    pub(super) fn join(&mut self, uc: &Dynarmic, thread: u64, result: u64) -> i64 {
         let current = uc.reg_read_u64(reg::TPIDR_EL0).unwrap_or(0) + TLS_SIZE;
         if current == thread {
             return EDEADLK;
@@ -169,7 +180,7 @@ impl GuestThreads {
         thread as i64
     }
 
-    pub(super) fn detach(&mut self, uc: &Unicorn, thread: u64) -> i64 {
+    pub(super) fn detach(&mut self, uc: &Dynarmic, thread: u64) -> i64 {
         let current = uc.reg_read_u64(reg::TPIDR_EL0).unwrap_or(0) + TLS_SIZE;
         if self.completed.remove(&thread).is_some() {
             return 0;
@@ -184,7 +195,7 @@ impl GuestThreads {
         }
     }
 
-    fn yield_to_threads(&mut self, uc: &Unicorn) {
+    fn yield_to_threads(&mut self, uc: &Dynarmic) {
         self.yield_requested = true;
         let _ = uc.emu_stop();
     }
@@ -205,7 +216,63 @@ impl GuestThreads {
         count
     }
 
-    pub(super) fn futex(&mut self, syscall: &SyscallState, uc: &Unicorn) -> i64 {
+    pub(super) fn cond_wait(&mut self, uc: &Dynarmic, cond: u64) -> i64 {
+        self.wait_requested = Some(Wait::Cond {
+            address: cond,
+            deadline: None,
+        });
+        self.yield_to_threads(uc);
+        0
+    }
+
+    pub(super) fn cond_timedwait(
+        &mut self,
+        syscall: &SyscallState,
+        uc: &Dynarmic,
+        cond: u64,
+        abstime: u64,
+    ) -> i64 {
+        let deadline = if abstime == 0 {
+            None
+        } else {
+            let word = uc.abi().word_size();
+            let seconds = uc.read_word(abstime).unwrap_or(0);
+            let nanos = uc.read_word(abstime + word).unwrap_or(0);
+            if seconds > i64::MAX as u64 || nanos >= 1_000_000_000 {
+                return EINVAL;
+            }
+            let target = Duration::new(seconds, nanos as u32);
+            let now_real = syscall.clock_time(0);
+            let now_mono = syscall.clock_time(1);
+            let remaining = if target > now_real {
+                target.saturating_sub(now_real)
+            } else if target > now_mono {
+                target.saturating_sub(now_mono)
+            } else {
+                return ETIMEDOUT;
+            };
+            Instant::now().checked_add(remaining)
+        };
+        self.wait_requested = Some(Wait::Cond {
+            address: cond,
+            deadline,
+        });
+        self.yield_to_threads(uc);
+        0
+    }
+
+    pub(super) fn cond_wake(&mut self, uc: &Dynarmic, cond: u64, all: bool) -> i64 {
+        let limit = if all { u32::MAX } else { 1 };
+        let count = self.wake(limit, |wait| {
+            matches!(wait, Wait::Cond { address, .. } if address == cond)
+        });
+        if count != 0 {
+            self.yield_to_threads(uc);
+        }
+        0
+    }
+
+    pub(super) fn futex(&mut self, syscall: &SyscallState, uc: &Dynarmic) -> i64 {
         let address = uc.reg_read_u64(reg::X0).unwrap_or(0);
         let operation = uc.reg_read_u64(reg::X1).unwrap_or(0) as u32;
         let value = uc.reg_read_u64(reg::X2).unwrap_or(0) as u32;
@@ -313,7 +380,7 @@ impl<B: JniBridge> AndroidEmulator<B> {
                 return Err(anyhow!("Timed out waiting for guest threads"));
             }
             if wait.expired(now) {
-                self.uc.reg_write_u64(reg::X0, (-ETIMEDOUT) as u64)?;
+                self.uc.reg_write_u64(reg::X0, wait.timeout_ret())?;
                 break;
             }
             if self
@@ -368,8 +435,8 @@ impl<B: JniBridge> AndroidEmulator<B> {
                 self.ctx.threads.tasks.push_back(thread);
                 continue;
             }
-            let timed_out = thread.wait.take().is_some();
-            let result = self.run_thread(&mut thread, timed_out);
+            let timed_out_ret = thread.wait.take().map(Wait::timeout_ret);
+            let result = self.run_thread(&mut thread, timed_out_ret);
             if thread.pc == CALL_RETURN_ADDR || result.is_err() {
                 let value = self.uc.reg_read_u64(reg::X0).unwrap_or(0);
                 self.ctx.jni_context.jni.select_thread(0);
@@ -384,7 +451,7 @@ impl<B: JniBridge> AndroidEmulator<B> {
         Ok(())
     }
 
-    fn run_thread(&mut self, thread: &mut GuestThread, timed_out: bool) -> Result<()> {
+    fn run_thread(&mut self, thread: &mut GuestThread, timed_out_ret: Option<u64>) -> Result<()> {
         if let Some(cpu) = &thread.cpu {
             self.uc.context_restore(cpu)?;
         } else {
@@ -394,8 +461,8 @@ impl<B: JniBridge> AndroidEmulator<B> {
             self.uc.reg_write_u64(reg::X0, thread.argument)?;
             self.uc.reg_write_u64(reg::LR, CALL_RETURN_ADDR)?;
         }
-        if timed_out {
-            self.uc.reg_write_u64(reg::X0, (-ETIMEDOUT) as u64)?;
+        if let Some(ret) = timed_out_ret {
+            self.uc.reg_write_u64(reg::X0, ret)?;
         }
         self.ctx.jni_context.jni.select_thread(thread.tid);
         self.ctx.syscall.current_tid = thread.tid;

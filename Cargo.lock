@@ -262,6 +262,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynarmic-sys-mythrax"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2903946d7b1f52d8ffd632128bc54277b07d010b7913eaa128aa2eab02a2728c"
+dependencies = [
+ "anyhow",
+ "cc",
+ "cmake",
+ "log",
+ "pkg-config",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -577,6 +590,7 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "dynarmic-sys-mythrax",
  "fastrand",
  "httparse",
  "libc",

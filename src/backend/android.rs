@@ -15,10 +15,10 @@ use crate::qsec::jni_impl::SsoPacket;
 use crate::server::native_worker;
 use crate::session::{SessionError, SessionManager};
 
-fn unicorn_engine(manager: &SessionManager) -> &'static str {
+fn dynarmic_engine(manager: &SessionManager) -> &'static str {
     match manager.assets.abi {
-        crate::emu::elf::ArmAbi::Arm32 => "reqsign-rust-unicorn-arm32",
-        crate::emu::elf::ArmAbi::Arm64 => "reqsign-rust-unicorn-arm64",
+        crate::emu::elf::ArmAbi::Arm32 => "reqsign-rust-dynarmic-arm32",
+        crate::emu::elf::ArmAbi::Arm64 => "reqsign-rust-dynarmic-arm64",
     }
 }
 
@@ -32,7 +32,7 @@ fn map_session_err(err: SessionError) -> BackendError {
     }
 }
 
-/// Standardized Android signing backend (supports both Unicorn ARM32/ARM64 and native ARM64 libhybris).
+/// Standardized Android signing backend (supports both Dynarmic ARM32/ARM64 and pure-Rust native ARM64).
 pub struct AndroidBackend {
     meta: BackendMeta,
     manager: Arc<SessionManager>,
@@ -41,8 +41,8 @@ pub struct AndroidBackend {
 }
 
 impl AndroidBackend {
-    pub fn unicorn(name: String, manager: Arc<SessionManager>, source: String) -> Arc<Self> {
-        let engine = unicorn_engine(&manager);
+    pub fn dynarmic(name: String, manager: Arc<SessionManager>, source: String) -> Arc<Self> {
+        let engine = dynarmic_engine(&manager);
         let meta = BackendMeta {
             name,
             platform: Platform::Android,
@@ -61,13 +61,8 @@ impl AndroidBackend {
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    pub fn native(
-        name: String,
-        manager: Arc<SessionManager>,
-        loader: std::path::PathBuf,
-        source: String,
-    ) -> Result<Arc<Self>> {
-        let router = native_worker::Router::new(loader)?;
+    pub fn native(name: String, manager: Arc<SessionManager>, source: String) -> Result<Arc<Self>> {
+        let router = native_worker::Router::new()?;
         let meta = BackendMeta {
             name,
             platform: Platform::Android,

@@ -5,7 +5,9 @@ use std::os::raw::c_void;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::emu::elf::ArmAbi;
-use crate::emu::unicorn::{reg, Unicorn, UC_PROT_ALL, UC_PROT_EXEC, UC_PROT_NONE, UC_PROT_READ, UC_PROT_WRITE};
+use crate::emu::dynarmic::{
+    Dynarmic, PROT_ALL, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE, reg,
+};
 use crate::emu::vfs::{OpenFileKind, VirtualFs, EBADF, EINVAL, EIO, ENOENT};
 
 const EAFNOSUPPORT: i64 = 97;
@@ -80,7 +82,7 @@ impl SyscallState {
         }
     }
 
-    pub fn alloc_mmap(&mut self, uc: &Unicorn, len: usize, prot: u32) -> Result<u64, i64> {
+    pub fn alloc_mmap(&mut self, uc: &Dynarmic, len: usize, prot: u32) -> Result<u64, i64> {
         let aligned = (len + 0xFFF) & !0xFFF;
         let size = aligned.max(0x1000);
         // Align large allocations (>= 2MB) to 4MB boundary for Android Bionic jemalloc chunks
@@ -92,10 +94,10 @@ impl SyscallState {
         }
         self.mmap_next = end;
         let uc_prot = linux_prot_to_uc(prot);
-        let effective = if uc_prot == UC_PROT_NONE {
-            UC_PROT_ALL
+        let effective = if uc_prot == PROT_NONE {
+            PROT_ALL
         } else {
-            uc_prot | UC_PROT_READ | UC_PROT_WRITE
+            uc_prot | PROT_READ | PROT_WRITE
         };
         let host_ptr = unsafe {
             libc::mmap(
@@ -159,14 +161,14 @@ impl SyscallState {
         }
     }
 
-    pub(super) fn is_futex(&self, uc: &Unicorn) -> bool {
+    pub(super) fn is_futex(&self, uc: &Dynarmic) -> bool {
         match uc.abi() {
             ArmAbi::Arm32 => uc.reg_read_u64(reg::x(7)).ok() == Some(240),
             ArmAbi::Arm64 => uc.reg_read_u64(reg::X8).ok() == Some(98),
         }
     }
 
-    pub fn handle_syscall(&mut self, uc: &Unicorn) {
+    pub fn handle_syscall(&mut self, uc: &Dynarmic) {
         let arm32 = uc.abi() == ArmAbi::Arm32;
         let syscall_register = if arm32 { reg::x(7) } else { reg::X8 };
         let original_nr = uc.reg_read_u64(syscall_register).unwrap_or(0);
@@ -464,7 +466,7 @@ impl SyscallState {
                     let new_end = (a0 + 0x1_0000) & !0xFFFF;
                     if new_end > self.brk_mapped_end {
                         let map_sz = (new_end - self.brk_mapped_end) as usize;
-                        if uc.mem_map(self.brk_mapped_end, map_sz, UC_PROT_ALL).is_ok() {
+                        if uc.mem_map(self.brk_mapped_end, map_sz, PROT_ALL).is_ok() {
                             self.brk_mapped_end = new_end;
                             self.brk_cur = a0;
                         }
@@ -610,7 +612,7 @@ impl SyscallState {
         let _ = uc.reg_write_u64(reg::X0, ret as u64);
     }
 
-    fn sys_read(&mut self, uc: &Unicorn, fd: i32, buf_addr: u64, count: usize) -> i64 {
+    fn sys_read(&mut self, uc: &Dynarmic, fd: i32, buf_addr: u64, count: usize) -> i64 {
         let Some(file) = self.vfs.fds.get_mut(&fd) else {
             return -EBADF;
         };
@@ -652,7 +654,7 @@ impl SyscallState {
 
     fn sys_pread64(
         &mut self,
-        uc: &Unicorn,
+        uc: &Dynarmic,
         fd: i32,
         buf_addr: u64,
         count: usize,
@@ -676,7 +678,7 @@ impl SyscallState {
         n as i64
     }
 
-    fn sys_write(&mut self, uc: &Unicorn, fd: i32, buf_addr: u64, count: usize) -> i64 {
+    fn sys_write(&mut self, uc: &Dynarmic, fd: i32, buf_addr: u64, count: usize) -> i64 {
         let Some(file) = self.vfs.fds.get_mut(&fd) else {
             return -EBADF;
         };
@@ -713,7 +715,7 @@ impl SyscallState {
         }
     }
 
-    fn sys_writev(&mut self, uc: &Unicorn, fd: i32, iov_addr: u64, iovcnt: usize) -> i64 {
+    fn sys_writev(&mut self, uc: &Dynarmic, fd: i32, iov_addr: u64, iovcnt: usize) -> i64 {
         let mut total = 0i64;
         let word = uc.abi().word_size();
         for i in 0..iovcnt.min(64) {
@@ -753,7 +755,7 @@ impl SyscallState {
         new_pos
     }
 
-    fn sys_getdents64(&mut self, uc: &Unicorn, fd: i32, dirp: u64, count: usize) -> i64 {
+    fn sys_getdents64(&mut self, uc: &Dynarmic, fd: i32, dirp: u64, count: usize) -> i64 {
         let Some(OpenFileKind::Directory { entries, idx }) = self.vfs.fds.get_mut(&fd) else {
             return -EBADF;
         };
@@ -860,7 +862,7 @@ fn translate_arm_syscall(number: u64, args: [u64; 6]) -> (u64, [u64; 6]) {
     (translated, args)
 }
 
-fn write_guest_time(uc: &Unicorn, address: u64, seconds: u64, fraction: u32, time64: bool) {
+fn write_guest_time(uc: &Dynarmic, address: u64, seconds: u64, fraction: u32, time64: bool) {
     if time64 || uc.abi() == ArmAbi::Arm64 {
         let _ = uc.write_u64(address, seconds);
         let _ = uc.write_u64(address + 8, u64::from(fraction));
@@ -871,20 +873,20 @@ fn write_guest_time(uc: &Unicorn, address: u64, seconds: u64, fraction: u32, tim
 }
 
 fn linux_prot_to_uc(prot: u32) -> u32 {
-    let mut p = UC_PROT_NONE;
+    let mut p = PROT_NONE;
     if (prot & 1) != 0 {
-        p |= UC_PROT_READ;
+        p |= PROT_READ;
     }
     if (prot & 2) != 0 {
-        p |= UC_PROT_WRITE;
+        p |= PROT_WRITE;
     }
     if (prot & 4) != 0 {
-        p |= UC_PROT_EXEC;
+        p |= PROT_EXEC;
     }
     p
 }
 
-fn write_stat(uc: &Unicorn, addr: u64, mode: u32, size: u64) {
+pub(crate) fn write_stat(uc: &Dynarmic, addr: u64, mode: u32, size: u64) {
     if uc.abi() == ArmAbi::Arm32 {
         let mut buf = [0u8; 104];
         buf[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
@@ -920,7 +922,7 @@ fn write_stat(uc: &Unicorn, addr: u64, mode: u32, size: u64) {
     let _ = uc.mem_write(addr, &buf);
 }
 
-fn write_uname(uc: &Unicorn, addr: u64) {
+fn write_uname(uc: &Dynarmic, addr: u64) {
     let mut buf = [0u8; 390];
     let fields = [
         "Linux",

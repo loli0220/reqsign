@@ -2,7 +2,7 @@
 name = "reqsign"
 version = "2.0.0"
 edition = "2024"
-description = "Rust signing service for QQ 9.x with native ARM64 and Unicorn backends"
+description = "Rust signing service for QQ 9.x with native ARM64 and Dynarmic backends"
 
 [[bin]]
 name = "reqsign"
@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
+dynarmic-sys-mythrax = "0.3.7"
 fastrand = "2.5.0"
 httparse = "1.10.1"
 libc = "0.2.191"
@@ -21,7 +22,7 @@ serde_json = "1.0.157"
 subtle = "2.6.1"
 tempfile = "3.27"
 toml = "1.2.3"
-unicorn-engine = { version = "2.1", default-features = false, features = ["arch_arm", "arch_aarch64", "arch_x86"] }
+unicorn-engine = { version = "2.1", default-features = false, features = ["arch_aarch64", "arch_x86"] }
 ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 

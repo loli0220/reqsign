@@ -1,8 +1,9 @@
+pub mod dynarmic;
 pub mod elf;
 pub mod jni;
+pub mod libc;
 pub mod syscall;
 mod thread;
-pub mod unicorn;
 pub mod vfs;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -13,11 +14,10 @@ use std::sync::Arc;
 
 use crate::emu::elf::{ArmAbi, LoadedModule, map_and_relocate, parse_elf};
 use crate::emu::jni::{JniBridge, JniContext, JniState};
+use crate::emu::libc::{LibcState, SVC_LIBC_BASE, SVC_LIBC_END, dispatch_libc_svc};
 use crate::emu::syscall::SyscallState;
 use crate::emu::thread::GuestThreads;
-use crate::emu::unicorn::{
-    reg, uc_engine, Unicorn, UC_HOOK_INTR, UC_HOOK_MEM_INVALID, UC_PROT_ALL,
-};
+use crate::emu::dynarmic::{Dynarmic, PROT_ALL, reg};
 use crate::emu::vfs::VirtualFs;
 
 const MODULE_LOAD_BASE: u64 = 0x0400_0000;
@@ -27,7 +27,7 @@ const STACK_BASE: u64 = 0x7000_0000;
 const STACK_SIZE: u64 = 8 * 1024 * 1024;
 const STACK_TOP: u64 = STACK_BASE + STACK_SIZE - 0x1000;
 
-const SYS_DATA_BASE: u64 = 0x7E00_0000;
+pub(crate) const SYS_DATA_BASE: u64 = 0x7E00_0000;
 const SYS_DATA_SIZE: u64 = 256 * 1024;
 
 const HOOK_STUB_BASE: u64 = 0x7F00_0000;
@@ -63,9 +63,10 @@ const SVC_NOOP_ZERO: u16 = 320;
 const SVC_DL_ITERATE_PHDR_PREP: u16 = 321;
 const SVC_MEMSET: u16 = 322;
 const SVC_DYNAMIC_UNIMPL_BASE: u16 = 1000;
+const SVC_CALL_RETURN: u16 = 0x7FFF;
 
-const ARM64_RET: u32 = 0xD65F_03C0;
-const ARM32_RET: u32 = 0xE12F_FF1E; // bx lr
+pub(crate) const ARM64_RET: u32 = 0xD65F_03C0;
+pub(crate) const ARM32_RET: u32 = 0xE12F_FF1E; // bx lr
 
 #[inline]
 const fn arm64_svc(imm16: u16) -> u32 {
@@ -73,14 +74,15 @@ const fn arm64_svc(imm16: u16) -> u32 {
 }
 
 #[inline]
-const fn stub_addr(svc_id: u16) -> u64 {
+pub(crate) const fn stub_addr(svc_id: u16) -> u64 {
     HOOK_STUB_BASE + (svc_id as u64) * 8
 }
 
-/// Inner state referenced by Unicorn hooks (pinned in a Box).
+/// Inner state referenced by Dynarmic callbacks (pinned in a Box).
 pub struct EmuContext<B: JniBridge> {
-    pub uc_ptr: *const Unicorn,
+    pub uc_ptr: *const Dynarmic,
     pub syscall: SyscallState,
+    pub libc: LibcState,
     pub(crate) jni_context: JniContext<B>,
     pub modules: Vec<LoadedModule>,
     pub symbol_overrides: HashMap<String, u64>,
@@ -97,9 +99,8 @@ pub struct EmuContext<B: JniBridge> {
 }
 
 pub struct AndroidEmulator<B: JniBridge> {
-    uc: Box<Unicorn>,
+    uc: Box<Dynarmic>,
     ctx: Box<EmuContext<B>>,
-    runtime_lib_dir: PathBuf,
     next_module_base: u64,
     dl_iterate_phdr_addr: u64,
 }
@@ -109,7 +110,6 @@ unsafe impl<B: JniBridge + Send> Send for AndroidEmulator<B> {}
 impl<B: JniBridge> AndroidEmulator<B> {
     pub fn new(
         abi: ArmAbi,
-        runtime_lib_dir: PathBuf,
         apk_path: PathBuf,
         package_name: String,
         fekit_bytes: Arc<Vec<u8>>,
@@ -117,20 +117,20 @@ impl<B: JniBridge> AndroidEmulator<B> {
         bridge: B,
         debug: bool,
     ) -> Result<Self> {
-        let mut uc = Box::new(Unicorn::new(abi)?);
+        let mut uc = Box::new(Dynarmic::new(abi)?);
         let word = abi.word_size();
 
         // Map core regions
-        uc.mem_map(STACK_BASE, STACK_SIZE as usize, UC_PROT_ALL)?;
-        uc.mem_map(SYS_DATA_BASE, SYS_DATA_SIZE as usize, UC_PROT_ALL)?;
-        uc.mem_map(HOOK_STUB_BASE, HOOK_STUB_SIZE as usize, UC_PROT_ALL)?;
-        uc.mem_map(JNI_HEAP_BASE, JNI_HEAP_SIZE as usize, UC_PROT_ALL)?;
-        uc.mem_map(CALL_RETURN_ADDR, CALL_RETURN_PAGE_SIZE, UC_PROT_ALL)?;
+        uc.mem_map(STACK_BASE, STACK_SIZE as usize, PROT_ALL)?;
+        uc.mem_map(SYS_DATA_BASE, SYS_DATA_SIZE as usize, PROT_ALL)?;
+        uc.mem_map(HOOK_STUB_BASE, HOOK_STUB_SIZE as usize, PROT_ALL)?;
+        uc.mem_map(JNI_HEAP_BASE, JNI_HEAP_SIZE as usize, PROT_ALL)?;
+        uc.mem_map(CALL_RETURN_ADDR, CALL_RETURN_PAGE_SIZE, PROT_ALL)?;
         uc.write_u32(
             CALL_RETURN_ADDR,
             match abi {
-                ArmAbi::Arm32 => 0xE320_F000, // nop
-                ArmAbi::Arm64 => 0xD503_201F, // nop
+                ArmAbi::Arm32 => 0xEF00_0000 | u32::from(SVC_CALL_RETURN),
+                ArmAbi::Arm64 => arm64_svc(SVC_CALL_RETURN),
             },
         )?;
 
@@ -225,7 +225,9 @@ impl<B: JniBridge> AndroidEmulator<B> {
         symbol_overrides.insert("__android_log_write".into(), stub_addr(SVC_LOG_WRITE));
         symbol_overrides.insert("__android_log_assert".into(), stub_addr(SVC_LOG_ASSERT));
         symbol_overrides.insert("android_set_abort_message".into(), stub_addr(SVC_SET_ABORT_MSG));
-        // Let real Android Bionic libc.so handle __system_property_* natively (matching unidbg behavior)
+        symbol_overrides.insert("__system_property_get".into(), stub_addr(SVC_PROP_GET));
+        symbol_overrides.insert("__system_property_find".into(), stub_addr(SVC_PROP_FIND));
+        symbol_overrides.insert("__system_property_read".into(), stub_addr(SVC_PROP_READ));
         symbol_overrides.insert("pthread_create".into(), stub_addr(SVC_PTHREAD_CREATE));
         symbol_overrides.insert("pthread_join".into(), stub_addr(SVC_PTHREAD_JOIN));
         symbol_overrides.insert("pthread_detach".into(), stub_addr(SVC_PTHREAD_DETACH));
@@ -237,14 +239,20 @@ impl<B: JniBridge> AndroidEmulator<B> {
         symbol_overrides.insert("syslog".into(), stub_addr(SVC_NOOP_ZERO));
         symbol_overrides.insert("memset".into(), stub_addr(SVC_MEMSET));
 
+        // Install pure-Rust Android Bionic libc / libm / pthread / AEABI stubs
+        // (zero external runtime .so files required for Dynarmic ARM32 & ARM64).
+        let mut libc = LibcState::default();
+        libc.install(&uc, &mut symbol_overrides)?;
+
         let vfs = VirtualFs::new(apk_path, package_name, pid, fekit_bytes);
         let syscall = SyscallState::new(vfs, abi, debug);
         let jni = JniState::new(javavm_ptr, jnienv_ptr, JNI_HEAP_BASE, JNI_HEAP_SIZE, debug);
 
-        let uc_ptr: *const Unicorn = &*uc;
+        let uc_ptr: *const Dynarmic = &*uc;
         let mut ctx = Box::new(EmuContext {
             uc_ptr,
             syscall,
+            libc,
             jni_context: JniContext { jni, bridge },
             modules: Vec::new(),
             symbol_overrides,
@@ -260,35 +268,18 @@ impl<B: JniBridge> AndroidEmulator<B> {
             last_mem_fault: None,
         });
 
-        let ctx_ptr: *mut c_void = (&mut *ctx) as *mut EmuContext<B> as *mut c_void;
+        let ctx_ptr: *const c_void = (&mut *ctx) as *mut EmuContext<B> as *const c_void;
         unsafe {
-            uc.add_hook(
-                UC_HOOK_INTR,
-                intr_hook_trampoline::<B> as *mut c_void,
-                ctx_ptr,
-                1,
-                0,
-            )?;
-            uc.add_hook(
-                UC_HOOK_MEM_INVALID,
-                mem_invalid_hook_trampoline::<B> as *mut c_void,
-                ctx_ptr,
-                1,
-                0,
-            )?;
+            uc.set_svc_callback(svc_callback_trampoline::<B>, ctx_ptr);
+            uc.set_unmapped_mem_callback(unmapped_mem_callback_trampoline::<B>, ctx_ptr);
         }
 
-        let mut emu = Self {
+        let emu = Self {
             uc,
             ctx,
-            runtime_lib_dir,
             next_module_base: MODULE_LOAD_BASE,
             dl_iterate_phdr_addr,
         };
-
-        // Preload core Android Bionic runtime libraries
-        emu.load_system_library("libc.so")?;
-        emu.load_system_library("libm.so")?;
 
         Ok(emu)
     }
@@ -301,23 +292,6 @@ impl<B: JniBridge> AndroidEmulator<B> {
         &mut self.ctx
     }
 
-    pub fn load_system_library(&mut self, soname: &str) -> Result<usize> {
-        // Virtual libraries handled directly by native hooks
-        if soname == "libdl.so" || soname == "liblog.so" {
-            return Ok(0);
-        }
-        if let Some(idx) = self.ctx.modules.iter().position(|m| m.name == soname) {
-            return Ok(idx);
-        }
-        let path = self.runtime_lib_dir.join(soname);
-        if !path.exists() {
-            bail!("System library not found: {}", path.display());
-        }
-        let bytes = std::fs::read(&path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-        self.load_elf_bytes(&path, &bytes, true)
-    }
-
     pub fn load_library_bytes(&mut self, path: &Path, bytes: &[u8], run_init: bool) -> Result<usize> {
         self.load_elf_bytes(path, bytes, run_init)
     }
@@ -326,16 +300,16 @@ impl<B: JniBridge> AndroidEmulator<B> {
         let parsed = parse_elf(bytes, self.uc.abi())
             .with_context(|| format!("Failed to parse ELF {}", path.display()))?;
 
-        // Recursively load dependencies first
+        // Recursively load non-system sibling dependencies first (system libs are pure-Rust stubs)
         for dep in &parsed.needed {
-            if dep == "libdl.so" || dep == "liblog.so" {
+            if matches!(
+                dep.as_str(),
+                "libc.so" | "libm.so" | "libdl.so" | "liblog.so" | "libstdc++.so" | "libc++.so" | "libz.so"
+            ) {
                 continue;
             }
             if !self.ctx.modules.iter().any(|m| m.name == *dep) {
-                let dep_path = self.runtime_lib_dir.join(dep);
-                if dep_path.exists() {
-                    let _ = self.load_system_library(dep);
-                } else if let Some(parent) = path.parent() {
+                if let Some(parent) = path.parent() {
                     let sibling = parent.join(dep);
                     if sibling.exists() {
                         if let Ok(b) = std::fs::read(&sibling) {
@@ -379,10 +353,8 @@ impl<B: JniBridge> AndroidEmulator<B> {
             addr
         };
         let mut module = map_and_relocate(uc_ref, path, bytes, &parsed, load_base, debug, resolve_symbol)?;
-        if !path.starts_with(&self.runtime_lib_dir) {
-            // Match native linker reports without exposing the host asset directory.
-            module.path = format!("./{}", module.name);
-        }
+        // Match native linker reports without exposing the host asset directory.
+        module.path = format!("./{}", module.name);
 
         let init_fn = module.init_fn;
         let init_array = module.init_array.clone();
@@ -518,7 +490,7 @@ impl<B: JniBridge> AndroidEmulator<B> {
     }
 }
 
-fn write_svc_stub(uc: &Unicorn, svc_id: u16) -> Result<()> {
+pub(crate) fn write_svc_stub(uc: &Dynarmic, svc_id: u16) -> Result<()> {
     let addr = stub_addr(svc_id);
     let (svc, ret) = match uc.abi() {
         ArmAbi::Arm32 => (0xEF00_0000 | u32::from(svc_id), ARM32_RET),
@@ -526,11 +498,12 @@ fn write_svc_stub(uc: &Unicorn, svc_id: u16) -> Result<()> {
     };
     uc.write_u32(addr, svc)?;
     uc.write_u32(addr + 4, ret)?;
+    uc.invalidate_cache_range(addr, 8);
     Ok(())
 }
 
 /// Writes a 19-instruction native AArch64 implementation of dl_iterate_phdr(cb, data)
-fn write_dl_iterate_phdr_stub(uc: &Unicorn, base: u64) -> Result<()> {
+fn write_dl_iterate_phdr_stub(uc: &Dynarmic, base: u64) -> Result<()> {
     if uc.abi() == ArmAbi::Arm32 {
         let code = [
             0xE92D_41F0, // push {r4-r8, lr}
@@ -612,8 +585,8 @@ fn write_dl_iterate_phdr_stub(uc: &Unicorn, base: u64) -> Result<()> {
     Ok(())
 }
 
-fn setup_arm_kernel_helpers(uc: &Unicorn) -> Result<()> {
-    uc.mem_map(0xffff_0000, 0x10000, UC_PROT_ALL)?;
+fn setup_arm_kernel_helpers(uc: &Dynarmic) -> Result<()> {
+    uc.mem_map(0xffff_0000, 0x10000, PROT_ALL)?;
     uc.write_u32(0xffff_0fa0, ARM32_RET)?; // __kuser_memory_barrier
     uc.write_u32(0xffff_0fe0, 0xEE1D_0F70)?; // __kuser_get_tls: mrc p15, 0, r0, c13, c0, 3
     uc.write_u32(0xffff_0fe4, ARM32_RET)?;
@@ -622,7 +595,7 @@ fn setup_arm_kernel_helpers(uc: &Unicorn) -> Result<()> {
 }
 
 fn setup_bionic_tls(
-    uc: &Unicorn,
+    uc: &Dynarmic,
     tls_addr: u64,
     pthread_addr: u64,
     kab_addr: u64,
@@ -695,7 +668,7 @@ fn setup_bionic_tls(
     Ok(())
 }
 
-fn setup_passwd(uc: &Unicorn, base: u64) -> Result<()> {
+fn setup_passwd(uc: &Dynarmic, base: u64) -> Result<()> {
     let word = uc.abi().word_size();
     let name_addr = base + 0x80;
     let dir_addr = base + 0xA0;
@@ -713,32 +686,18 @@ fn setup_passwd(uc: &Unicorn, base: u64) -> Result<()> {
     Ok(())
 }
 
-unsafe extern "C" fn intr_hook_trampoline<B: JniBridge>(
-    _uc_raw: *mut uc_engine,
-    intno: u32,
-    user_data: *mut c_void,
-) {
+extern "C" fn svc_callback_trampoline<B: JniBridge>(swi: u32, user_data: *const c_void) {
     let ctx = unsafe { &mut *(user_data as *mut EmuContext<B>) };
     let uc = unsafe { &*ctx.uc_ptr };
 
-    // On AArch64 Unicorn, SVC triggers EXCP_SWI (intno == 2), and PC points right after SVC
-    if intno != 2 {
-        let pc = uc.reg_read_u64(reg::PC).unwrap_or(0);
-        if ctx.debug {
-            eprintln!("[EMU] Unexpected interrupt intno={} at PC=0x{:x}", intno, pc);
-        }
+    if swi == u32::from(SVC_CALL_RETURN) {
+        let _ = uc.reg_write_u64(reg::PC, CALL_RETURN_ADDR);
         let _ = uc.emu_stop();
         return;
     }
 
-    let pc = uc.reg_read_u64(reg::PC).unwrap_or(0);
-    let imm = match uc.abi() {
-        ArmAbi::Arm32 if uc.thumb() => uc.read_u32(pc.wrapping_sub(2)).unwrap_or(0) & 0xff,
-        ArmAbi::Arm32 => uc.read_u32(pc.wrapping_sub(4)).unwrap_or(0) & 0x00ff_ffff,
-        ArmAbi::Arm64 => (uc.read_u32(pc.wrapping_sub(4)).unwrap_or(0) >> 5) & 0xffff,
-    };
-    let Ok(imm16) = u16::try_from(imm) else {
-        ctx.syscall.stop_reason = Some(format!("Unsupported SVC immediate {imm:#x}"));
+    let Ok(imm16) = u16::try_from(swi) else {
+        ctx.syscall.stop_reason = Some(format!("Unsupported SVC immediate {swi:#x}"));
         let _ = uc.emu_stop();
         return;
     };
@@ -764,10 +723,15 @@ unsafe extern "C" fn intr_hook_trampoline<B: JniBridge>(
         return;
     }
 
+    if (SVC_LIBC_BASE..=SVC_LIBC_END).contains(&imm16) && ctx.libc.contains_svc(imm16) {
+        dispatch_libc_svc(ctx, uc, imm16);
+        return;
+    }
+
     handle_builtin_svc(ctx, uc, imm16);
 }
 
-fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Unicorn, svc_id: u16) {
+fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Dynarmic, svc_id: u16) {
     let a0 = uc.reg_read_u64(reg::X0).unwrap_or(0);
     let a1 = uc.reg_read_u64(reg::X1).unwrap_or(0);
     let a2 = uc.reg_read_u64(reg::X2).unwrap_or(0);
@@ -971,13 +935,11 @@ fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Unicorn, svc_i
     }
 }
 
-unsafe extern "C" fn mem_invalid_hook_trampoline<B: JniBridge>(
-    _uc_raw: *mut uc_engine,
-    access_type: u32,
+extern "C" fn unmapped_mem_callback_trampoline<B: JniBridge>(
     address: u64,
-    size: i32,
-    value: i64,
-    user_data: *mut c_void,
+    size: usize,
+    value: u64,
+    user_data: *const c_void,
 ) -> bool {
     let ctx = unsafe { &mut *(user_data as *mut EmuContext<B>) };
     let uc = unsafe { &*ctx.uc_ptr };
@@ -985,8 +947,8 @@ unsafe extern "C" fn mem_invalid_hook_trampoline<B: JniBridge>(
     let x1 = uc.reg_read_u64(reg::X1).unwrap_or(0);
     let x2 = uc.reg_read_u64(reg::X2).unwrap_or(0);
     let msg = format!(
-        "access={} addr=0x{:x} size={} val=0x{:x} x0=0x{:x} x1=0x{:x} x2=0x{:x}",
-        access_type, address, size, value, x0, x1, x2
+        "addr=0x{:x} size={} val=0x{:x} x0=0x{:x} x1=0x{:x} x2=0x{:x}",
+        address, size, value, x0, x1, x2
     );
     if ctx.debug {
         eprintln!("[MEM_FAULT] {}", msg);
