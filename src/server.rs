@@ -511,7 +511,7 @@ fn route_request(
         if selector.as_deref().is_some_and(|value| value != name) {
             return err_json(1, "Conflicting instance selectors.", Value::Null);
         }
-        return match registry.get_by_name(name) {
+        return match registry.resolve_instance(name, &params) {
             Some(backend) => dispatch_backend(method, path, &params, backend.as_ref()),
             None => (
                 404,

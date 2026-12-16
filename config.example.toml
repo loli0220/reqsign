@@ -1,5 +1,5 @@
-# Optional global API secret key (protects all endpoints except GET /health and GET /ping).
-# Use `key = "..."`, `key_env = "REQSIGN_KEY"`, or CLI `--key <secret>`. Leave empty to disable.
+# Global API secret key (protects all endpoints except GET /health and GET /ping).
+# Supports literal `key = "..."`, `key_env = "REQSIGN_KEY"`, or CLI `--key <secret>`. Leave empty to disable.
 key = ""
 # key_env = "REQSIGN_KEY"
 auto_register = true
@@ -15,34 +15,26 @@ port = 8080
 workers = 16
 
 # Unified multi-platform, multi-version signing instances.
-# Every entry specifies a unique `name` and exactly one source (`apk`, `base_path`, `ipa`, `wrapper`, or `url`).
-# All configured instances run simultaneously in one process and are accessible via BOTH:
-#   - QSign HTTP API: `/instances/<name>/*`, `/sign` (routed by `instance`, `qua`, `platform` + `ver`/`version`/`code`)
-#   - Lagrange V2 API: `POST /api/sign/sec-sign` & `GET /api/sign/backends`
-# Paths are relative to this file.
+# Each entry defines a unique `name` and one source (`apk`, `base_path`, `ipa`, `wrapper`, or `url`).
+# Paths are relative to this file. All instances run simultaneously in one process.
 #
-# --- Android (APK or extracted txlib directory) ---
+# --- Android (APK or extracted directory from `reqsign dump`) ---
+# [[instances]]
+# name = "android-9.5.0"
+# apk = "apks/QQ-9.5.0.apk"
+#
 # [[instances]]
 # name = "android-9.3.90"
-# apk = "apks/QQ-9.3.90.apk"
+# base_path = "txlib/9.3.90"
 #
+# --- iOS (one entry automatically enables BOTH iPhone and iPad from the same IPA/dir) ---
+# Set `device = "iphone"` or `device = "ipad"` only if you want a single device family.
 # [[instances]]
-# name = "android-9.3.85"
-# base_path = "txlib/9.3.85"
-#
-# --- iOS (iPhone & iPad from decrypted `.ipa`, extracted directory, or `QQ` arm64 binary) ---
-# [[instances]]
-# name = "iphone-9.3.95"
+# name = "ios-9.3.95"
 # ipa = "com.tencent.mqq_9.3.95.ipa" # or extracted dir from `reqsign dump --ipa ...`
-# device = "iphone"
 #
-# [[instances]]
-# name = "ipad-9.3.95"
-# ipa = "com.tencent.mqq_9.3.95.ipa"
-# device = "ipad"
-#
-# --- Local PC QQNT (Linux ELF x86_64, Windows PE x86_64, macOS Mach-O ARM64) ---
-# `qua` can be omitted if sibling `package.json` or `major.node` is alongside `wrapper.node`.
+# --- PC QQNT (Linux / Windows / macOS official `wrapper.node`) ---
+# `qua` can be omitted when sibling `package.json` or `major.node` is alongside `wrapper.node`.
 # [[instances]]
 # name = "linux-52892"
 # wrapper = "txlib/pc/linux-52892/wrapper.node"
@@ -63,19 +55,14 @@ workers = 16
 # wrapper = "txlib/pc/macos-55173/wrapper.node"
 # qua = "V1_MAC_NQ_7.0.5_55173_GW_B"
 #
-# --- Optional remote Lagrange V1/V2 HTTP proxy ---
+# --- Remote Lagrange V1/V2 HTTP proxy (optional) ---
 # [[instances]]
 # name = "remote-mac"
 # url = "https://mac-signer.example/api/sign/sec-sign"
 # qua = "V1_MAC_NQ_7.0.5_55173_GW_B"
 # token_env = "REQSIGN_MAC_55173_TOKEN"
-# api = "lagrange_v2" # Use "lagrange_v1" with a V1 service's signing URL.
+# api = "lagrange_v2" # or "lagrange_v1"
 
-# Legacy `[pc_sign]` (and `[mac_sign]`) configuration remains 100% supported.
-# Use `[pc_sign]` if you want a separate API key specifically for `/api/sign/*` endpoints:
+# Optional `[pc_sign]` section (backwards-compatible; useful if you want a separate key for `/api/sign/*`).
 # [pc_sign]
-# key_env = "REQSIGN_PC_KEY"   # Optional `/api/sign/*` key override (inherits top-level `key`/`key_env` when omitted).
-#
-# [[pc_sign.backends]]
-# qua = "V1_LNX_NQ_3.2.33_52892_GW_B"
-# wrapper = "txlib/pc/linux-52892/wrapper.node"
+# key_env = "REQSIGN_PC_KEY"

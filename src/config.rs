@@ -399,7 +399,7 @@ pub(crate) struct InstanceConfig {
     /// Remote signing API format (`lagrange_v2` default, or `lagrange_v1`).
     #[serde(default)]
     pub api: PcSignApi,
-    /// iOS device family when using `ipa` (`"iphone"` or `"ipad"`, default: `"iphone"`).
+    /// iOS device family when using `ipa` (`"both"` default, `"iphone"`, or `"ipad"`).
     pub device: Option<String>,
     /// Optional QUA override (required for `url`, optional for `ipa`/`wrapper`).
     pub qua: Option<String>,

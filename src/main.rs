@@ -384,35 +384,58 @@ fn main() -> Result<()> {
 
     for instance in instances {
         if let Some(ipa_path) = &instance.ipa {
-            let family = match instance.device.as_deref() {
-                Some(dev) => IosDeviceFamily::parse(dev).with_context(|| {
-                    format!(
-                        "Instance {:?}: invalid iOS device {dev:?} (expected `iphone` or `ipad`)",
+            let families: &[IosDeviceFamily] = match instance.device.as_deref() {
+                Some(dev) if dev.eq_ignore_ascii_case("both") => {
+                    &[IosDeviceFamily::IPhone, IosDeviceFamily::IPad]
+                }
+                Some(dev) => match IosDeviceFamily::parse(dev) {
+                    Some(IosDeviceFamily::IPhone) => &[IosDeviceFamily::IPhone],
+                    Some(IosDeviceFamily::IPad) => &[IosDeviceFamily::IPad],
+                    None => bail!(
+                        "Instance {:?}: invalid iOS device {dev:?} (expected `iphone`, `ipad`, or `both`)",
                         instance.name
-                    )
-                })?,
-                None => IosDeviceFamily::IPhone,
+                    ),
+                },
+                None => match instance.qua.as_deref().and_then(Platform::parse_qua) {
+                    Some((Platform::IPhone, _)) => &[IosDeviceFamily::IPhone],
+                    Some((Platform::IPad, _)) => &[IosDeviceFamily::IPad],
+                    // Default: one `[[instances]]` entry enables BOTH iPhone and iPad from the same IPA.
+                    _ => &[IosDeviceFamily::IPhone, IosDeviceFamily::IPad],
+                },
             };
-            let assets = load_cached_ios_assets(&mut ios_assets_cache, ipa_path)?;
-            let mgr = IosSessionManager::new(
-                service.clone(),
-                assets,
-                family,
-                instance.qua.clone(),
-            )
-            .with_context(|| format!("Initialize iOS instance {:?}", instance.name))?;
-            let name = if instance.name.is_empty() {
-                registry.unique_name(&format!(
-                    "{}-{}",
-                    family.as_str().to_ascii_lowercase(),
-                    mgr.protocol.version
-                ))
-            } else {
-                registry.unique_name(&instance.name)
-            };
-            let backend = IosBackend::new(name, mgr, ipa_path.display().to_string());
-            print_registered_backend(backend.as_ref());
-            registry.register(backend)?;
+            if families.len() > 1 && instance.qua.is_some() {
+                bail!(
+                    "Instance {:?}: `qua` override requires a single `device` (`iphone` or `ipad`)",
+                    instance.name
+                );
+            }
+            let mut registered_names = Vec::with_capacity(families.len());
+            for &family in families {
+                let assets = load_cached_ios_assets(&mut ios_assets_cache, ipa_path)?;
+                let mgr = IosSessionManager::new(
+                    service.clone(),
+                    assets,
+                    family,
+                    instance.qua.clone(),
+                )
+                .with_context(|| format!("Initialize iOS instance {:?}", instance.name))?;
+                let family_slug = family.as_str().to_ascii_lowercase();
+                let base_name = if instance.name.is_empty() {
+                    format!("{family_slug}-{}", mgr.protocol.version)
+                } else if families.len() == 1 {
+                    instance.name.clone()
+                } else {
+                    format!("{}-{family_slug}", instance.name)
+                };
+                let name = registry.unique_name(&base_name);
+                let backend = IosBackend::new(name.clone(), mgr, ipa_path.display().to_string());
+                print_registered_backend(backend.as_ref());
+                registry.register(backend)?;
+                registered_names.push(name);
+            }
+            if families.len() > 1 && !instance.name.is_empty() {
+                registry.register_alias(instance.name.clone(), &registered_names);
+            }
             continue;
         }
 

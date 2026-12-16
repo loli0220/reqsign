@@ -471,6 +471,7 @@ pub struct BackendRegistry {
     backends: Vec<Arc<dyn SignBackend>>,
     by_name: HashMap<String, usize>,
     by_qua: HashMap<String, usize>,
+    aliases: HashMap<String, Vec<usize>>,
 }
 
 impl BackendRegistry {
@@ -521,6 +522,74 @@ impl BackendRegistry {
 
     pub fn get_by_name(&self, name: &str) -> Option<&Arc<dyn SignBackend>> {
         self.by_name.get(name).map(|&idx| &self.backends[idx])
+    }
+
+    /// Register a group alias (e.g. an iOS `[[instances]]` name `"ios-9.3.95"` backed by both
+    /// `"ios-9.3.95-iphone"` and `"ios-9.3.95-ipad"`). Requests targeting `/instances/<alias>/*`
+    /// automatically pick the matching member by `qua` / `platform` / `device`, defaulting to the
+    /// first member.
+    pub fn register_alias(&mut self, alias: String, target_names: &[String]) {
+        if alias.is_empty() || self.by_name.contains_key(&alias) {
+            return;
+        }
+        let indices: Vec<usize> = target_names
+            .iter()
+            .filter_map(|name| self.by_name.get(name).copied())
+            .collect();
+        if !indices.is_empty() {
+            self.aliases.insert(alias, indices);
+        }
+    }
+
+    /// Resolve an explicit instance selector (`/instances/<name>/*` or `instance=<name>`),
+    /// supporting both exact backend names and multi-device group aliases.
+    pub fn resolve_instance(
+        &self,
+        name: &str,
+        params: &HashMap<String, String>,
+    ) -> Option<&Arc<dyn SignBackend>> {
+        if let Some(&idx) = self.by_name.get(name) {
+            return Some(&self.backends[idx]);
+        }
+        let group = self.aliases.get(name)?;
+        let members: Vec<&Arc<dyn SignBackend>> =
+            group.iter().map(|&idx| &self.backends[idx]).collect();
+        if members.len() == 1 {
+            return members.into_iter().next();
+        }
+
+        let field = |key| {
+            params
+                .get(key)
+                .map(String::as_str)
+                .filter(|value| !value.is_empty())
+        };
+        if let Some(qua) = field("qua") {
+            if let Some(&b) = members.iter().find(|b| b.meta().protocol.qua == qua) {
+                return Some(b);
+            }
+            if let Some((platform, _)) = Platform::parse_qua(qua) {
+                if let Some(&b) = members.iter().find(|b| b.meta().platform == platform) {
+                    return Some(b);
+                }
+            }
+        }
+        if let Some(raw) = field("platform").or_else(|| field("os")).or_else(|| field("device")) {
+            if let Some(platform) = Platform::parse(raw) {
+                if let Some(&b) = members.iter().find(|b| b.meta().platform == platform) {
+                    return Some(b);
+                }
+            }
+        }
+        if let Some(uin) = field("uin").and_then(|value| value.parse().ok()) {
+            let mut owners = members.iter().copied().filter(|b| b.is_registered(uin));
+            if let Some(owner) = owners.next() {
+                if owners.next().is_none() {
+                    return Some(owner);
+                }
+            }
+        }
+        members.into_iter().next()
     }
 
     pub fn get_by_qua(&self, qua: &str) -> Option<&Arc<dyn SignBackend>> {
@@ -798,6 +867,46 @@ mod tests {
                 .meta()
                 .name,
             "android-9.3.90"
+        );
+
+        // Unified iOS group alias routes to iPhone by default and iPad on qua/platform/device hint
+        reg.register_alias(
+            "ios-9.3.95".into(),
+            &["iphone-9.3.95".into(), "ipad-9.3.95".into()],
+        );
+        assert_eq!(
+            reg.resolve_instance("ios-9.3.95", &HashMap::new())
+                .unwrap()
+                .meta()
+                .name,
+            "iphone-9.3.95"
+        );
+        assert_eq!(
+            reg.resolve_instance(
+                "ios-9.3.95",
+                &HashMap::from([("qua".into(), "V1_IPD_SQ_9.3.95_1_APP_A".into())])
+            )
+            .unwrap()
+            .meta()
+            .name,
+            "ipad-9.3.95"
+        );
+        assert_eq!(
+            reg.resolve_instance(
+                "ios-9.3.95",
+                &HashMap::from([("device".into(), "ipad".into())])
+            )
+            .unwrap()
+            .meta()
+            .name,
+            "ipad-9.3.95"
+        );
+        assert_eq!(
+            reg.resolve_instance("ipad-9.3.95", &HashMap::new())
+                .unwrap()
+                .meta()
+                .name,
+            "ipad-9.3.95"
         );
     }
 
