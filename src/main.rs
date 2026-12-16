@@ -95,6 +95,10 @@ struct Cli {
     #[arg(long)]
     port: Option<u16>,
 
+    /// Optional API secret key override (overrides config.toml key / key_env)
+    #[arg(long)]
+    key: Option<String>,
+
     /// Enable verbose emulator / JNI / syscall debugging logs
     #[arg(long)]
     debug: bool,
@@ -191,6 +195,7 @@ fn main() -> Result<()> {
     if let Some(port) = cli.port {
         service.server.port = port;
     }
+    service.resolve_key(cli.key)?;
     service.validate()?;
 
     if !cli.pc_wrappers.is_empty() {

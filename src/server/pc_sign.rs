@@ -5,10 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::Duration;
-use subtle::ConstantTimeEq;
 use ureq::http::{HeaderValue, Uri};
 
-use crate::config::{PcSignApi, PcSignConfig};
+use crate::config::{PcSignApi, PcSignConfig, read_secret_env, validate_secret_token};
 use crate::crypto::hex;
 use crate::pc::{LocalPcSigner, PcPlatform, detect_qua_near_wrapper};
 
@@ -129,6 +128,7 @@ impl PcSign {
     pub(super) fn new(
         config: PcSignConfig,
         blacklist: HashSet<i64>,
+        fallback_key: Option<&str>,
         debug: bool,
     ) -> Result<Self> {
         if config.backends.is_empty() {
@@ -138,9 +138,14 @@ impl PcSign {
             bail!("Specify at most one of pc_sign.key_env and pc_sign.key");
         }
         let key = if let Some(env_name) = &config.key_env {
-            Some(read_token(env_name)?)
+            Some(read_secret_env(env_name)?)
+        } else if let Some(literal) = config.key.filter(|k| !k.is_empty()) {
+            validate_secret_token(&literal, "pc_sign.key")?;
+            Some(literal)
         } else {
-            config.key.filter(|k| !k.is_empty())
+            fallback_key
+                .filter(|k| !k.is_empty())
+                .map(ToOwned::to_owned)
         };
 
         let mut backends = HashMap::new();
@@ -208,7 +213,7 @@ impl PcSign {
                 let url = backend_url(&raw_url)
                     .with_context(|| format!("Invalid pc_sign backend URL for {qua:?}"))?;
                 let authorization = if let Some(name) = backend.token_env {
-                    let token = read_token(&name)?;
+                    let token = read_secret_env(&name)?;
                     let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
                     value.set_sensitive(true);
                     Some(value)
@@ -241,7 +246,21 @@ impl PcSign {
         })
     }
 
-    pub(super) fn list_backends(&self) -> (u16, Vec<u8>) {
+    pub(super) fn has_key(&self) -> bool {
+        self.key.is_some()
+    }
+
+    fn authorize(&self, auth: Option<&str>, api_key: Option<&str>) -> bool {
+        let Some(expected_key) = &self.key else {
+            return true;
+        };
+        super::authorize_headers(auth, api_key, expected_key).unwrap_or(false)
+    }
+
+    pub(super) fn list_backends(&self, auth: Option<&str>, api_key: Option<&str>) -> (u16, Vec<u8>) {
+        if !self.authorize(auth, api_key) {
+            return error(401, "Missing or invalid API key");
+        }
         let mut items: Vec<_> = self
             .backends
             .iter()
@@ -269,22 +288,14 @@ impl PcSign {
         reply(200, 0, "", json!({ "backends": items }))
     }
 
-    pub(super) fn sign(&self, auth: Option<&str>, body: &[u8]) -> (u16, Vec<u8>) {
-        if let Some(expected_key) = &self.key {
-            let authorized =
-                auth.and_then(|auth| auth.split_once(' '))
-                    .is_some_and(|(scheme, token)| {
-                        scheme.eq_ignore_ascii_case("Bearer")
-                            && bool::from(
-                                token
-                                    .trim_start_matches(' ')
-                                    .as_bytes()
-                                    .ct_eq(expected_key.as_bytes()),
-                            )
-                    });
-            if !authorized {
-                return error(401, "Missing or invalid bearer token");
-            }
+    pub(super) fn sign(
+        &self,
+        auth: Option<&str>,
+        api_key: Option<&str>,
+        body: &[u8],
+    ) -> (u16, Vec<u8>) {
+        if !self.authorize(auth, api_key) {
+            return error(401, "Missing or invalid API key");
         }
 
         let Ok(request) = serde_json::from_slice::<SignRequest>(body) else {
@@ -435,18 +446,6 @@ fn backend_url(value: &str) -> Result<Uri> {
     Ok(url)
 }
 
-fn read_token(name: &str) -> Result<String> {
-    if name.is_empty() || name.contains(['=', '\0']) {
-        bail!("Invalid PC signing token environment variable name");
-    }
-    let token =
-        std::env::var(name).with_context(|| format!("Read PC signing token from {name}"))?;
-    if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
-        bail!("Invalid PC signing token in {name}");
-    }
-    Ok(token)
-}
-
 fn is_hex(value: &str) -> bool {
     value.len().is_multiple_of(2) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -549,5 +548,65 @@ mod tests {
             let result: BackendReply = serde_json::from_value(response.clone()).unwrap();
             assert_eq!(result.matches_profile(qua), matches, "{qua}: {response}");
         }
+    }
+
+    fn remote_pc_config(key: Option<&str>) -> PcSignConfig {
+        PcSignConfig {
+            key_env: None,
+            key: key.map(ToOwned::to_owned),
+            backends: vec![crate::config::PcSignBackendConfig {
+                qua: Some("V1_LNX_NQ_3.2.33_52892_GW_B".into()),
+                wrapper: None,
+                url: Some("http://127.0.0.1:19999/api/sign/sec-sign".into()),
+                token_env: None,
+                api: PcSignApi::LagrangeV2,
+            }],
+        }
+    }
+
+    #[test]
+    fn pc_sign_inherits_fallback_key_and_supports_override() {
+        let inherited = PcSign::new(remote_pc_config(None), HashSet::new(), Some("global-key"), false)
+            .unwrap();
+        assert!(inherited.has_key());
+        assert_eq!(inherited.list_backends(None, None).0, 401);
+        assert_eq!(inherited.list_backends(Some("Bearer wrong"), None).0, 401);
+        assert_eq!(
+            inherited
+                .list_backends(Some("Bearer wrong"), Some("global-key"))
+                .0,
+            401
+        );
+        assert_eq!(
+            inherited.list_backends(Some("Bearer global-key"), None).0,
+            200
+        );
+        assert_eq!(inherited.list_backends(None, Some("global-key")).0, 200);
+        assert_eq!(inherited.sign(None, None, b"{}").0, 401);
+        // Passes auth and reaches JSON validation (400)
+        assert_eq!(inherited.sign(Some("Bearer global-key"), None, b"{}").0, 400);
+        assert_eq!(inherited.sign(None, Some("global-key"), b"{}").0, 400);
+
+        let overridden = PcSign::new(
+            remote_pc_config(Some("pc-only-key")),
+            HashSet::new(),
+            Some("global-key"),
+            false,
+        )
+        .unwrap();
+        assert!(overridden.has_key());
+        assert_eq!(
+            overridden.list_backends(Some("Bearer global-key"), None).0,
+            401
+        );
+        assert_eq!(
+            overridden.list_backends(Some("Bearer pc-only-key"), None).0,
+            200
+        );
+        assert_eq!(overridden.list_backends(None, Some("pc-only-key")).0, 200);
+
+        let open = PcSign::new(remote_pc_config(None), HashSet::new(), None, false).unwrap();
+        assert!(!open.has_key());
+        assert_eq!(open.list_backends(None, None).0, 200);
     }
 }

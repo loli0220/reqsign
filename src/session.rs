@@ -16,7 +16,6 @@ pub enum SessionError {
     NotFound,
     Blacklisted,
     MissingKey,
-    WrongKey,
     Timeout,
     Internal(anyhow::Error),
 }
@@ -29,7 +28,6 @@ impl std::fmt::Display for SessionError {
             SessionError::MissingKey => {
                 write!(f, "First use must be submitted with android_id and guid.")
             }
-            SessionError::WrongKey => write!(f, "Wrong API key."),
             SessionError::Timeout => write!(f, "Timed out waiting for an available VM worker."),
             SessionError::Internal(e) => write!(f, "{}", e),
         }

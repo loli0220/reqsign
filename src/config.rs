@@ -186,6 +186,8 @@ pub struct ServiceConfig {
     pub server: ServerConfig,
     #[serde(default)]
     pub key: String,
+    #[serde(default)]
+    pub key_env: Option<String>,
     #[serde(default = "default_true", alias = "autoRegister")]
     pub auto_register: bool,
     #[serde(default, alias = "blackList")]
@@ -206,6 +208,7 @@ impl Default for ServiceConfig {
         Self {
             server: ServerConfig::default(),
             key: String::new(),
+            key_env: None,
             auto_register: true,
             black_list: Vec::new(),
             count: default_count(),
@@ -217,6 +220,26 @@ impl Default for ServiceConfig {
 }
 
 impl ServiceConfig {
+    pub fn resolve_key(&mut self, cli_key: Option<String>) -> Result<()> {
+        if let Some(key) = cli_key {
+            validate_secret_token(&key, "--key")?;
+            self.key = key;
+            self.key_env = None;
+            return Ok(());
+        }
+        if let Some(env_name) = self.key_env.take() {
+            if !self.key.is_empty() {
+                bail!("Specify at most one of `key` and `key_env` in config");
+            }
+            self.key = read_secret_env(&env_name)?;
+            return Ok(());
+        }
+        if !self.key.is_empty() {
+            validate_secret_token(&self.key, "key")?;
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.server.port == 0 {
             bail!("Port is out of range (must be 1..=65535)");
@@ -230,6 +253,23 @@ impl ServiceConfig {
     pub fn blacklist_set(&self) -> HashSet<i64> {
         self.black_list.iter().copied().collect()
     }
+}
+
+pub(crate) fn validate_secret_token(token: &str, source: &str) -> Result<()> {
+    if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        bail!("Invalid secret key in {source} (must be non-empty printable ASCII without whitespace)");
+    }
+    Ok(())
+}
+
+pub(crate) fn read_secret_env(name: &str) -> Result<String> {
+    if name.is_empty() || name.contains(['=', '\0']) {
+        bail!("Invalid secret key environment variable name");
+    }
+    let token =
+        std::env::var(name).with_context(|| format!("Read secret key from environment variable {name}"))?;
+    validate_secret_token(&token, name)?;
+    Ok(token)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -423,5 +463,59 @@ impl EnvData {
             fe_version: cfg.qq.protocol.fe_version.clone(),
             apk_signature_md5: cfg.qq.protocol.apk_signature_md5.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_key_handles_literal_cli_and_validation() {
+        let mut empty = ServiceConfig::default();
+        empty.resolve_key(None).unwrap();
+        assert!(empty.key.is_empty());
+
+        let mut literal = ServiceConfig {
+            key: "s3cr3t-key!".into(),
+            ..ServiceConfig::default()
+        };
+        literal.resolve_key(None).unwrap();
+        assert_eq!(literal.key, "s3cr3t-key!");
+
+        let mut cli_override = ServiceConfig {
+            key: "old-key".into(),
+            key_env: Some("NONEXISTENT_REQSIGN_TEST_ENV".into()),
+            ..ServiceConfig::default()
+        };
+        cli_override.resolve_key(Some("cli-key".into())).unwrap();
+        assert_eq!(cli_override.key, "cli-key");
+        assert!(cli_override.key_env.is_none());
+
+        let mut conflict = ServiceConfig {
+            key: "literal".into(),
+            key_env: Some("SOME_ENV".into()),
+            ..ServiceConfig::default()
+        };
+        assert!(conflict.resolve_key(None).is_err());
+
+        for bad in ["", "has space", "has\nnewline", "has\ttab"] {
+            let mut cfg = ServiceConfig::default();
+            assert!(cfg.resolve_key(Some(bad.into())).is_err(), "expected {bad:?} to fail");
+        }
+    }
+
+    #[test]
+    fn resolve_key_reads_env_var() {
+        const VAR: &str = "REQSIGN_TEST_RESOLVE_KEY_ENV";
+        unsafe { std::env::set_var(VAR, "env-secret-123") };
+        let mut cfg = ServiceConfig {
+            key_env: Some(VAR.into()),
+            ..ServiceConfig::default()
+        };
+        let res = cfg.resolve_key(None);
+        unsafe { std::env::remove_var(VAR) };
+        res.unwrap();
+        assert_eq!(cfg.key, "env-secret-123");
     }
 }

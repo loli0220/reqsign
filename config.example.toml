@@ -1,4 +1,7 @@
+# Optional global API secret key (protects all endpoints except GET /health and GET /ping).
+# Use `key = "..."`, `key_env = "REQSIGN_KEY"`, or CLI `--key <secret>`. Leave empty to disable.
 key = ""
+# key_env = "REQSIGN_KEY"
 auto_register = true
 black_list = []
 share_token = false
@@ -24,7 +27,7 @@ workers = 16
 # Point each backend to the extracted official `wrapper.node` (ELF x86_64, PE x86_64, or Mach-O ARM64).
 # `qua` can be omitted if sibling `package.json` or `major.node` is alongside `wrapper.node`.
 # [pc_sign]
-# key_env = "REQSIGN_PC_KEY"   # Optional Bearer token env var (or use `key = "..."`, or omit for local open access).
+# key_env = "REQSIGN_PC_KEY"   # Optional PC-only key override (or `key = "..."`); inherits top-level `key`/`key_env` when omitted.
 #
 # [[pc_sign.backends]]
 # qua = "V1_LNX_NQ_3.2.33_52892_GW_B"

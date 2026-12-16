@@ -7,6 +7,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 
 use crate::config::{EnvData, PcSignConfig, ProtocolConfig, ServerConfig, ServiceConfig};
 use crate::crypto::{crypt, hex};
@@ -166,32 +167,59 @@ pub(crate) fn run_server(
     instances: Vec<Instance>,
     pc_sign: Option<PcSignConfig>,
 ) -> Result<()> {
+    let fallback_key = (!config.key.is_empty()).then_some(config.key.as_str());
     let pc_sign = pc_sign
-        .map(|pc| pc_sign::PcSign::new(pc, config.blacklist_set(), config.debug))
+        .map(|pc| pc_sign::PcSign::new(pc, config.blacklist_set(), fallback_key, config.debug))
         .transpose()?;
     if instances.is_empty() && pc_sign.is_none() {
         bail!("No QQ instances configured");
     }
-    serve(&config.server, move |request| {
+    let auth_mode = if !config.key.is_empty() {
+        "enabled"
+    } else if pc_sign.as_ref().is_some_and(pc_sign::PcSign::has_key) {
+        "pc_sign"
+    } else {
+        "disabled"
+    };
+    let server_key = config.key.clone();
+    serve(&config.server, auth_mode, move |request| {
         if request.method == "POST" && request.path == "/api/sign/sec-sign" {
             let auth = request.headers.get("authorization").map(String::as_str);
+            let api_key = request.headers.get("x-api-key").map(String::as_str);
             return match &pc_sign {
-                Some(signer) => signer.sign(auth, &request.body),
-                None => pc_sign::error(404, "PC signing is disabled"),
+                Some(signer) => signer.sign(auth, api_key, &request.body),
+                None => {
+                    if !server_key.is_empty()
+                        && !authorize_headers(auth, api_key, &server_key).unwrap_or(false)
+                    {
+                        return pc_sign::error(401, "Missing or invalid API key");
+                    }
+                    pc_sign::error(404, "PC signing is disabled")
+                }
             };
         }
         if request.method == "GET" && request.path == "/api/sign/backends" {
+            let auth = request.headers.get("authorization").map(String::as_str);
+            let api_key = request.headers.get("x-api-key").map(String::as_str);
             return match &pc_sign {
-                Some(signer) => signer.list_backends(),
-                None => pc_sign::error(404, "PC signing is disabled"),
+                Some(signer) => signer.list_backends(auth, api_key),
+                None => {
+                    if !server_key.is_empty()
+                        && !authorize_headers(auth, api_key, &server_key).unwrap_or(false)
+                    {
+                        return pc_sign::error(401, "Missing or invalid API key");
+                    }
+                    pc_sign::error(404, "PC signing is disabled")
+                }
             };
         }
-        route_request(request, &instances)
+        route_request(request, &instances, &server_key)
     })
 }
 
 fn serve(
     config: &ServerConfig,
+    auth_mode: &str,
     route: impl Fn(&HttpRequest) -> (u16, Vec<u8>) + Send + Sync + 'static,
 ) -> Result<()> {
     let bind_addr = format!("{}:{}", config.host, config.port);
@@ -199,10 +227,11 @@ fn serve(
     let num_workers = config.workers.max(4);
 
     println!(
-        "reqsign v{} listening on http://{} (workers={})",
+        "reqsign v{} listening on http://{} (workers={}, auth={})",
         env!("CARGO_PKG_VERSION"),
         bind_addr,
-        num_workers
+        num_workers,
+        auth_mode
     );
 
     let queue = Arc::new((Mutex::new(std::collections::VecDeque::<TcpStream>::new()), Condvar::new()));
@@ -481,7 +510,56 @@ fn request_qimei36(params: &HashMap<String, String>) -> &str {
         .map_or("", String::as_str)
 }
 
-fn route_request(req: &HttpRequest, instances: &[Instance]) -> (u16, Vec<u8>) {
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
+pub(super) fn authorize_headers(
+    auth: Option<&str>,
+    api_key: Option<&str>,
+    expected_key: &str,
+) -> Option<bool> {
+    if let Some(auth) = auth {
+        return Some(auth.split_once(' ').is_some_and(|(scheme, token)| {
+            scheme.eq_ignore_ascii_case("Bearer")
+                && constant_time_eq(token.trim_start_matches(' '), expected_key)
+        }));
+    }
+    if let Some(token) = api_key {
+        return Some(constant_time_eq(token, expected_key));
+    }
+    None
+}
+
+fn is_request_authorized(
+    req: &HttpRequest,
+    params: &HashMap<String, String>,
+    expected_key: &str,
+) -> bool {
+    if expected_key.is_empty() {
+        return true;
+    }
+    let auth = req.headers.get("authorization").map(String::as_str);
+    let api_key = req.headers.get("x-api-key").map(String::as_str);
+    if let Some(allowed) = authorize_headers(auth, api_key, expected_key) {
+        return allowed;
+    }
+    params
+        .get("key")
+        .is_some_and(|token| constant_time_eq(token, expected_key))
+}
+
+fn unauthorized_api_json() -> (u16, Vec<u8>) {
+    let body = serde_json::to_vec(&ApiResult {
+        code: 401,
+        msg: "Missing or invalid API key".to_string(),
+        data: Value::Null,
+    })
+    .unwrap_or_default();
+    (401, body)
+}
+
+fn route_request(req: &HttpRequest, instances: &[Instance], server_key: &str) -> (u16, Vec<u8>) {
     let method = req.method.as_str();
     let mut params = req.merged_params();
     let selector = params.remove("instance");
@@ -492,6 +570,13 @@ fn route_request(req: &HttpRequest, instances: &[Instance]) -> (u16, Vec<u8>) {
     } else {
         (None, req.path.as_str())
     };
+
+    let is_public_health =
+        prefix.is_none() && selector.is_none() && matches!((method, path), ("GET", "/health" | "/ping"));
+    if !server_key.is_empty() && !is_public_health && !is_request_authorized(req, &params, server_key)
+    {
+        return unauthorized_api_json();
+    }
 
     if let Some(name) = prefix.or(selector.as_deref()) {
         if selector.as_deref().is_some_and(|value| value != name) {
@@ -683,10 +768,6 @@ fn handle_register(params: &HashMap<String, String>, mgr: &SessionManager) -> (u
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
     let qimei36 = request_qimei36(params).to_lowercase();
-    let key = params.get("key").map(|s| s.as_str()).unwrap_or("");
-    if !mgr.config.service.key.is_empty() && key != mgr.config.service.key {
-        return map_session_err(SessionError::WrongKey);
-    }
 
     let mut env = EnvData::from_config(
         &mgr.config,
@@ -717,10 +798,6 @@ fn handle_destroy(params: &HashMap<String, String>, mgr: &SessionManager) -> (u1
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    let key = params.get("key").map(|s| s.as_str()).unwrap_or("");
-    if !mgr.config.service.key.is_empty() && key != mgr.config.service.key {
-        return map_session_err(SessionError::WrongKey);
-    }
     if mgr.close(uin) {
         ok_json("Instance destroyed successfully.", "")
     } else {
@@ -1207,4 +1284,191 @@ pub fn read_self_rss_kb() -> u64 {
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_req(
+        method: &str,
+        target: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> HttpRequest {
+        let (path, query) = split_target(target);
+        let headers = headers
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), (*v).to_string()))
+            .collect();
+        HttpRequest {
+            method: method.to_string(),
+            path,
+            query,
+            headers,
+            body: body.to_vec(),
+            keep_alive: false,
+        }
+    }
+
+    #[test]
+    fn request_auth_checks_headers_params_and_precedence() {
+        let secret = "my-secret-token";
+
+        // Disabled when server key is empty
+        let plain = make_req("GET", "/instances", &[], b"");
+        assert!(is_request_authorized(&plain, &plain.merged_params(), ""));
+
+        // Missing credentials rejected
+        assert!(!is_request_authorized(&plain, &plain.merged_params(), secret));
+
+        // Authorization: Bearer (case-insensitive scheme, extra spaces)
+        let bearer = make_req(
+            "GET",
+            "/instances",
+            &[("Authorization", "Bearer my-secret-token")],
+            b"",
+        );
+        assert!(is_request_authorized(&bearer, &bearer.merged_params(), secret));
+
+        let bearer_ci = make_req(
+            "GET",
+            "/instances",
+            &[("Authorization", "bearer   my-secret-token")],
+            b"",
+        );
+        assert!(is_request_authorized(
+            &bearer_ci,
+            &bearer_ci.merged_params(),
+            secret
+        ));
+
+        // X-API-Key
+        let api_key = make_req(
+            "GET",
+            "/instances",
+            &[("X-API-Key", "my-secret-token")],
+            b"",
+        );
+        assert!(is_request_authorized(
+            &api_key,
+            &api_key.merged_params(),
+            secret
+        ));
+
+        // Query, form, and JSON key parameters
+        let query_req = make_req("GET", "/sign?key=my-secret-token", &[], b"");
+        assert!(is_request_authorized(
+            &query_req,
+            &query_req.merged_params(),
+            secret
+        ));
+
+        let form_req = make_req(
+            "POST",
+            "/register",
+            &[("Content-Type", "application/x-www-form-urlencoded")],
+            b"uin=10001&key=my-secret-token",
+        );
+        assert!(is_request_authorized(
+            &form_req,
+            &form_req.merged_params(),
+            secret
+        ));
+
+        let json_req = make_req(
+            "POST",
+            "/sign",
+            &[("Content-Type", "application/json")],
+            br#"{"uin":10001,"key":"my-secret-token"}"#,
+        );
+        assert!(is_request_authorized(
+            &json_req,
+            &json_req.merged_params(),
+            secret
+        ));
+
+        // Strict precedence: wrong Authorization must not fall back to valid X-API-Key or param
+        let bad_bearer = make_req(
+            "GET",
+            "/instances?key=my-secret-token",
+            &[
+                ("Authorization", "Bearer wrong"),
+                ("X-API-Key", "my-secret-token"),
+            ],
+            b"",
+        );
+        assert!(!is_request_authorized(
+            &bad_bearer,
+            &bad_bearer.merged_params(),
+            secret
+        ));
+
+        let bad_scheme = make_req(
+            "GET",
+            "/instances?key=my-secret-token",
+            &[("Authorization", "Basic bXktc2VjcmV0")],
+            b"",
+        );
+        assert!(!is_request_authorized(
+            &bad_scheme,
+            &bad_scheme.merged_params(),
+            secret
+        ));
+
+        // Wrong X-API-Key must not fall back to valid param
+        let bad_api_key = make_req(
+            "GET",
+            "/instances?key=my-secret-token",
+            &[("X-API-Key", "wrong")],
+            b"",
+        );
+        assert!(!is_request_authorized(
+            &bad_api_key,
+            &bad_api_key.merged_params(),
+            secret
+        ));
+    }
+
+    #[test]
+    fn route_request_enforces_auth_except_top_level_health() {
+        let secret = "top-secret";
+
+        // Public health endpoints remain accessible without a key
+        for path in ["/health", "/ping"] {
+            let req = make_req("GET", path, &[], b"");
+            let (status, _) = route_request(&req, &[], secret);
+            assert_eq!(status, 200, "GET {path} should bypass auth");
+        }
+
+        // Instance-scoped or protected routes require auth
+        for (method, target) in [
+            ("GET", "/"),
+            ("GET", "/ver"),
+            ("GET", "/instances"),
+            ("GET", "/instances/foo/health"),
+            ("GET", "/health?instance=foo"),
+            ("POST", "/sign"),
+            ("POST", "/register"),
+            ("POST", "/destroy"),
+        ] {
+            let req = make_req(method, target, &[], b"");
+            let (status, body) = route_request(&req, &[], secret);
+            assert_eq!(status, 401, "{method} {target} should require auth");
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed["code"], 401);
+        }
+
+        // Valid credentials allow access to /instances
+        for req in [
+            make_req("GET", "/instances", &[("Authorization", "Bearer top-secret")], b""),
+            make_req("GET", "/instances", &[("X-API-Key", "top-secret")], b""),
+            make_req("GET", "/instances?key=top-secret", &[], b""),
+        ] {
+            let (status, body) = route_request(&req, &[], secret);
+            assert_eq!(status, 200);
+            let parsed: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed["code"], 0);
+        }
+    }
 }

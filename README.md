@@ -133,7 +133,19 @@ You can also run a quick local self-test or launch a standalone PC signing serve
   --pc-wrapper txlib/pc/macos-52892/wrapper.node
 ```
 
-For Yogurt, set `protocol.os` (`Linux`, `Windows`, or `Mac`), `protocol.version` (e.g. `52892`), `protocol.signApiUrl` to the reqsign base URL, and `protocol.pcLagrangeSignToken` to the value of `REQSIGN_PC_KEY` (when `key_env` or `key` is set). Omit both `key_env` and `key` for open loopback usage. Existing `[mac_sign]` configurations and optional remote `url` proxy backends (`api = "lagrange_v2"` or `"lagrange_v1"`) remain supported. [Three-platform config example](config.example.toml) · [Yogurt signing API](https://acidify.ntqqrev.org/docs/yogurt/signing) · [Yogurt configuration](https://acidify.ntqqrev.org/docs/yogurt/configuration)
+For Yogurt, set `protocol.os` (`Linux`, `Windows`, or `Mac`), `protocol.version` (e.g. `52892`), `protocol.signApiUrl` to the reqsign base URL, and `protocol.pcLagrangeSignToken` to the value of `REQSIGN_PC_KEY` (or the global server `key` / `key_env` / `--key`, which `[pc_sign]` inherits when its own key is omitted). Existing `[mac_sign]` configurations and optional remote `url` proxy backends (`api = "lagrange_v2"` or `"lagrange_v1"`) remain supported. [Three-platform config example](config.example.toml) · [Yogurt signing API](https://acidify.ntqqrev.org/docs/yogurt/signing) · [Yogurt configuration](https://acidify.ntqqrev.org/docs/yogurt/configuration)
+
+## Server API Key Authentication
+
+Set a server secret key to protect all HTTP endpoints (both Android QSign and PC `/api/sign/*` routes) using constant-time verification:
+
+- **Configuration**: set top-level `key = "..."` or `key_env = "REQSIGN_KEY"` in `config.toml`, or pass `--key <secret>` on the command line (CLI overrides config). Secret keys must be printable ASCII without whitespace.
+- **Per-section override**: `[pc_sign]` inherits the global key by default; set `pc_sign.key` or `pc_sign.key_env` to use a separate secret for `/api/sign/*`.
+- **Client credentials**:
+  - `Authorization: Bearer <key>` (all endpoints)
+  - `X-API-Key: <key>` (all endpoints)
+  - `key` query, form, or JSON body parameter (Android / general endpoints)
+- **Public health probes**: `GET /health` and `GET /ping` remain accessible without a key. All other endpoints return HTTP `401 Unauthorized` with `WWW-Authenticate: Bearer` when the key is missing or invalid.
 
 ## Native ARM64 Linux
 
