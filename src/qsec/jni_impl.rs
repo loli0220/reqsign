@@ -404,6 +404,10 @@ impl JniBridge for QSecJni {
         {
             return false;
         }
+        // Reject malformed / anti-hook probe method descriptors (e.g. QQ 9.5 `Dtc->systemGetsafe(Ljava/lang/String;)Ljava/lang/String`).
+        if name == "systemGetsafe" || (class_name == "com/tencent/mobileqq/dt/app/Dtc" && sig.ends_with("Ljava/lang/String")) {
+            return false;
+        }
         true
     }
 
@@ -744,6 +748,9 @@ impl JniBridge for QSecJni {
             "com/tencent/mobileqq/dt/app/Dtc->mmKVQsecSaveValue(Ljava/lang/String;[B)V" => {
                 if let Some(key) = args.first().and_then(|key| jni.get_string(key.as_handle())) {
                     if let Some(bytes) = args.get(1).and_then(|bytes| jni.get_bytes(bytes.as_handle())) {
+                        if self.debug {
+                            eprintln!("[QSecJni] mmKVQsecSaveValue({key:?}, {} bytes)", bytes.len());
+                        }
                         self.mmkv_bytes.insert(key.to_owned(), bytes.to_vec());
                     } else {
                         self.mmkv_bytes.remove(key);

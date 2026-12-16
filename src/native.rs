@@ -432,6 +432,16 @@ impl AndroidLinker {
     }
 }
 
+fn version_at_least(version: &str, min: (u32, u32, u32)) -> bool {
+    let mut parts = version.split('.').map(|part| part.parse::<u32>().ok());
+    let Some(Some(major)) = parts.next() else {
+        return false;
+    };
+    let minor = parts.next().flatten().unwrap_or(0);
+    let patch = parts.next().flatten().unwrap_or(0);
+    (major, minor, patch) >= min
+}
+
 pub(crate) struct NativeRuntime {
     state: &'static Mutex<NativeState>,
     wait_for_device_cache: bool,
@@ -512,7 +522,7 @@ impl NativeRuntime {
                 anyhow::anyhow!("The native runtime can only load one FEKit instance per process")
             })?;
         unsafe { (linker.set_hook)(linker_hook) };
-        let wait_for_device_cache = matches!(assets.qq_version.as_str(), "9.3.85" | "9.3.90");
+        let wait_for_device_cache = version_at_least(&assets.qq_version, (9, 3, 85));
 
         let base = ptr::addr_of!(reqsign_jni_stubs) as usize;
         let env_table = Box::leak(Box::new(std::array::from_fn::<_, ENV_SLOTS, _>(|slot| {
@@ -596,5 +606,22 @@ impl NativeRuntime {
             state,
             wait_for_device_cache,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_at_least;
+
+    #[test]
+    fn version_at_least_handles_9_3_85_through_9_5_and_older() {
+        assert!(!version_at_least("9.0.7", (9, 3, 85)));
+        assert!(!version_at_least("9.3.80", (9, 3, 85)));
+        assert!(version_at_least("9.3.85", (9, 3, 85)));
+        assert!(version_at_least("9.3.90", (9, 3, 85)));
+        assert!(version_at_least("9.5.0", (9, 3, 85)));
+        assert!(version_at_least("9.5.12", (9, 3, 85)));
+        assert!(version_at_least("10.0.0", (9, 3, 85)));
+        assert!(!version_at_least("", (9, 3, 85)));
     }
 }
