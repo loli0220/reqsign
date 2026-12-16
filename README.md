@@ -1,10 +1,11 @@
 # reqsign
 
-**Rust** signing service for **QQ 9.x** with native ARM64 and Unicorn backends.
+**Rust** multi-platform, multi-version signing service for **QQ** (Android ARM64/ARM32, iOS iPhone & iPad, Linux, Windows, and macOS QQNT) powered by native ARM64 (libhybris) and statically compiled Unicorn 2.
 
 ## Highlights
 
-- **Zero JVM / Single-Binary Static Unicorn 2**: Built directly on the official `unicorn-engine` (Unicorn 2.1.5, `arch_aarch64`-only) crate statically compiled into a single ~4.9 MB stripped binary — no external `libunicorn.so`, no JVM/Gradle/Netty.
+- **Unified Multi-Platform & Multi-Version Architecture**: Standardized `SignBackend` trait and `BackendRegistry` let Android, iPhone, iPad, Linux, Windows, macOS, and remote proxy backends run simultaneously across multiple versions in a single process, exposed over both QSign HTTP endpoints and Lagrange V2 (`/api/sign/sec-sign`).
+- **Zero JVM / Single-Binary Static Unicorn 2**: Built directly on the official `unicorn-engine` (Unicorn 2.1.5) crate statically compiled into a single binary — no external `libunicorn.so`, no JVM/Gradle/Netty, no Node.js/Electron, no Wine, and no Darling.
 - Native Rust `memset` acceleration, host page reclamation with `madvise(MADV_DONTNEED)`, and automatic JNI local-reference collection.
 - **QQ 9.x & Modern Protocol Adaptation**:
   - Automatic companion library loading (`libQSec.so` and `emulator.extra_libs` in the QQ profile).
@@ -19,20 +20,29 @@
 reqsign/
 ├── Cargo.toml
 ├── build.rs
-├── config.example.toml              # Global service settings
+├── config.example.toml              # Unified multi-platform/multi-version service config
 ├── runtime/
-│   └── android/arm64/*.so            # Android ARM64 Bionic sysroot (libc, libm, libc++, libz, ...)
+│   └── android/arm64/*.so           # Android ARM64 Bionic sysroot (libc, libm, libc++, libz, ...)
 ├── txlib/
-│   ├── 9.x-template/qq.toml          # QQ 9.x profile template
+│   ├── 9.x-template/qq.toml         # QQ 9.x profile template
 │   └── 9.3.90/                      # Default directory for local QQ assets
 └── src/
-    ├── main.rs                       # CLI (--basePath, --port, --debug, --smoke-test)
-    ├── config.rs                     # QSignConfig, ProtocolConfig, DeviceConfig, EnvData
-    ├── session.rs                    # Per-account FEKit sessions and shared worker pool
-    ├── server.rs                     # Multi-threaded HTTP/1.1 server (GET + POST form/JSON)
-    ├── crypto/                       # QQ TEA, FEBound, SelfBase64, Hex/MD5
-    ├── emu/                          # unicorn-engine 2.x wrapper, ELF64 AArch64 linker, Linux syscalls, VFS, JNI runtime
-    └── qsec/                         # QSecVm, QSecJni, FEKit/QQSecuritySign/Dtn/QSec/Dandelion/ChannelManager
+    ├── main.rs                      # CLI (composable --apk, --basePath, --ipa, --pc-wrapper, --key, --smoke-test)
+    ├── config.rs                    # ServiceFile, unified InstanceConfig, ProtocolConfig, DeviceConfig, EnvData
+    ├── backend/                     # Standardized SignBackend trait, Platform, BackendRegistry
+    │   ├── mod.rs                   # Platform QUA parsing, capabilities, multi-platform/multi-version router
+    │   ├── android.rs               # Android backend (Unicorn ARM32/ARM64 + ARM64 Linux native worker)
+    │   ├── ios.rs                   # iOS iPhone & iPad backend (Unicorn ARM64 Mach-O FGESDK)
+    │   ├── pc.rs                    # Local PC QQNT backend (Linux ELF, Windows PE, macOS Mach-O)
+    │   └── remote.rs                # Remote Lagrange V1/V2 HTTP proxy backend
+    ├── session.rs                   # Per-account Android FEKit sessions and shared worker pool
+    ├── ios.rs                       # iOS IPA/Mach-O asset loader and session manager
+    ├── pc/                          # ELF64 x86_64, PE64 x86_64, and Mach-O ARM64 Unicorn loaders
+    ├── server.rs                    # Unified multi-threaded HTTP/1.1 QSign + Lagrange V2 dispatcher & auth
+    ├── server/pc_sign.rs            # Thin Lagrange V2 gateway adapter over BackendRegistry
+    ├── crypto/                      # QQ TEA, FEBound, SelfBase64, Hex/MD5
+    ├── emu/                         # unicorn-engine 2.x wrapper, ELF64/ELF32 linker, Linux syscalls, VFS, JNI runtime
+    └── qsec/                        # QSecVm, QSecJni, FEKit/QQSecuritySign/Dtn/QSec/Dandelion/ChannelManager
 ```
 
 ## Build & Run
@@ -73,31 +83,79 @@ The `rootfs/lib/` libraries from the unidroid release were used for ARM32 valida
 
 The `en` and `de` tables in `dtconfig.toml` correspond to FEBound modes 1 and 2. Each table has 32 rows, with one permutation of 0–15 per row. Reqsign extracts the DEX defaults by field name and follows the mode passed by `libfekit.so` to the JNI callback. In QQ 9.3.90, `JNI_OnLoad` calls both modes independently on the same 256-byte input and combines their output nibbles into a 512-byte table inside the library. O3 channel establishment can also call mode 1 on its own.
 
-## Multiple QQ versions
+## Multiple Versions & Platforms Simultaneously
 
-Add an `[[instances]]` entry for each QQ build in `config.toml` and start reqsign with `./target/release/reqsign`. Each entry uses either an APK or an extracted directory. Paths are relative to the TOML file. Use `qq_config` for a separate QQ profile and `dtconfig` for an APK table override.
+Add one `[[instances]]` entry per QQ build and platform in `config.toml`, then start reqsign with `./target/release/reqsign`. Each entry specifies a unique `name` and exactly one source: `apk`, `base_path` (Android), `ipa` (iPhone/iPad with `device = "iphone" | "ipad"`), `wrapper` (Linux/Windows/macOS QQNT), or `url` (remote Lagrange V1/V2 proxy). Paths are relative to the TOML file.
 
 ```toml
 [[instances]]
-name = "9.3.90"
+name = "android-9.3.90"
 apk = "apks/QQ-9.3.90.apk"
 
 [[instances]]
-name = "9.3.60"
-base_path = "txlib/9.3.60"
+name = "android-9.3.85"
+base_path = "txlib/9.3.85"
+
+[[instances]]
+name = "iphone-9.3.95"
+ipa = "txlib/ios-9.3.95"
+device = "iphone"
+
+[[instances]]
+name = "ipad-9.3.95"
+ipa = "txlib/ios-9.3.95"
+device = "ipad"
+
+[[instances]]
+name = "linux-52892"
+wrapper = "txlib/pc/linux-52892/wrapper.node"
+qua = "V1_LNX_NQ_3.2.33_52892_GW_B"
+
+[[instances]]
+name = "windows-52892"
+wrapper = "txlib/pc/windows-52892/wrapper.node"
+qua = "V1_WIN_NQ_9.9.35_52892_GW_B"
+
+[[instances]]
+name = "mac-52892"
+wrapper = "txlib/pc/macos-52892/wrapper.node"
+qua = "V1_MAC_NQ_7.0.1_52892_GW_B"
+
+[[instances]]
+name = "mac-55173"
+wrapper = "txlib/pc/macos-55173/wrapper.node"
+qua = "V1_MAC_NQ_7.0.5_55173_GW_B"
 ```
 
-Set icqq's signing service URL to `http://127.0.0.1:8080/instances/9.3.90/` for the first instance. Keep the trailing slash so icqq can append endpoint names. Every endpoint is available under this URL, including registration, signing, token requests, and SSO callbacks. HTTP callers can also send the `instance` parameter.
+You can also compose multiple platforms and versions directly on the command line — `--apk`, `--basePath`, `--ipa`, and `--pc-wrapper` are all repeatable and can be combined freely:
 
-With multiple instances configured, unprefixed requests can select a build by the client fields `ver` and `qua`. The `/register` and `/sign` endpoints also recognize protocol `version` and `code` for routing. A request with no selector follows the UIN's registered instance when there is exactly one, or uses the first configured instance for a new UIN. An ambiguous request requires an explicit instance. Use an instance URL throughout the session when signing for the same UIN on multiple builds.
+```bash
+./target/release/reqsign \
+  --basePath txlib/9.3.90 \
+  --basePath txlib/9.3.85 \
+  --ipa txlib/ios-9.3.95 \
+  --pc-wrapper txlib/pc/linux-52892/wrapper.node \
+  --pc-wrapper txlib/pc/windows-52892/wrapper.node \
+  --pc-wrapper txlib/pc/macos-52892/wrapper.node \
+  --pc-wrapper txlib/pc/macos-55173/wrapper.node
+```
 
-Instance assets, account registrations, and FEKit state are isolated. Multi-version mode keeps one session per UIN per instance. The backend is selected for each build using the normal automatic detection. `--apk` and `--basePath` select a single session service from the command line.
+Every registered backend is reachable via **both** APIs:
+- **QSign HTTP API**:
+  - Explicit instance URL: `http://127.0.0.1:8080/instances/<name>/` (keep the trailing slash for icqq) or the `instance` parameter.
+  - Automatic routing on unprefixed routes (`/sign`, `/register`, etc.) by `qua`, `platform` (`android`, `iphone`, `ipad`, `linux`, `windows`, `mac`) + `ver`/`version`/`code`, or the UIN's uniquely registered instance.
+  - `GET /instances` returns every active backend's `name`, `platform`, `mode` (`local` / `remote`), `engine`, `capabilities`, `protocol`, and URLs.
+- **Lagrange V2 API**:
+  - `POST /api/sign/sec-sign` routes by full `qua` (exact match) or `(platform, version)` across all registered backends (PC, iOS, and Android).
+  - `GET /api/sign/backends` lists all registered backends with their `name`, `platform`, `mode`, `engine`, `version`, `code`, `qua`, and `capabilities`.
+
+Instance assets, account registrations, and signing state are isolated per backend. Multi-version mode keeps one session per UIN per instance.
 
 ## Local PC signing (Linux, Windows, macOS)
 
-Reqsign can sign Lagrange V2 (`POST /api/sign/sec-sign`) requests locally for all three desktop QQNT platforms (Linux x86_64 ELF, Windows x86_64 PE, and macOS ARM64 Mach-O) directly inside Unicorn — with no external signing server, no Node.js/Electron, no Wine, and no Darling required.
+Reqsign can sign both Lagrange V2 (`POST /api/sign/sec-sign`) and QSign (`/instances/<name>/sign`) requests locally for all three desktop QQNT platforms (Linux x86_64 ELF, Windows x86_64 PE, and macOS ARM64 Mach-O) directly inside Unicorn — with no external signing server, no Node.js/Electron, no Wine, and no Darling required.
 
-Point each `[[pc_sign.backends]]` entry to the official QQNT `wrapper.node` extracted from the corresponding `.deb`, `.exe`, or `.dmg` package. Reqsign automatically detects the binary format, locates the internal `FEKit` / `FGESDK` initialization and signing entry points, and infers the full QUA when sibling `package.json` or `major.node` is present.
+Configure them either as unified `[[instances]]` entries (`wrapper = "..."`) or using the backwards-compatible `[[pc_sign.backends]]` / `[mac_sign]` sections. Reqsign automatically detects the binary format, locates the internal `FEKit` / `FGESDK` initialization and signing entry points, and infers the full QUA when sibling `package.json` or `major.node` is present.
 
 ```toml
 [pc_sign]
@@ -192,14 +250,15 @@ The default configuration gives each registered account one FEKit instance. Sign
 | `/` | `GET` | Server info, protocol config, PID, active VMs, uptime, RSS |
 | `/health` | `GET` | Lightweight health & memory check |
 | `/ping` | `GET` | icqq health check |
-| `/ver` | `GET` | Loaded QQ versions keyed by Android package name. An instance URL reports its own version |
-| `/instances` | `GET` | Instance URLs, QQ profiles, selected backends, and the default instance |
-| `/api/sign/sec-sign` | `POST` (JSON) | Local (or proxied) Lagrange V2 signing for Linux, Windows, and macOS QQNT builds |
-| `/api/sign/backends` | `GET` | Configured local/remote PC signing backends, platforms, versions, and QUAs |
+| `/ver` | `GET` | Loaded QQ versions keyed by package name across all active instances. An instance URL reports its own version |
+| `/instances` | `GET` | All active backends (`platform`, `mode`, `engine`, `capabilities`, `protocol`, instance URLs, and default instance) |
+| `/api/sign/sec-sign` | `POST` (JSON) | Unified Lagrange V2 signing routed by `qua` / `(platform, version)` across all loaded platforms & versions |
+| `/api/sign/backends` | `GET` | All loaded signing backends with `name`, `platform`, `mode`, `engine`, `version`, `code`, `qua`, and `capabilities` |
 | `/register` | `GET`, `POST` | Register UIN (`uin`, `android_id`, `guid`, `qimei36`, `key`, optional `qua`/`version`/`code`/`o3did`) |
 | `/destroy` | `GET`, `POST` | Destroy UIN session (`uin`, `key`) |
 | `/sign` | `GET`, `POST` (form/JSON) | Compute `sign`, `extra`, `token`, `o3did`, `requestCallback` (`uin`, `cmd`, `seq`, `buffer`/`src`, optional `qua`/`qimei36`/`android_id`/`guid`) |
-| `/energy` | `GET`, `POST` | TLV544 energy (`v1`–`v4` auto-detection) |
+| `/energy` | `GET`, `POST` | TLV544 energy (`v1`–`v4` auto-detection; supports both Yogurt `ver`+`version` and legacy QSign `version`) |
+| `/get_tlv553` | `GET`, `POST` | TLV553 Debug XWID (`QSec.getXwDebugID`, Yogurt Android signing spec) |
 | `/custom_energy` | `GET`, `POST` | Raw `Dandelion.energy(data, salt)` |
 | `/get_byte` | `GET`, `POST` | `QSec.getEst` + `ByteData.getByte` |
 | `/submit` | `GET`, `POST` | Submit an SSO response (`callback_id` or `callbackId`) and return resulting callbacks |

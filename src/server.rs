@@ -1,7 +1,7 @@
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use percent_encoding::percent_decode_str;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -9,12 +9,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 
-use crate::config::{EnvData, PcSignConfig, ProtocolConfig, ServerConfig, ServiceConfig};
+use crate::backend::android::AndroidBackend;
+use crate::backend::{BackendError, BackendRegistry, RegisterInput, SignBackend, SignInput};
+use crate::config::{ProtocolConfig, ServerConfig, ServiceConfig};
 use crate::crypto::{crypt, hex};
-use crate::ios::IosSessionManager;
-use crate::qsec::api;
 use crate::qsec::jni_impl::SsoPacket;
-use crate::session::{SessionError, SessionManager};
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+use crate::session::SessionManager;
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 pub(crate) mod native_worker;
@@ -30,6 +31,7 @@ struct ApiResult<T: Serialize> {
 #[derive(Serialize)]
 struct ApiInfo<'a> {
     version: &'a str,
+    platform: &'a str,
     engine: &'a str,
     protocol: &'a ProtocolConfig,
     pid: u32,
@@ -91,207 +93,46 @@ impl HttpRequest {
     }
 }
 
-fn unicorn_engine(manager: &SessionManager) -> &'static str {
-    match manager.assets.abi {
-        crate::emu::elf::ArmAbi::Arm32 => "reqsign-rust-unicorn-arm32",
-        crate::emu::elf::ArmAbi::Arm64 => "reqsign-rust-unicorn-arm64",
-    }
-}
-
-enum InstanceKind {
-    Android {
-        manager: Arc<SessionManager>,
-        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-        native: Option<native_worker::Router>,
-    },
-    Ios {
-        manager: Arc<IosSessionManager>,
-        source: String,
-    },
-}
-
-pub(crate) struct Instance {
-    name: String,
-    kind: InstanceKind,
-}
-
-impl Instance {
-    pub(crate) fn unicorn(name: String, manager: Arc<SessionManager>) -> Self {
-        Self {
-            name,
-            kind: InstanceKind::Android {
-                manager,
-                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-                native: None,
-            },
-        }
-    }
-
-    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    pub(crate) fn native(
-        name: String,
-        manager: Arc<SessionManager>,
-        loader: std::path::PathBuf,
-    ) -> Result<Self> {
-        Ok(Self {
-            name,
-            kind: InstanceKind::Android {
-                manager,
-                native: Some(native_worker::Router::new(loader)?),
-            },
-        })
-    }
-
-    pub(crate) fn ios(name: String, manager: Arc<IosSessionManager>, source: String) -> Self {
-        Self {
-            name,
-            kind: InstanceKind::Ios { manager, source },
-        }
-    }
-
-    fn protocol(&self) -> &ProtocolConfig {
-        match &self.kind {
-            InstanceKind::Android { manager, .. } => &manager.config.qq.protocol,
-            InstanceKind::Ios { manager, .. } => &manager.protocol,
-        }
-    }
-
-    fn engine(&self) -> &'static str {
-        match &self.kind {
-            InstanceKind::Android {
-                manager,
-                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-                native,
-            } => {
-                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-                if native.is_some() {
-                    return native_worker::ENGINE;
-                }
-                unicorn_engine(manager)
-            }
-            InstanceKind::Ios { manager, .. } => manager.engine(),
-        }
-    }
-
-    fn is_registered(&self, uin: i64) -> bool {
-        match &self.kind {
-            InstanceKind::Android {
-                manager,
-                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-                native,
-            } => {
-                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-                if let Some(router) = native {
-                    return router.is_registered(uin);
-                }
-                manager.is_registered(uin)
-            }
-            InstanceKind::Ios { manager, .. } => manager.is_registered(uin),
-        }
-    }
-
-    fn route(
-        &self,
-        method: &str,
-        path: &str,
-        params: HashMap<String, String>,
-    ) -> (u16, Vec<u8>) {
-        match &self.kind {
-            InstanceKind::Android {
-                manager,
-                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-                native,
-            } => {
-                manager.inc_requests();
-                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-                if let Some(router) = native {
-                    return router.route(method, path, params, manager);
-                }
-                route_params(method, path, &params, manager)
-            }
-            InstanceKind::Ios { manager, .. } => {
-                manager.inc_requests();
-                route_ios_params(method, path, &params, manager)
-            }
-        }
-    }
-}
-
 pub(crate) fn run_server(
     config: &ServiceConfig,
-    instances: Vec<Instance>,
-    pc_sign: Option<PcSignConfig>,
+    registry: Arc<BackendRegistry>,
+    v2_key: Option<String>,
 ) -> Result<()> {
-    let fallback_key = (!config.key.is_empty()).then_some(config.key.as_str());
-    let mut shared_ios: HashMap<String, (String, Arc<IosSessionManager>)> = HashMap::new();
-    for inst in &instances {
-        if let InstanceKind::Ios { manager, source } = &inst.kind {
-            shared_ios
-                .entry(manager.protocol.qua.clone())
-                .or_insert_with(|| (source.clone(), Arc::clone(manager)));
-        }
+    if registry.is_empty() {
+        bail!("No QQ signing backends configured");
     }
-    let pc_sign_cfg = match (pc_sign, shared_ios.is_empty()) {
-        (Some(pc), _) => Some(pc),
-        (None, false) => Some(PcSignConfig {
-            key_env: None,
-            key: None,
-            backends: Vec::new(),
-        }),
-        (None, true) => None,
-    };
-    let pc_sign = pc_sign_cfg
-        .map(|pc| pc_sign::PcSign::new(pc, config, &shared_ios, fallback_key))
-        .transpose()?;
-    if instances.is_empty() && pc_sign.is_none() {
-        bail!("No QQ instances configured");
-    }
+    let gateway = pc_sign::V2SignGateway::new(
+        Arc::clone(&registry),
+        config.blacklist_set(),
+        v2_key,
+    );
     let auth_mode = if !config.key.is_empty() {
         "enabled"
-    } else if pc_sign.as_ref().is_some_and(pc_sign::PcSign::has_key) {
-        "pc_sign"
+    } else if gateway.has_key() {
+        "v2_only"
     } else {
         "disabled"
     };
     let server_key = config.key.clone();
-    serve(&config.server, auth_mode, move |request| {
+    serve(&config.server, auth_mode, registry.len(), move |request| {
         if request.method == "POST" && request.path == "/api/sign/sec-sign" {
             let auth = request.headers.get("authorization").map(String::as_str);
             let api_key = request.headers.get("x-api-key").map(String::as_str);
-            return match &pc_sign {
-                Some(signer) => signer.sign(auth, api_key, &request.body),
-                None => {
-                    if !server_key.is_empty()
-                        && !authorize_headers(auth, api_key, &server_key).unwrap_or(false)
-                    {
-                        return pc_sign::error(401, "Missing or invalid API key");
-                    }
-                    pc_sign::error(404, "PC signing is disabled")
-                }
-            };
+            return gateway.sign(auth, api_key, &request.body);
         }
         if request.method == "GET" && request.path == "/api/sign/backends" {
             let auth = request.headers.get("authorization").map(String::as_str);
             let api_key = request.headers.get("x-api-key").map(String::as_str);
-            return match &pc_sign {
-                Some(signer) => signer.list_backends(auth, api_key),
-                None => {
-                    if !server_key.is_empty()
-                        && !authorize_headers(auth, api_key, &server_key).unwrap_or(false)
-                    {
-                        return pc_sign::error(401, "Missing or invalid API key");
-                    }
-                    pc_sign::error(404, "PC signing is disabled")
-                }
-            };
+            return gateway.list_backends(auth, api_key);
         }
-        route_request(request, &instances, &server_key)
+        route_request(request, &registry, &server_key)
     })
 }
 
 fn serve(
     config: &ServerConfig,
     auth_mode: &str,
+    backend_count: usize,
     route: impl Fn(&HttpRequest) -> (u16, Vec<u8>) + Send + Sync + 'static,
 ) -> Result<()> {
     let bind_addr = format!("{}:{}", config.host, config.port);
@@ -299,14 +140,18 @@ fn serve(
     let num_workers = config.workers.max(4);
 
     println!(
-        "reqsign v{} listening on http://{} (workers={}, auth={})",
+        "reqsign v{} listening on http://{} (workers={}, backends={}, auth={})",
         env!("CARGO_PKG_VERSION"),
         bind_addr,
         num_workers,
+        backend_count,
         auth_mode
     );
 
-    let queue = Arc::new((Mutex::new(std::collections::VecDeque::<TcpStream>::new()), Condvar::new()));
+    let queue = Arc::new((
+        Mutex::new(std::collections::VecDeque::<TcpStream>::new()),
+        Condvar::new(),
+    ));
     let route = Arc::new(route);
 
     for i in 0..num_workers {
@@ -567,7 +412,14 @@ fn err_json(code: i32, msg: impl Into<String>, data: Value) -> (u16, Vec<u8>) {
     (200, body)
 }
 
-fn req_param<'a>(params: &'a HashMap<String, String>, key: &str) -> Result<&'a str, (i32, String)> {
+fn map_backend_err(err: BackendError) -> (u16, Vec<u8>) {
+    err_json(err.qsign_code(), err.to_string(), Value::Null)
+}
+
+fn req_param<'a>(
+    params: &'a HashMap<String, String>,
+    key: &str,
+) -> std::result::Result<&'a str, (i32, String)> {
     params
         .get(key)
         .map(|s| s.as_str())
@@ -631,7 +483,11 @@ fn unauthorized_api_json() -> (u16, Vec<u8>) {
     (401, body)
 }
 
-fn route_request(req: &HttpRequest, instances: &[Instance], server_key: &str) -> (u16, Vec<u8>) {
+fn route_request(
+    req: &HttpRequest,
+    registry: &BackendRegistry,
+    server_key: &str,
+) -> (u16, Vec<u8>) {
     let method = req.method.as_str();
     let mut params = req.merged_params();
     let selector = params.remove("instance");
@@ -643,8 +499,9 @@ fn route_request(req: &HttpRequest, instances: &[Instance], server_key: &str) ->
         (None, req.path.as_str())
     };
 
-    let is_public_health =
-        prefix.is_none() && selector.is_none() && matches!((method, path), ("GET", "/health" | "/ping"));
+    let is_public_health = prefix.is_none()
+        && selector.is_none()
+        && matches!((method, path), ("GET", "/health" | "/ping"));
     if !server_key.is_empty() && !is_public_health && !is_request_authorized(req, &params, server_key)
     {
         return unauthorized_api_json();
@@ -654,8 +511,8 @@ fn route_request(req: &HttpRequest, instances: &[Instance], server_key: &str) ->
         if selector.as_deref().is_some_and(|value| value != name) {
             return err_json(1, "Conflicting instance selectors.", Value::Null);
         }
-        return match instances.iter().find(|instance| instance.name == name) {
-            Some(instance) => instance.route(method, path, params),
+        return match registry.get_by_name(name) {
+            Some(backend) => dispatch_backend(method, path, &params, backend.as_ref()),
             None => (
                 404,
                 err_json(404, format!("Unknown QQ instance {name:?}."), Value::Null).1,
@@ -664,23 +521,32 @@ fn route_request(req: &HttpRequest, instances: &[Instance], server_key: &str) ->
     }
 
     if matches!((method, path), ("GET", "/instances" | "/instances/")) {
-        let listing: Vec<_> = instances
+        let listing: Vec<_> = registry
+            .all()
             .iter()
-            .map(|instance| {
+            .map(|backend| {
+                let meta = backend.meta();
                 json!({
-                    "name": instance.name,
-                    "path": format!("/instances/{}/", instance.name),
-                    "engine": instance.engine(),
-                    "protocol": instance.protocol(),
+                    "name": meta.name,
+                    "path": format!("/instances/{}/", meta.name),
+                    "platform": meta.platform.as_str(),
+                    "mode": meta.mode,
+                    "engine": meta.engine,
+                    "capabilities": meta.capabilities,
+                    "protocol": meta.protocol,
                 })
             })
             .collect();
         return ok_json(
             "success",
-            json!({ "default": instances.first().map(|instance| &instance.name), "instances": listing }),
+            json!({
+                "default": registry.default_backend().map(|b| &b.meta().name),
+                "instances": listing,
+            }),
         );
     }
-    let Some(default_instance) = instances.first() else {
+
+    if registry.is_empty() {
         return match (method, path) {
             ("GET", "/health" | "/ping") => health(),
             _ => (
@@ -688,124 +554,119 @@ fn route_request(req: &HttpRequest, instances: &[Instance], server_key: &str) ->
                 err_json(404, format!("Route not found: {method} {path}"), Value::Null).1,
             ),
         };
-    };
-    if (method, path) == ("GET", "/ver") && instances.len() > 1 {
-        let mut versions: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for instance in instances {
-            let protocol = instance.protocol();
-            let entries = versions.entry(&protocol.package_name).or_default();
-            if !entries.contains(&protocol.version.as_str()) {
-                entries.push(&protocol.version);
+    }
+
+    if (method, path) == ("GET", "/ver") && registry.len() > 1 {
+        let mut versions: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for backend in registry.all() {
+            let meta = backend.meta();
+            let entries = versions.entry(&meta.protocol.package_name).or_default();
+            let ver = meta.display_version();
+            if !entries.contains(&ver) {
+                entries.push(ver);
             }
         }
         return ok_json("success", versions);
     }
 
-    let selected = if instances.len() == 1 || matches!(path, "/" | "/health" | "/ping" | "/ver") {
-        Ok(default_instance)
-    } else {
-        select_instance(instances, path, &params)
-    };
-    match selected {
-        Ok(instance) => instance.route(method, path, params),
+    match registry.select_for_request(path, &params) {
+        Ok(backend) => dispatch_backend(method, path, &params, backend.as_ref()),
         Err(message) => err_json(1, message, Value::Null),
     }
 }
 
-fn select_instance<'a>(
-    instances: &'a [Instance],
+fn dispatch_backend(
+    method: &str,
     path: &str,
     params: &HashMap<String, String>,
-) -> Result<&'a Instance, &'static str> {
-    const AMBIGUOUS: &str = "Multiple QQ instances match. Specify an instance.";
-    let field = |key| {
-        params
-            .get(key)
-            .map(String::as_str)
-            .filter(|value| !value.is_empty())
-    };
-    // Energy can use "version" as the SDK version and "code" as a receipt key.
-    let uses_protocol_fields = matches!(path, "/register" | "/sign");
-    let hints = [
-        field("qua"),
-        field("ver"),
-        uses_protocol_fields.then(|| field("version")).flatten(),
-        uses_protocol_fields.then(|| field("code")).flatten(),
-    ];
-    if hints.iter().any(Option::is_some) {
-        let mut matches = instances.iter().filter(|instance| {
-            let protocol = instance.protocol();
-            hints
-                .iter()
-                .zip([&protocol.qua, &protocol.version, &protocol.version, &protocol.code])
-                .all(|(hint, expected)| hint.is_none_or(|value| value == expected))
-        });
-        let found = matches
-            .next()
-            .ok_or("No QQ instance matches the supplied protocol metadata.")?;
-        return if matches.next().is_some() {
-            Err(AMBIGUOUS)
-        } else {
-            Ok(found)
-        };
+    backend: &dyn SignBackend,
+) -> (u16, Vec<u8>) {
+    backend.inc_requests();
+    if let Some(reply) = backend.route_native_qsign(method, path, params) {
+        return reply;
     }
-
-    if let Some(uin) = field("uin").and_then(|value| value.parse().ok()) {
-        let mut owners = instances.iter().filter(|instance| instance.is_registered(uin));
-        if let Some(owner) = owners.next() {
-            return if owners.next().is_some() {
-                Err(AMBIGUOUS)
-            } else {
-                Ok(owner)
-            };
-        }
-    }
-    Ok(&instances[0])
+    route_backend(method, path, params, backend)
 }
 
-fn server_info(mgr: &SessionManager, engine: &str, registered: usize, active: usize) -> (u16, Vec<u8>) {
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+fn server_info(
+    mgr: &SessionManager,
+    engine: &str,
+    registered: usize,
+    active: usize,
+) -> (u16, Vec<u8>) {
     let info = ApiInfo {
         version: env!("CARGO_PKG_VERSION"),
+        platform: "Android",
         engine,
         protocol: &mgr.config.qq.protocol,
         pid: std::process::id(),
         uptime_secs: mgr.start_time.elapsed().as_secs(),
         registered_uins: registered,
         active_vms: active,
-        total_requests: mgr.total_requests.load(std::sync::atomic::Ordering::Relaxed),
+        total_requests: mgr
+            .total_requests
+            .load(std::sync::atomic::Ordering::Relaxed),
         rss_kb: read_self_rss_kb(),
     };
     ok_json("IAA 云天明 章北海", info)
 }
 
-fn route_params(method: &str, path: &str, params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+fn route_params(
+    method: &str,
+    path: &str,
+    params: &HashMap<String, String>,
+    mgr: &Arc<SessionManager>,
+) -> (u16, Vec<u8>) {
+    let backend = AndroidBackend::unicorn("worker".into(), Arc::clone(mgr), String::new());
+    route_backend(method, path, params, backend.as_ref())
+}
+
+fn route_backend(
+    method: &str,
+    path: &str,
+    params: &HashMap<String, String>,
+    backend: &dyn SignBackend,
+) -> (u16, Vec<u8>) {
+    let meta = backend.meta();
     match (method, path) {
-        ("GET", "/") => server_info(
-            mgr,
-            unicorn_engine(mgr),
-            mgr.registered_count(),
-            mgr.active_vm_count(),
-        ),
-        ("GET", "/health" | "/ping") => health(),
-        ("GET", "/ver") => {
-            let protocol = &mgr.config.qq.protocol;
-            ok_json("success", HashMap::from([(&protocol.package_name, [&protocol.version])]))
+        ("GET", "/") => {
+            let stats = backend.stats();
+            let info = ApiInfo {
+                version: env!("CARGO_PKG_VERSION"),
+                platform: meta.platform.as_str(),
+                engine: meta.engine,
+                protocol: &meta.protocol,
+                pid: std::process::id(),
+                uptime_secs: stats.uptime_secs,
+                registered_uins: stats.registered_uins,
+                active_vms: stats.active_vms,
+                total_requests: stats.total_requests,
+                rss_kb: read_self_rss_kb(),
+            };
+            ok_json("IAA 云天明 章北海", info)
         }
-        ("GET" | "POST", "/register") => handle_register(params, mgr),
-        ("GET" | "POST", "/destroy") => handle_destroy(params, mgr),
-        ("GET" | "POST", "/sign") => handle_sign(params, mgr),
-        ("GET" | "POST", "/energy") => handle_energy(params, mgr),
-        ("GET" | "POST", "/custom_energy") => handle_custom_energy(params, mgr),
-        ("GET" | "POST", "/get_byte") => handle_get_byte(params, mgr),
-        ("GET" | "POST", "/submit") => handle_submit(params, mgr),
-        ("GET" | "POST", "/request_token") => handle_request_token(params, mgr),
-        ("GET", "/friend_sign") => handle_friend_sign(params, mgr),
-        ("GET", "/group_sign") => handle_group_sign(params, mgr),
-        // QQ 9.x extended endpoints
-        ("GET", "/cmd_whitelist") => handle_cmd_whitelist(params, mgr),
-        ("GET", "/est") => handle_est(params, mgr),
-        ("GET" | "POST", "/lite_sign") => handle_lite_sign(params, mgr),
-        ("GET" | "POST", "/attach") => handle_attach(params, mgr),
+        ("GET", "/health" | "/ping") => health(),
+        ("GET", "/ver") => ok_json(
+            "success",
+            HashMap::from([(&meta.protocol.package_name, [meta.display_version()])]),
+        ),
+        ("GET" | "POST", "/register") => handle_register(params, backend),
+        ("GET" | "POST", "/destroy") => handle_destroy(params, backend),
+        ("GET" | "POST", "/sign") => handle_sign(params, backend),
+        ("GET" | "POST", "/energy") => handle_energy(params, backend),
+        ("GET" | "POST", "/custom_energy") => handle_custom_energy(params, backend),
+        ("GET" | "POST", "/get_byte") => handle_get_byte(params, backend),
+        ("GET" | "POST", "/submit") => handle_submit(params, backend),
+        ("GET" | "POST", "/request_token") => handle_request_token(params, backend),
+        ("GET", "/friend_sign") => handle_friend_sign(params, backend),
+        ("GET", "/group_sign") => handle_group_sign(params, backend),
+        ("GET", "/cmd_whitelist") => handle_cmd_whitelist(params, backend),
+        ("GET", "/est") => handle_est(params, backend),
+        ("GET" | "POST", "/lite_sign") => handle_lite_sign(params, backend),
+        ("GET" | "POST", "/attach") => handle_attach(params, backend),
+        ("GET" | "POST", "/get_tlv553") => handle_tlv553(params, backend),
         _ => (
             404,
             serde_json::to_vec(&ApiResult {
@@ -822,75 +683,73 @@ fn health() -> (u16, Vec<u8>) {
     ok_json("ok", json!({"status": "healthy", "rss_kb": read_self_rss_kb()}))
 }
 
-fn map_session_err(e: SessionError) -> (u16, Vec<u8>) {
-    err_json(1, e.to_string(), Value::Null)
-}
-
-fn handle_register(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
-    let uin: i64 = match req_param(params, "uin").and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into()))) {
+fn handle_register(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (u16, Vec<u8>) {
+    let uin: i64 = match req_param(params, "uin")
+        .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+    {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    let android_id = match req_param(params, "android_id").or_else(|_| req_param(params, "androidId")) {
+    let needs_android_id = backend.meta().platform == crate::backend::Platform::Android;
+    let android_id = match req_param(params, "android_id").or_else(|_| req_param(params, "androidId"))
+    {
         Ok(v) => v.to_string(),
-        Err((c, m)) => return err_json(c, m, Value::Null),
+        Err((c, m)) if needs_android_id => return err_json(c, m, Value::Null),
+        Err(_) => String::new(),
     };
     let guid = match req_param(params, "guid") {
         Ok(v) => v.to_lowercase(),
-        Err((c, m)) => return err_json(c, m, Value::Null),
+        Err((c, m)) if needs_android_id => return err_json(c, m, Value::Null),
+        Err(_) => String::new(),
     };
-    let qimei36 = request_qimei36(params).to_lowercase();
-
-    let mut env = EnvData::from_config(
-        &mgr.config,
+    let req = RegisterInput {
         uin,
         android_id,
         guid,
-        qimei36,
-        params.get("qua").cloned(),
-        params.get("version").cloned(),
-        params.get("code").cloned(),
-    );
-    if let Some(o3did) = params.get("o3did") {
-        env.o3did = o3did.clone();
-    }
-
-    match mgr.register(env) {
+        qimei36: request_qimei36(params).to_lowercase(),
+        qua: params.get("qua").cloned(),
+        version: params.get("version").cloned(),
+        code: params.get("code").cloned(),
+        o3did: params.get("o3did").cloned(),
+    };
+    match backend.register(&req) {
         Ok(true) => ok_json(
             "The QQ has already loaded an instance, so this time it is deleting the existing instance and creating a new one.",
             "",
         ),
         Ok(false) => ok_json("Instance loaded successfully.", ""),
-        Err(e) => map_session_err(e),
+        Err(e) => map_backend_err(e),
     }
 }
 
-fn handle_destroy(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
-    let uin: i64 = match req_param(params, "uin").and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into()))) {
+fn handle_destroy(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (u16, Vec<u8>) {
+    let uin: i64 = match req_param(params, "uin")
+        .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+    {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    if mgr.close(uin) {
-        ok_json("Instance destroyed successfully.", "")
-    } else {
-        err_json(1, "Instance does not exist.", Value::Null)
+    match backend.destroy(uin) {
+        Ok(true) => ok_json("Instance destroyed successfully.", ""),
+        Ok(false) => err_json(1, "Instance does not exist.", Value::Null),
+        Err(e) => map_backend_err(e),
     }
 }
 
-fn handle_sign(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
-    let uin_str = match req_param(params, "uin") {
+fn handle_sign(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (u16, Vec<u8>) {
+    let uin: i64 = match req_param(params, "uin")
+        .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+    {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
-    };
-    let uin: i64 = match uin_str.parse() {
-        Ok(v) => v,
-        Err(_) => return err_json(-1, "invalid uin", Value::Null),
     };
     let cmd = match req_param(params, "cmd") {
-        Ok(v) => v,
+        Ok(v) => v.to_string(),
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    let seq: i32 = match req_param(params, "seq").and_then(|s| s.parse().map_err(|_| (-1, "invalid seq".into()))) {
+    let seq: i32 = match req_param(params, "seq")
+        .and_then(|s| s.parse().map_err(|_| (-1, "invalid seq".into())))
+    {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
@@ -903,47 +762,36 @@ fn handle_sign(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, 
     else {
         return err_json(-1, "lack of src", Value::Null);
     };
-    let buffer = match hex::decode(buf_hex) {
+    let body = match hex::decode(buf_hex) {
         Ok(b) => b,
         Err(e) => return err_json(-1, format!("invalid buffer hex: {}", e), Value::Null),
     };
-    let qua = params
-        .get("qua")
-        .filter(|s| !s.is_empty())
-        .cloned()
-        .unwrap_or_else(|| mgr.config.qq.protocol.qua.clone());
-    let qimei36 = request_qimei36(params);
-    let android_id = params
-        .get("android_id")
-        .or_else(|| params.get("androidId"))
-        .map(|s| s.as_str())
-        .unwrap_or("");
-    let guid = params.get("guid").map(|s| s.as_str()).unwrap_or("");
-
-    let mut guard = match mgr.borrow_or_auto_register(uin, android_id, guid, qimei36, Some(qua.clone())) {
-        Ok(g) => g,
-        Err(e) => return map_session_err(e),
+    let input = SignInput {
+        uin,
+        cmd,
+        seq,
+        body,
+        qua: params.get("qua").filter(|s| !s.is_empty()).cloned(),
+        guid: params.get("guid").cloned().unwrap_or_default(),
+        qimei36: request_qimei36(params).to_string(),
+        android_id: params
+            .get("android_id")
+            .or_else(|| params.get("androidId"))
+            .cloned()
+            .unwrap_or_default(),
     };
-
-    let vm = guard.vm_mut();
-    vm.set_qimei36(qimei36);
-
-    match api::get_sign(vm, &qua, cmd, &buffer, seq, uin_str) {
-        Ok(res) => {
-            let o3did = vm.o3did();
-            let callbacks = vm.drain_packets();
-            ok_json(
-                "success",
-                SignResponse {
-                    token: hex::encode_lower(&res.token),
-                    extra: hex::encode_lower(&res.extra),
-                    sign: hex::encode_lower(&res.sign),
-                    o3did,
-                    request_callback: callbacks,
-                },
-            )
-        }
-        Err(e) => err_json(-1, format!("sign failed: {}", e), Value::Null),
+    match backend.sign(&input) {
+        Ok(res) => ok_json(
+            "success",
+            SignResponse {
+                token: hex::encode_lower(&res.token),
+                extra: hex::encode_lower(&res.extra),
+                sign: hex::encode_lower(&res.sign),
+                o3did: res.o3did,
+                request_callback: res.callbacks,
+            },
+        ),
+        Err(e) => map_backend_err(e),
     }
 }
 
@@ -952,7 +800,7 @@ fn build_energy_salt(
     uin: i64,
     data: &str,
     guid_override: Option<&str>,
-) -> Result<Vec<u8>, (i32, String)> {
+) -> std::result::Result<Vec<u8>, (i32, String)> {
     if !(data.starts_with("810_") || data.starts_with("812_")) {
         return Err((-2, "data参数不合法".into()));
     }
@@ -972,10 +820,20 @@ fn build_energy_salt(
         return Err((-3, "无法自动决断mode，请主动提供".into()));
     }
 
+    // Yogurt sends the wtlogin SDK version in `ver` (e.g. "6.0.0.2589") and QQ version in `version`.
+    // Legacy QSign/icqq sends the SDK version in `version` without `ver`.
+    let sdk_version = || {
+        params
+            .get("ver")
+            .filter(|s| !s.is_empty())
+            .map(|s| Ok(s.as_str()))
+            .unwrap_or_else(|| req_param(params, "version"))
+    };
+
     let mut salt = Vec::with_capacity(64);
     match mode {
         "v1" => {
-            let version = req_param(params, "version")?;
+            let version = sdk_version()?;
             let guid_hex = guid_override
                 .filter(|s| !s.is_empty())
                 .map(Ok)
@@ -991,7 +849,7 @@ fn build_energy_salt(
             salt.extend_from_slice(&sub.to_be_bytes());
         }
         "v2" => {
-            let version = req_param(params, "version")?;
+            let version = sdk_version()?;
             let guid_hex = guid_override
                 .filter(|s| !s.is_empty())
                 .map(Ok)
@@ -1008,7 +866,7 @@ fn build_energy_salt(
             salt.extend_from_slice(&0u32.to_be_bytes());
         }
         "v3" => {
-            let version = req_param(params, "version")?;
+            let version = sdk_version()?;
             let phone = req_param(params, "phone")?.as_bytes();
             salt.extend_from_slice(phone);
             salt.extend_from_slice(&0u16.to_be_bytes());
@@ -1030,8 +888,10 @@ fn build_energy_salt(
     Ok(salt)
 }
 
-fn handle_energy(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
-    let uin: i64 = match req_param(params, "uin").and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into()))) {
+fn handle_energy(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (u16, Vec<u8>) {
+    let uin: i64 = match req_param(params, "uin")
+        .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+    {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
@@ -1039,28 +899,25 @@ fn handle_energy(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    let android_id = params.get("android_id").map(|s| s.as_str()).unwrap_or("");
-    let guid = params.get("guid").map(|s| s.as_str()).unwrap_or("");
-
     let salt = match build_energy_salt(params, uin, data, None) {
         Ok(s) => s,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-
-    let qimei36 = request_qimei36(params);
-    let mut guard = match mgr.borrow_or_auto_register(uin, android_id, guid, qimei36, None) {
-        Ok(g) => g,
-        Err(e) => return map_session_err(e),
-    };
-
-    match api::dandelion_energy(guard.vm_mut(), data, &salt) {
+    let android_id = params.get("android_id").map(String::as_str).unwrap_or("");
+    let guid = params.get("guid").map(String::as_str).unwrap_or("");
+    match backend.energy(uin, data, &salt, android_id, guid) {
         Ok(out) => ok_json("success", hex::encode_lower(&out)),
-        Err(e) => err_json(-1, format!("energy failed: {}", e), Value::Null),
+        Err(e) => map_backend_err(e),
     }
 }
 
-fn handle_custom_energy(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
-    let uin: i64 = match req_param(params, "uin").and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into()))) {
+fn handle_custom_energy(
+    params: &HashMap<String, String>,
+    backend: &dyn SignBackend,
+) -> (u16, Vec<u8>) {
+    let uin: i64 = match req_param(params, "uin")
+        .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+    {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
@@ -1076,23 +933,18 @@ fn handle_custom_energy(params: &HashMap<String, String>, mgr: &SessionManager) 
         Ok(b) => b,
         Err(e) => return err_json(-1, format!("invalid salt hex: {}", e), Value::Null),
     };
-    let android_id = params.get("android_id").map(|s| s.as_str()).unwrap_or("");
-    let guid = params.get("guid").map(|s| s.as_str()).unwrap_or("");
-
-    let qimei36 = request_qimei36(params);
-    let mut guard = match mgr.borrow_or_auto_register(uin, android_id, guid, qimei36, None) {
-        Ok(g) => g,
-        Err(e) => return map_session_err(e),
-    };
-
-    match api::dandelion_energy(guard.vm_mut(), data, &salt) {
+    let android_id = params.get("android_id").map(String::as_str).unwrap_or("");
+    let guid = params.get("guid").map(String::as_str).unwrap_or("");
+    match backend.custom_energy(uin, data, &salt, android_id, guid) {
         Ok(out) => ok_json("success", hex::encode_lower(&out)),
-        Err(e) => err_json(-1, format!("custom_energy failed: {}", e), Value::Null),
+        Err(e) => map_backend_err(e),
     }
 }
 
-fn handle_get_byte(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
-    let uin: i64 = match req_param(params, "uin").and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into()))) {
+fn handle_get_byte(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (u16, Vec<u8>) {
+    let uin: i64 = match req_param(params, "uin")
+        .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+    {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
@@ -1104,30 +956,19 @@ fn handle_get_byte(params: &HashMap<String, String>, mgr: &SessionManager) -> (u
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    let android_id = params.get("android_id").map(|s| s.as_str()).unwrap_or("");
     let salt = match build_energy_salt(params, uin, data, Some(guid)) {
         Ok(s) => s,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-
-    let mut guard = match mgr.borrow_or_auto_register(uin, android_id, guid, "", None) {
-        Ok(g) => g,
-        Err(e) => return map_session_err(e),
-    };
-
-    let vm = guard.vm_mut();
-    let _ = api::qsec_get_est(vm);
-    match api::bytedata_get_byte(vm, &uin.to_string(), data, &salt, guid) {
+    let android_id = params.get("android_id").map(String::as_str).unwrap_or("");
+    match backend.get_byte(uin, data, &salt, android_id, guid) {
         Ok(out) => ok_json("success", hex::encode_lower(&out)),
-        Err(e) => err_json(-1, format!("get_byte failed: {}", e), Value::Null),
+        Err(e) => map_backend_err(e),
     }
 }
 
-fn handle_submit(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
-    let uin: i64 = match req_param(params, "uin").and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into()))) {
-        Ok(v) => v,
-        Err((c, m)) => return err_json(c, m, Value::Null),
-    };
+fn handle_submit(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (u16, Vec<u8>) {
+    let uin = params.get("uin").and_then(|s| s.parse::<i64>().ok());
     let cmd = match req_param(params, "cmd") {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
@@ -1139,49 +980,47 @@ fn handle_submit(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    // An SSO reply can have a zero-byte body.
-    let Some(buf_hex) = params.get("buffer") else {
+    let Some(buf_hex) = params.get("buffer").or_else(|| params.get("src")) else {
         return err_json(-1, "lack of buffer", Value::Null);
     };
     let buffer = match hex::decode(buf_hex) {
         Ok(b) => b,
         Err(e) => return err_json(-1, format!("invalid buffer: {}", e), Value::Null),
     };
-
-    let mut guard = match mgr.borrow(uin) {
-        Ok(g) => g,
-        Err(e) => return map_session_err(e),
-    };
-
-    let vm = guard.vm_mut();
-    match api::channel_on_native_receive(vm, cmd, &buffer, callback_id) {
-        Ok(()) => ok_json("submit success", vm.drain_packets()),
-        Err(e) => err_json(-1, format!("submit failed: {}", e), Value::Null),
+    let android_id = params.get("android_id").map(String::as_str).unwrap_or("");
+    let guid = params.get("guid").map(String::as_str).unwrap_or("");
+    match backend.submit(uin, cmd, &buffer, callback_id, android_id, guid) {
+        Ok(packets) => ok_json("submit success", packets),
+        Err(e) => map_backend_err(e),
     }
 }
 
-fn handle_request_token(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
-    let uin: i64 = match req_param(params, "uin").and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into()))) {
+fn handle_request_token(
+    params: &HashMap<String, String>,
+    backend: &dyn SignBackend,
+) -> (u16, Vec<u8>) {
+    let uin: i64 = match req_param(params, "uin")
+        .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+    {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    let mut guard = match mgr.borrow(uin) {
-        Ok(g) => g,
-        Err(e) => return map_session_err(e),
-    };
-
-    let vm = guard.vm_mut();
-    match api::request_token(vm) {
-        Ok(()) => {
-            let packets = vm.drain_packets();
-            ok_json("submit success", packets)
-        }
-        Err(e) => err_json(-1, format!("request_token failed: {}", e), Value::Null),
+    let android_id = params.get("android_id").map(String::as_str).unwrap_or("");
+    let guid = params.get("guid").map(String::as_str).unwrap_or("");
+    let qimei36 = request_qimei36(params);
+    match backend.request_token(uin, android_id, guid, qimei36) {
+        Ok(packets) => ok_json("submit success", packets),
+        Err(e) => map_backend_err(e),
     }
 }
 
-fn handle_friend_sign(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
-    let uin: i64 = match req_param(params, "uin").and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into()))) {
+fn handle_friend_sign(
+    params: &HashMap<String, String>,
+    backend: &dyn SignBackend,
+) -> (u16, Vec<u8>) {
+    let uin: i64 = match req_param(params, "uin")
+        .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+    {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
@@ -1197,27 +1036,25 @@ fn handle_friend_sign(params: &HashMap<String, String>, mgr: &SessionManager) ->
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    let android_id = params.get("android_id").map(|s| s.as_str()).unwrap_or("");
-    let guid = params.get("guid").map(|s| s.as_str()).unwrap_or("");
-
-    let mut guard = match mgr.borrow_or_auto_register(uin, android_id, guid, "", None) {
-        Ok(g) => g,
-        Err(e) => return map_session_err(e),
-    };
-
-    let mut payload = Vec::with_capacity(20);
-    payload.extend_from_slice(&uin.to_be_bytes());
-    payload.extend_from_slice(&add_uin.to_be_bytes());
-    payload.extend_from_slice(&source.to_be_bytes());
-
-    match api::dandelion_energy(guard.vm_mut(), "add_friend", &payload) {
+    let sub_source: i32 = params
+        .get("sub_source")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let android_id = params.get("android_id").map(String::as_str).unwrap_or("");
+    let guid = params.get("guid").map(String::as_str).unwrap_or("");
+    match backend.friend_sign(uin, add_uin, source, sub_source, android_id, guid) {
         Ok(out) => ok_json("success", hex::encode_lower(&out)),
-        Err(e) => err_json(-1, format!("friend_sign failed: {}", e), Value::Null),
+        Err(e) => map_backend_err(e),
     }
 }
 
-fn handle_group_sign(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
-    let uin: i64 = match req_param(params, "uin").and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into()))) {
+fn handle_group_sign(
+    params: &HashMap<String, String>,
+    backend: &dyn SignBackend,
+) -> (u16, Vec<u8>) {
+    let uin: i64 = match req_param(params, "uin")
+        .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+    {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
@@ -1233,63 +1070,49 @@ fn handle_group_sign(params: &HashMap<String, String>, mgr: &SessionManager) -> 
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    let sub_source: i32 = match req_param(params, "sub_source")
-        .and_then(|s| s.parse().map_err(|_| (-1, "invalid sub_source".into())))
+    let sub_source: i32 = params
+        .get("sub_source")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let android_id = params.get("android_id").map(String::as_str).unwrap_or("");
+    let guid = params.get("guid").map(String::as_str).unwrap_or("");
+    match backend.group_sign(uin, group_uin, source, sub_source, android_id, guid) {
+        Ok(out) => ok_json("success", hex::encode_lower(&out)),
+        Err(e) => map_backend_err(e),
+    }
+}
+
+fn handle_cmd_whitelist(
+    params: &HashMap<String, String>,
+    backend: &dyn SignBackend,
+) -> (u16, Vec<u8>) {
+    let uin = params.get("uin").and_then(|s| s.parse::<i64>().ok());
+    match backend.cmd_whitelist(uin) {
+        Ok(list) => ok_json("success", json!({ "list": list })),
+        Err(e) => map_backend_err(e),
+    }
+}
+
+fn handle_est(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (u16, Vec<u8>) {
+    let uin: i64 = match req_param(params, "uin")
+        .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
     {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    let android_id = params.get("android_id").map(|s| s.as_str()).unwrap_or("");
-    let guid = params.get("guid").map(|s| s.as_str()).unwrap_or("");
-
-    let mut guard = match mgr.borrow_or_auto_register(uin, android_id, guid, "", None) {
-        Ok(g) => g,
-        Err(e) => return map_session_err(e),
-    };
-
-    let mut payload = Vec::with_capacity(24);
-    payload.extend_from_slice(&uin.to_be_bytes());
-    payload.extend_from_slice(&group_uin.to_be_bytes());
-    payload.extend_from_slice(&source.to_be_bytes());
-    payload.extend_from_slice(&sub_source.to_be_bytes());
-
-    match api::dandelion_energy(guard.vm_mut(), "add_group", &payload) {
+    let android_id = params.get("android_id").map(String::as_str).unwrap_or("");
+    let guid = params.get("guid").map(String::as_str).unwrap_or("");
+    let qimei36 = request_qimei36(params);
+    match backend.est(uin, android_id, guid, qimei36) {
         Ok(out) => ok_json("success", hex::encode_lower(&out)),
-        Err(e) => err_json(-1, format!("group_sign failed: {}", e), Value::Null),
+        Err(e) => map_backend_err(e),
     }
 }
 
-fn handle_cmd_whitelist(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
-    if let Some(uin_s) = params.get("uin") {
-        if let Ok(uin) = uin_s.parse::<i64>() {
-            if let Ok(mut guard) = mgr.borrow(uin) {
-                let list = api::get_cmd_whitelist(guard.vm_mut());
-                return ok_json("success", json!({ "list": list }));
-            }
-        }
-    }
-    ok_json("success", json!({ "list": mgr.config.qq.protocol.cmd_whitelist }))
-}
-
-fn handle_est(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
-    let uin: i64 = match req_param(params, "uin").and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into()))) {
-        Ok(v) => v,
-        Err((c, m)) => return err_json(c, m, Value::Null),
-    };
-    let android_id = params.get("android_id").map(|s| s.as_str()).unwrap_or("");
-    let guid = params.get("guid").map(|s| s.as_str()).unwrap_or("");
-    let mut guard = match mgr.borrow_or_auto_register(uin, android_id, guid, "", None) {
-        Ok(g) => g,
-        Err(e) => return map_session_err(e),
-    };
-    match api::qsec_get_est(guard.vm_mut()) {
-        Ok(out) => ok_json("success", hex::encode_lower(&out)),
-        Err(e) => err_json(-1, format!("est failed: {}", e), Value::Null),
-    }
-}
-
-fn handle_lite_sign(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
-    let uin: i64 = match req_param(params, "uin").and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into()))) {
+fn handle_lite_sign(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (u16, Vec<u8>) {
+    let uin: i64 = match req_param(params, "uin")
+        .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+    {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
@@ -1305,246 +1128,53 @@ fn handle_lite_sign(params: &HashMap<String, String>, mgr: &SessionManager) -> (
         Ok(b) => b,
         Err(e) => return err_json(-1, format!("invalid buffer: {}", e), Value::Null),
     };
-    let android_id = params.get("android_id").map(|s| s.as_str()).unwrap_or("");
-    let guid = params.get("guid").map(|s| s.as_str()).unwrap_or("");
-    let mut guard = match mgr.borrow_or_auto_register(uin, android_id, guid, "", None) {
-        Ok(g) => g,
-        Err(e) => return map_session_err(e),
-    };
-    match api::qsec_get_lite_sign(guard.vm_mut(), cmd, &buffer) {
+    let android_id = params.get("android_id").map(String::as_str).unwrap_or("");
+    let guid = params.get("guid").map(String::as_str).unwrap_or("");
+    let qimei36 = request_qimei36(params);
+    match backend.lite_sign(uin, cmd, &buffer, android_id, guid, qimei36) {
         Ok(out) => ok_json("success", hex::encode_lower(&out)),
-        Err(e) => err_json(-1, format!("lite_sign failed: {}", e), Value::Null),
+        Err(e) => map_backend_err(e),
     }
 }
 
-fn handle_attach(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, Vec<u8>) {
-    let uin_str = match req_param(params, "uin") {
+fn handle_attach(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (u16, Vec<u8>) {
+    let uin: i64 = match req_param(params, "uin")
+        .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+    {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
-    };
-    let uin: i64 = match uin_str.parse() {
-        Ok(v) => v,
-        Err(_) => return err_json(-1, "invalid uin", Value::Null),
     };
     let cmd = match req_param(params, "cmd") {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    let sub_cmd = params.get("sub_cmd").map(|s| s.as_str()).unwrap_or("");
-    let android_id = params.get("android_id").map(|s| s.as_str()).unwrap_or("");
-    let guid = params.get("guid").map(|s| s.as_str()).unwrap_or("");
-    let mut guard = match mgr.borrow_or_auto_register(uin, android_id, guid, "", None) {
-        Ok(g) => g,
-        Err(e) => return map_session_err(e),
-    };
-    match api::qsec_get_fekit_attach(guard.vm_mut(), uin_str, cmd, sub_cmd) {
+    let sub_cmd = params.get("sub_cmd").map(String::as_str).unwrap_or("");
+    let android_id = params.get("android_id").map(String::as_str).unwrap_or("");
+    let guid = params.get("guid").map(String::as_str).unwrap_or("");
+    match backend.attach(uin, cmd, sub_cmd, android_id, guid) {
         Ok(out) => ok_json("success", hex::encode_lower(&out)),
-        Err(e) => err_json(-1, format!("attach failed: {}", e), Value::Null),
+        Err(e) => map_backend_err(e),
     }
 }
 
-fn route_ios_params(
-    method: &str,
-    path: &str,
-    params: &HashMap<String, String>,
-    mgr: &IosSessionManager,
-) -> (u16, Vec<u8>) {
-    match (method, path) {
-        ("GET", "/") => {
-            let info = ApiInfo {
-                version: env!("CARGO_PKG_VERSION"),
-                engine: mgr.engine(),
-                protocol: &mgr.protocol,
-                pid: std::process::id(),
-                uptime_secs: mgr.start_time.elapsed().as_secs(),
-                registered_uins: mgr.registered_count(),
-                active_vms: 1,
-                total_requests: mgr
-                    .total_requests
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                rss_kb: read_self_rss_kb(),
-            };
-            ok_json("IAA 云天明 章北海", info)
-        }
-        ("GET", "/health" | "/ping") => health(),
-        ("GET", "/ver") => ok_json(
-            "success",
-            HashMap::from([(&mgr.protocol.package_name, [&mgr.protocol.version])]),
-        ),
-        ("GET" | "POST", "/register") => {
-            let uin: i64 = match req_param(params, "uin")
-                .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
-            {
-                Ok(v) => v,
-                Err((c, m)) => return err_json(c, m, Value::Null),
-            };
-            let guid = params
-                .get("guid")
-                .map(|s| s.to_lowercase())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("{:032x}", uin as u64));
-            let q36 = request_qimei36(params).to_lowercase();
-            let qua = params.get("qua").cloned();
-            match mgr.register(uin, guid, q36, qua) {
-                Ok(true) => ok_json(
-                    "The QQ has already loaded an instance, so this time it is deleting the existing instance and creating a new one.",
-                    "",
-                ),
-                Ok(false) => ok_json("Instance loaded successfully.", ""),
-                Err(e) => err_json(1, e.to_string(), Value::Null),
-            }
-        }
-        ("GET" | "POST", "/destroy") => {
-            let uin: i64 = match req_param(params, "uin")
-                .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
-            {
-                Ok(v) => v,
-                Err((c, m)) => return err_json(c, m, Value::Null),
-            };
-            if mgr.close(uin) {
-                ok_json("Instance destroyed successfully.", "")
-            } else {
-                err_json(1, "Instance does not exist.", Value::Null)
-            }
-        }
-        ("GET" | "POST", "/sign") => {
-            let uin: i64 = match req_param(params, "uin")
-                .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
-            {
-                Ok(v) => v,
-                Err((c, m)) => return err_json(c, m, Value::Null),
-            };
-            let cmd = match req_param(params, "cmd") {
-                Ok(v) => v,
-                Err((c, m)) => return err_json(c, m, Value::Null),
-            };
-            let seq: i32 = match req_param(params, "seq")
-                .and_then(|s| s.parse().map_err(|_| (-1, "invalid seq".into())))
-            {
-                Ok(v) => v,
-                Err((c, m)) => return err_json(c, m, Value::Null),
-            };
-            let buffer_param = params.get("buffer");
-            let Some(buf_hex) = buffer_param
-                .filter(|value| !value.is_empty())
-                .or_else(|| params.get("src"))
-                .or(buffer_param)
-            else {
-                return err_json(-1, "lack of src", Value::Null);
-            };
-            let buffer = match hex::decode(buf_hex) {
-                Ok(b) => b,
-                Err(e) => return err_json(-1, format!("invalid buffer hex: {}", e), Value::Null),
-            };
-            let guid = params.get("guid").map(String::as_str).unwrap_or("");
-            let q36 = request_qimei36(params);
-            let qua = params.get("qua").map(String::as_str);
-            match mgr.sign(uin, cmd, &buffer, seq, guid, q36, qua) {
-                Ok(res) => ok_json(
-                    "success",
-                    SignResponse {
-                        token: hex::encode_lower(&res.token),
-                        extra: hex::encode_lower(&res.extra),
-                        sign: hex::encode_lower(&res.sign),
-                        o3did: String::new(),
-                        request_callback: res.callbacks,
-                    },
-                ),
-                Err(e) => err_json(-1, format!("ios sign failed: {}", e), Value::Null),
-            }
-        }
-        ("GET" | "POST", "/submit") => {
-            let cmd = match req_param(params, "cmd") {
-                Ok(v) => v,
-                Err((c, m)) => return err_json(c, m, Value::Null),
-            };
-            let callback_id: i64 = match req_param(params, "callback_id")
-                .or_else(|_| req_param(params, "callbackId"))
-                .and_then(|s| s.parse().map_err(|_| (-1, "invalid callback_id".into())))
-            {
-                Ok(v) => v,
-                Err((c, m)) => return err_json(c, m, Value::Null),
-            };
-            let buf_hex = match req_param(params, "buffer").or_else(|_| req_param(params, "src")) {
-                Ok(v) => v,
-                Err((c, m)) => return err_json(c, m, Value::Null),
-            };
-            let buffer = match hex::decode(buf_hex) {
-                Ok(b) => b,
-                Err(e) => return err_json(-1, format!("invalid buffer hex: {}", e), Value::Null),
-            };
-            match mgr.submit(cmd, &buffer, callback_id) {
-                Ok(callbacks) => ok_json("submit", json!({ "requestCallback": callbacks })),
-                Err(e) => err_json(-1, format!("ios submit failed: {}", e), Value::Null),
-            }
-        }
-        ("GET" | "POST", "/request_token") => {
-            let uin: i64 = match req_param(params, "uin")
-                .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
-            {
-                Ok(v) => v,
-                Err((c, m)) => return err_json(c, m, Value::Null),
-            };
-            let guid = params.get("guid").map(String::as_str).unwrap_or("");
-            let q36 = request_qimei36(params);
-            match mgr.request_token(uin, guid, q36) {
-                Ok(callbacks) => ok_json("submit", callbacks),
-                Err(e) => err_json(-1, format!("ios request_token failed: {}", e), Value::Null),
-            }
-        }
-        ("GET", "/cmd_whitelist") => match mgr.cmd_whitelist() {
-            Ok(list) => ok_json("success", json!({ "list": list })),
-            Err(e) => err_json(-1, format!("ios cmd_whitelist failed: {}", e), Value::Null),
-        },
-        ("GET", "/est") => {
-            let uin: i64 = match req_param(params, "uin")
-                .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
-            {
-                Ok(v) => v,
-                Err((c, m)) => return err_json(c, m, Value::Null),
-            };
-            let guid = params.get("guid").map(String::as_str).unwrap_or("");
-            let q36 = request_qimei36(params);
-            match mgr.est(uin, guid, q36) {
-                Ok(out) => ok_json("success", hex::encode_lower(&out)),
-                Err(e) => err_json(-1, format!("ios est failed: {}", e), Value::Null),
-            }
-        }
-        ("GET" | "POST", "/lite_sign") => {
-            let uin: i64 = match req_param(params, "uin")
-                .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
-            {
-                Ok(v) => v,
-                Err((c, m)) => return err_json(c, m, Value::Null),
-            };
-            let cmd = match req_param(params, "cmd") {
-                Ok(v) => v,
-                Err((c, m)) => return err_json(c, m, Value::Null),
-            };
-            let buf_hex = match req_param(params, "buffer").or_else(|_| req_param(params, "src")) {
-                Ok(v) => v,
-                Err((c, m)) => return err_json(c, m, Value::Null),
-            };
-            let buffer = match hex::decode(buf_hex) {
-                Ok(b) => b,
-                Err(e) => return err_json(-1, format!("invalid buffer: {}", e), Value::Null),
-            };
-            let guid = params.get("guid").map(String::as_str).unwrap_or("");
-            let q36 = request_qimei36(params);
-            match mgr.lite_sign(uin, cmd, &buffer, guid, q36) {
-                Ok(out) => ok_json("success", hex::encode_lower(&out)),
-                Err(e) => err_json(-1, format!("ios lite_sign failed: {}", e), Value::Null),
-            }
-        }
-        _ => (
-            404,
-            serde_json::to_vec(&ApiResult {
-                code: 404,
-                msg: format!("Route not found: {method} {path}"),
-                data: Value::Null,
-            })
-            .unwrap_or_default(),
-        ),
+fn handle_tlv553(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (u16, Vec<u8>) {
+    let uin: i64 = match req_param(params, "uin")
+        .and_then(|s| s.parse().map_err(|_| (-1, "invalid uin".into())))
+    {
+        Ok(v) => v,
+        Err((c, m)) => return err_json(c, m, Value::Null),
+    };
+    let data = params
+        .get("data")
+        .or_else(|| params.get("sub_cmd"))
+        .or_else(|| params.get("cmd"))
+        .map(String::as_str)
+        .unwrap_or("");
+    let android_id = params.get("android_id").map(String::as_str).unwrap_or("");
+    let guid = params.get("guid").map(String::as_str).unwrap_or("");
+    match backend.tlv553(uin, data, android_id, guid) {
+        Ok(out) => ok_json("success", hex::encode_lower(&out)),
+        Err(e) => map_backend_err(e),
     }
 }
 
@@ -1592,14 +1222,10 @@ mod tests {
     fn request_auth_checks_headers_params_and_precedence() {
         let secret = "my-secret-token";
 
-        // Disabled when server key is empty
         let plain = make_req("GET", "/instances", &[], b"");
         assert!(is_request_authorized(&plain, &plain.merged_params(), ""));
-
-        // Missing credentials rejected
         assert!(!is_request_authorized(&plain, &plain.merged_params(), secret));
 
-        // Authorization: Bearer (case-insensitive scheme, extra spaces)
         let bearer = make_req(
             "GET",
             "/instances",
@@ -1620,7 +1246,6 @@ mod tests {
             secret
         ));
 
-        // X-API-Key
         let api_key = make_req(
             "GET",
             "/instances",
@@ -1633,7 +1258,6 @@ mod tests {
             secret
         ));
 
-        // Query, form, and JSON key parameters
         let query_req = make_req("GET", "/sign?key=my-secret-token", &[], b"");
         assert!(is_request_authorized(
             &query_req,
@@ -1665,7 +1289,6 @@ mod tests {
             secret
         ));
 
-        // Strict precedence: wrong Authorization must not fall back to valid X-API-Key or param
         let bad_bearer = make_req(
             "GET",
             "/instances?key=my-secret-token",
@@ -1693,7 +1316,6 @@ mod tests {
             secret
         ));
 
-        // Wrong X-API-Key must not fall back to valid param
         let bad_api_key = make_req(
             "GET",
             "/instances?key=my-secret-token",
@@ -1710,15 +1332,14 @@ mod tests {
     #[test]
     fn route_request_enforces_auth_except_top_level_health() {
         let secret = "top-secret";
+        let reg = BackendRegistry::new();
 
-        // Public health endpoints remain accessible without a key
         for path in ["/health", "/ping"] {
             let req = make_req("GET", path, &[], b"");
-            let (status, _) = route_request(&req, &[], secret);
+            let (status, _) = route_request(&req, &reg, secret);
             assert_eq!(status, 200, "GET {path} should bypass auth");
         }
 
-        // Instance-scoped or protected routes require auth
         for (method, target) in [
             ("GET", "/"),
             ("GET", "/ver"),
@@ -1730,22 +1351,39 @@ mod tests {
             ("POST", "/destroy"),
         ] {
             let req = make_req(method, target, &[], b"");
-            let (status, body) = route_request(&req, &[], secret);
+            let (status, body) = route_request(&req, &reg, secret);
             assert_eq!(status, 401, "{method} {target} should require auth");
             let parsed: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(parsed["code"], 401);
         }
 
-        // Valid credentials allow access to /instances
         for req in [
             make_req("GET", "/instances", &[("Authorization", "Bearer top-secret")], b""),
             make_req("GET", "/instances", &[("X-API-Key", "top-secret")], b""),
             make_req("GET", "/instances?key=top-secret", &[], b""),
         ] {
-            let (status, body) = route_request(&req, &[], secret);
+            let (status, body) = route_request(&req, &reg, secret);
             assert_eq!(status, 200);
             let parsed: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(parsed["code"], 0);
         }
+    }
+
+    #[test]
+    fn energy_salt_prefers_yogurt_ver_and_falls_back_to_legacy_version() {
+        let yogurt_params = HashMap::from([
+            ("guid".into(), "0123456789abcdef0123456789abcdef".into()),
+            ("ver".into(), "6.0.0.2589".into()),
+            ("version".into(), "9.3.90".into()),
+        ]);
+        let legacy_params = HashMap::from([
+            ("guid".into(), "0123456789abcdef0123456789abcdef".into()),
+            ("version".into(), "6.0.0.2589".into()),
+        ]);
+        let s1 = build_energy_salt(&yogurt_params, 123456, "810_9", None).unwrap();
+        let s2 = build_energy_salt(&legacy_params, 123456, "810_9", None).unwrap();
+        assert_eq!(s1, s2);
+        assert!(s1.windows(b"6.0.0.2589".len()).any(|w| w == b"6.0.0.2589"));
+        assert!(!s1.windows(b"9.3.90".len()).any(|w| w == b"9.3.90"));
     }
 }

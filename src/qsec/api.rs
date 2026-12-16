@@ -336,7 +336,22 @@ pub fn qsec_get_lite_sign(vm: &mut QSecVm, cmd: &str, buffer: &[u8]) -> Result<V
     Ok(vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec())
 }
 
-/// QQ 9.x QSec.getFeKitAttach
+/// QQ 9.x QSec.getXwDebugID (TLV 0x553 / Debug XWID)
+pub fn qsec_get_xw_debug_id(vm: &mut QSecVm, data: &str) -> Result<Vec<u8>> {
+    let this = vm.unique_instance("com/tencent/mobileqq/qsec/qsecurity/QSec");
+    let j_data = vm.emu.ctx_mut().jni.new_string(data);
+    let ret_h = call_native(
+        vm,
+        "com/tencent/mobileqq/qsec/qsecurity/QSec",
+        "getXwDebugID",
+        "(Ljava/lang/String;)[B",
+        this,
+        &[j_data],
+    )?;
+    Ok(vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec())
+}
+
+/// QQ 9.x QSec.getFeKitAttach (falls back to QSec.getXwDebugID when getFeKitAttach is not a native method)
 pub fn qsec_get_fekit_attach(
     vm: &mut QSecVm,
     uin: &str,
@@ -348,15 +363,20 @@ pub fn qsec_get_fekit_attach(
     let j_uin = vm.emu.ctx_mut().jni.new_string(uin);
     let j_cmd = vm.emu.ctx_mut().jni.new_string(cmd);
     let j_sub = vm.emu.ctx_mut().jni.new_string(sub_cmd);
-    let ret_h = call_native(
+    match call_native(
         vm,
         "com/tencent/mobileqq/qsec/qsecurity/QSec",
         "getFeKitAttach",
         "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)[B",
         this,
         &[ctx, j_uin, j_cmd, j_sub],
-    )?;
-    Ok(vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec())
+    ) {
+        Ok(ret_h) => Ok(vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec()),
+        Err(_) => {
+            let data = if sub_cmd.is_empty() { cmd } else { sub_cmd };
+            qsec_get_xw_debug_id(vm, data)
+        }
+    }
 }
 
 pub fn channel_set_proxy(vm: &mut QSecVm, proxy: JniHandle) -> Result<()> {

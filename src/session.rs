@@ -340,13 +340,21 @@ impl SessionManager {
                 if !self.config.service.auto_register {
                     return Err(SessionError::NotFound);
                 }
-                if android_id.is_empty() || guid.is_empty() {
+                if guid.is_empty() {
                     return Err(SessionError::MissingKey);
                 }
+                let effective_android_id = if android_id.is_empty() {
+                    // Yogurt non-legacy Android requests provide `guid` without `android_id`.
+                    // Derive a deterministic 16-hex-char Android ID from `guid`.
+                    let digest = crate::crypto::hex::md5_bytes(guid.to_lowercase().as_bytes());
+                    crate::crypto::hex::encode_lower(&digest[..8])
+                } else {
+                    android_id.to_string()
+                };
                 let env = EnvData::from_config(
                     &self.config,
                     uin,
-                    android_id.to_string(),
+                    effective_android_id,
                     guid.to_lowercase(),
                     qimei36.to_string(),
                     qua,

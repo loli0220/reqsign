@@ -72,17 +72,6 @@ impl PcPlatform {
         None
     }
 
-    pub fn matches_label(self, label: &str) -> bool {
-        let names: &[&str] = match self {
-            Self::Linux => &["Linux", "LNX"],
-            Self::Windows => &["Windows", "Win", "Win32", "Win64"],
-            Self::Mac => &["Mac", "macOS", "Darwin"],
-            Self::IPhone => &["iPhone", "iOS", "IPH"],
-            Self::IPad => &["iPad", "iPadOS", "IPD"],
-        };
-        names.iter().any(|name| label.eq_ignore_ascii_case(name))
-    }
-
     pub fn detect_binary(path: &Path) -> Result<Self> {
         let mut f =
             File::open(path).with_context(|| format!("Open PC wrapper {}", path.display()))?;

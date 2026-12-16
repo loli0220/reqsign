@@ -333,7 +333,26 @@ pub(crate) struct PcSignConfig {
     pub key_env: Option<String>,
     #[serde(default)]
     pub key: Option<String>,
+    #[serde(default)]
     pub backends: Vec<PcSignBackendConfig>,
+}
+
+impl PcSignConfig {
+    pub(crate) fn resolve_key(&self, fallback_key: Option<&str>) -> Result<Option<String>> {
+        if self.key_env.is_some() && self.key.is_some() {
+            bail!("Specify at most one of pc_sign.key_env and pc_sign.key");
+        }
+        if let Some(env_name) = &self.key_env {
+            return Ok(Some(read_secret_env(env_name)?));
+        }
+        if let Some(literal) = self.key.as_deref().filter(|k| !k.is_empty()) {
+            validate_secret_token(literal, "pc_sign.key")?;
+            return Ok(Some(literal.to_string()));
+        }
+        Ok(fallback_key
+            .filter(|k| !k.is_empty())
+            .map(ToOwned::to_owned))
+    }
 }
 
 #[derive(Deserialize)]
@@ -355,7 +374,7 @@ pub(crate) struct PcSignBackendConfig {
     pub api: PcSignApi,
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PcSignApi {
     LagrangeV1,
@@ -363,7 +382,7 @@ pub(crate) enum PcSignApi {
     LagrangeV2,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InstanceConfig {
     pub name: String,
@@ -371,9 +390,18 @@ pub(crate) struct InstanceConfig {
     pub base_path: Option<PathBuf>,
     /// Local iOS QQ `.ipa` archive, extracted directory, or `QQ` arm64 Mach-O binary.
     pub ipa: Option<PathBuf>,
+    /// Local PC QQNT `wrapper.node` path (Linux ELF x86_64, Windows PE x86_64, or macOS Mach-O ARM64).
+    pub wrapper: Option<PathBuf>,
+    /// Remote Lagrange V1/V2 signing service URL.
+    pub url: Option<String>,
+    /// Environment variable containing Bearer token for remote `url` backends.
+    pub token_env: Option<String>,
+    /// Remote signing API format (`lagrange_v2` default, or `lagrange_v1`).
+    #[serde(default)]
+    pub api: PcSignApi,
     /// iOS device family when using `ipa` (`"iphone"` or `"ipad"`, default: `"iphone"`).
     pub device: Option<String>,
-    /// Optional QUA override for iOS instances.
+    /// Optional QUA override (required for `url`, optional for `ipa`/`wrapper`).
     pub qua: Option<String>,
     pub qq_config: Option<PathBuf>,
     pub dtconfig: Option<PathBuf>,
@@ -387,39 +415,62 @@ impl ServiceFile {
             None if global.try_exists()? => global,
             None => return Ok(Self::default()),
         };
-        let mut file: Self = read_toml(path)?;
+        let file: Self = read_toml(path)?;
         let base = path.parent().unwrap_or(Path::new(""));
+        file.validate_and_resolve(base, &path.display().to_string())
+    }
+
+    fn validate_and_resolve(mut self, base: &Path, source_label: &str) -> Result<Self> {
         let mut names = HashSet::new();
-        for instance in &mut file.instances {
+        for instance in &mut self.instances {
             let name = &instance.name;
             if name.is_empty()
                 || matches!(name.as_str(), "." | "..")
                 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
             {
-                bail!("Invalid instance name {name:?} in {}", path.display());
+                bail!("Invalid instance name {name:?} in {source_label}");
             }
             if !names.insert(name) {
-                bail!("Duplicate instance name {name:?} in {}", path.display());
+                bail!("Duplicate instance name {name:?} in {source_label}");
             }
             let source_count = usize::from(instance.apk.is_some())
                 + usize::from(instance.base_path.is_some())
-                + usize::from(instance.ipa.is_some());
+                + usize::from(instance.ipa.is_some())
+                + usize::from(instance.wrapper.is_some())
+                + usize::from(instance.url.is_some());
             if source_count != 1 {
-                bail!("Instance {name:?} requires exactly one of apk, base_path, or ipa");
+                bail!(
+                    "Instance {name:?} requires exactly one of apk, base_path, ipa, wrapper, or url"
+                );
             }
             if instance.dtconfig.is_some() && instance.apk.is_none() {
                 bail!("Instance {name:?} requires apk to override dtconfig");
             }
-            if instance.ipa.is_some() && instance.qq_config.is_some() {
-                bail!("Instance {name:?} with ipa does not accept qq_config");
+            if instance.qq_config.is_some() && instance.apk.is_none() && instance.base_path.is_none()
+            {
+                bail!("Instance {name:?} field `qq_config` only applies to Android apk/base_path");
             }
-            if instance.ipa.is_none() && (instance.device.is_some() || instance.qua.is_some()) {
-                bail!("Instance {name:?} fields `device` and `qua` require `ipa`");
+            if instance.device.is_some() && instance.ipa.is_none() {
+                bail!("Instance {name:?} field `device` requires `ipa`");
+            }
+            if instance.token_env.is_some() && instance.url.is_none() {
+                bail!("Instance {name:?} field `token_env` requires `url`");
+            }
+            if instance.url.is_some() && instance.qua.is_none() {
+                bail!("Instance {name:?} with `url` requires `qua`");
+            }
+            if instance.qua.is_some()
+                && instance.ipa.is_none()
+                && instance.wrapper.is_none()
+                && instance.url.is_none()
+            {
+                bail!("Instance {name:?} field `qua` applies to ipa, wrapper, or url");
             }
             for asset in [
                 &mut instance.apk,
                 &mut instance.base_path,
                 &mut instance.ipa,
+                &mut instance.wrapper,
                 &mut instance.qq_config,
                 &mut instance.dtconfig,
             ]
@@ -429,7 +480,7 @@ impl ServiceFile {
                 *asset = base.join(&*asset);
             }
         }
-        if let Some(pc_sign) = &mut file.pc_sign {
+        if let Some(pc_sign) = &mut self.pc_sign {
             for backend in &mut pc_sign.backends {
                 if let Some(wrapper) = &mut backend.wrapper {
                     *wrapper = base.join(&*wrapper);
@@ -439,7 +490,7 @@ impl ServiceFile {
                 }
             }
         }
-        Ok(file)
+        Ok(self)
     }
 }
 
@@ -540,5 +591,119 @@ mod tests {
         unsafe { std::env::remove_var(VAR) };
         res.unwrap();
         assert_eq!(cfg.key, "env-secret-123");
+    }
+
+    #[test]
+    fn service_file_parses_unified_multi_platform_instances_and_rejects_invalid() {
+        let valid_toml = r#"
+[service]
+key = "top-secret"
+
+[[instances]]
+name = "android-9.3.90"
+base_path = "txlib/9.3.90"
+
+[[instances]]
+name = "android-apk"
+apk = "QQ_9.3.95.apk"
+dtconfig = "dtconfig.json"
+
+[[instances]]
+name = "iphone-9.3.95"
+ipa = "com.tencent.mqq_9.3.95.ipa"
+device = "iphone"
+
+[[instances]]
+name = "ipad-9.3.95"
+ipa = "com.tencent.mqq_9.3.95.ipa"
+device = "ipad"
+
+[[instances]]
+name = "linux-52892"
+wrapper = "pc/linux/wrapper.node"
+qua = "V1_LNX_NQ_3.2.33_52892_GW_B"
+
+[[instances]]
+name = "mac-55173"
+wrapper = "pc/mac/wrapper.node"
+
+[[instances]]
+name = "remote-win"
+url = "https://sign.example.com/api/sign/sec-sign"
+qua = "V1_WIN_NQ_9.9.35_52892_GW_B"
+api = "lagrange_v2"
+token_env = "REMOTE_SIGN_TOKEN"
+"#;
+        let parsed: ServiceFile = toml::from_str(valid_toml).unwrap();
+        let file = parsed
+            .validate_and_resolve(Path::new("/srv/reqsign"), "test.toml")
+            .unwrap();
+        assert_eq!(file.instances.len(), 7);
+        assert_eq!(
+            file.instances[0].base_path.as_deref(),
+            Some(Path::new("/srv/reqsign/txlib/9.3.90"))
+        );
+        assert_eq!(file.instances[2].device.as_deref(), Some("iphone"));
+        assert_eq!(file.instances[3].device.as_deref(), Some("ipad"));
+        assert_eq!(
+            file.instances[4].wrapper.as_deref(),
+            Some(Path::new("/srv/reqsign/pc/linux/wrapper.node"))
+        );
+        assert_eq!(
+            file.instances[6].url.as_deref(),
+            Some("https://sign.example.com/api/sign/sec-sign")
+        );
+
+        let invalid_cases = [
+            // Two sources simultaneously
+            r#"
+[[instances]]
+name = "bad-two-sources"
+base_path = "txlib/9.3.90"
+wrapper = "wrapper.node"
+"#,
+            // No source
+            r#"
+[[instances]]
+name = "bad-empty"
+"#,
+            // url without qua
+            r#"
+[[instances]]
+name = "bad-remote"
+url = "https://sign.example.com/sign"
+"#,
+            // device without ipa
+            r#"
+[[instances]]
+name = "bad-device"
+wrapper = "wrapper.node"
+device = "ipad"
+"#,
+            // token_env without url
+            r#"
+[[instances]]
+name = "bad-token"
+wrapper = "wrapper.node"
+token_env = "SOME_TOKEN"
+"#,
+            // Duplicate names
+            r#"
+[[instances]]
+name = "dup"
+base_path = "txlib/9.3.90"
+[[instances]]
+name = "dup"
+wrapper = "wrapper.node"
+"#,
+        ];
+
+        for (idx, raw) in invalid_cases.iter().enumerate() {
+            let parsed: ServiceFile = toml::from_str(raw).unwrap();
+            assert!(
+                parsed.validate_and_resolve(Path::new("."), "invalid.toml").is_err(),
+                "invalid case #{idx} should have been rejected"
+            );
+        }
     }
 }

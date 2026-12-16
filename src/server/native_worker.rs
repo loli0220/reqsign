@@ -17,7 +17,7 @@ use crate::qsec::SharedVmAssets;
 use crate::session::SessionManager;
 
 const FRAME_LIMIT: u64 = 64 * 1024 * 1024;
-pub(super) const ENGINE: &str = "reqsign-rust-native-arm64";
+pub(crate) const ENGINE: &str = "reqsign-rust-native-arm64";
 type Response = (u16, Vec<u8>);
 
 #[derive(Deserialize, Serialize)]
@@ -63,7 +63,7 @@ pub(crate) fn run_worker(
     let mut stream = BufReader::new(unsafe { UnixStream::from_raw_fd(libc::STDIN_FILENO) });
     let cfg: QSignConfig = read_frame(&mut stream)?.context("Missing native worker configuration")?;
     let assets = SharedVmAssets::load(runtime_dir, base_path, apk_path, &cfg)?;
-    let mgr = SessionManager::new_native_worker(cfg, assets, loader);
+    let mgr = Arc::new(SessionManager::new_native_worker(cfg, assets, loader));
     while let Some(request) = read_frame::<Request>(&mut stream)? {
         let request_uin = request
             .params
@@ -157,14 +157,14 @@ impl Account {
     }
 }
 
-pub(super) struct Router {
+pub(crate) struct Router {
     program: PathBuf,
     loader: PathBuf,
     accounts: Mutex<HashMap<i64, Arc<Account>>>,
 }
 
 impl Router {
-    pub(super) fn new(loader: PathBuf) -> Result<Self> {
+    pub(crate) fn new(loader: PathBuf) -> Result<Self> {
         Ok(Self {
             program: std::env::current_exe()?,
             loader,
@@ -172,7 +172,7 @@ impl Router {
         })
     }
 
-    pub(super) fn is_registered(&self, uin: i64) -> bool {
+    pub(crate) fn is_registered(&self, uin: i64) -> bool {
         self.accounts
             .lock()
             .unwrap()
@@ -180,12 +180,12 @@ impl Router {
             .is_some_and(|account| account.registered.load(Ordering::Relaxed))
     }
 
-    pub(super) fn route(
+    pub(crate) fn route(
         &self,
         method: &str,
         path: &str,
         params: HashMap<String, String>,
-        mgr: &SessionManager,
+        mgr: &Arc<SessionManager>,
     ) -> Response {
         if (method, path) == ("GET", "/") {
             let accounts = self.accounts.lock().unwrap();
@@ -204,7 +204,13 @@ impl Router {
             ("GET" | "POST", "/register") => true,
             (
                 "GET" | "POST",
-                "/sign" | "/energy" | "/custom_energy" | "/get_byte" | "/lite_sign" | "/attach",
+                "/sign"
+                    | "/energy"
+                    | "/custom_energy"
+                    | "/get_byte"
+                    | "/lite_sign"
+                    | "/attach"
+                    | "/get_tlv553",
             )
             | ("GET", "/est" | "/friend_sign" | "/group_sign") => mgr.config.service.auto_register,
             ("GET" | "POST", "/destroy" | "/submit" | "/request_token")

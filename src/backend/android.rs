@@ -1,0 +1,432 @@
+use anyhow::Result;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use crate::backend::{
+    BackendCapabilities, BackendError, BackendMeta, BackendStats, Platform, RegisterInput,
+    SignBackend, SignInput, SignOutput,
+};
+use crate::config::EnvData;
+use crate::crypto::hex;
+use crate::qsec::api;
+use crate::qsec::jni_impl::SsoPacket;
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+use crate::server::native_worker;
+use crate::session::{SessionError, SessionManager};
+
+fn unicorn_engine(manager: &SessionManager) -> &'static str {
+    match manager.assets.abi {
+        crate::emu::elf::ArmAbi::Arm32 => "reqsign-rust-unicorn-arm32",
+        crate::emu::elf::ArmAbi::Arm64 => "reqsign-rust-unicorn-arm64",
+    }
+}
+
+fn map_session_err(err: SessionError) -> BackendError {
+    match err {
+        SessionError::NotFound => BackendError::NotRegistered,
+        SessionError::Blacklisted => BackendError::Blacklisted,
+        SessionError::MissingKey => BackendError::MissingDeviceInfo,
+        SessionError::Timeout => BackendError::Timeout(err.to_string()),
+        SessionError::Internal(e) => BackendError::Internal(e.to_string()),
+    }
+}
+
+/// Standardized Android signing backend (supports both Unicorn ARM32/ARM64 and native ARM64 libhybris).
+pub struct AndroidBackend {
+    meta: BackendMeta,
+    manager: Arc<SessionManager>,
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    native: Option<native_worker::Router>,
+}
+
+impl AndroidBackend {
+    pub fn unicorn(name: String, manager: Arc<SessionManager>, source: String) -> Arc<Self> {
+        let engine = unicorn_engine(&manager);
+        let meta = BackendMeta {
+            name,
+            platform: Platform::Android,
+            mode: "local",
+            engine,
+            source,
+            protocol: manager.config.qq.protocol.clone(),
+            capabilities: BackendCapabilities::android(),
+        };
+        Arc::new(Self {
+            meta,
+            manager,
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            native: None,
+        })
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    pub fn native(
+        name: String,
+        manager: Arc<SessionManager>,
+        loader: std::path::PathBuf,
+        source: String,
+    ) -> Result<Arc<Self>> {
+        let router = native_worker::Router::new(loader)?;
+        let meta = BackendMeta {
+            name,
+            platform: Platform::Android,
+            mode: "native",
+            engine: native_worker::ENGINE,
+            source,
+            protocol: manager.config.qq.protocol.clone(),
+            capabilities: BackendCapabilities::android(),
+        };
+        Ok(Arc::new(Self {
+            meta,
+            manager,
+            native: Some(router),
+        }))
+    }
+}
+
+impl SignBackend for AndroidBackend {
+    fn meta(&self) -> &BackendMeta {
+        &self.meta
+    }
+
+    fn stats(&self) -> BackendStats {
+        BackendStats {
+            uptime_secs: self.manager.start_time.elapsed().as_secs(),
+            registered_uins: self.manager.registered_count(),
+            active_vms: self.manager.active_vm_count(),
+            total_requests: self.manager.total_requests.load(Ordering::Relaxed),
+        }
+    }
+
+    fn inc_requests(&self) {
+        self.manager.inc_requests();
+    }
+
+    fn is_registered(&self, uin: i64) -> bool {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(router) = &self.native {
+            return router.is_registered(uin);
+        }
+        self.manager.is_registered(uin)
+    }
+
+    fn route_native_qsign(
+        &self,
+        method: &str,
+        path: &str,
+        params: &HashMap<String, String>,
+    ) -> Option<(u16, Vec<u8>)> {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(router) = &self.native {
+            return Some(router.route(method, path, params.clone(), &self.manager));
+        }
+        let _ = (method, path, params);
+        None
+    }
+
+    fn sign(&self, req: &SignInput) -> std::result::Result<SignOutput, BackendError> {
+        let qua = req
+            .qua
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.manager.config.qq.protocol.qua)
+            .to_string();
+
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(router) = &self.native {
+            let mut params = HashMap::new();
+            params.insert("uin".into(), req.uin.to_string());
+            params.insert("cmd".into(), req.cmd.clone());
+            params.insert("seq".into(), req.seq.to_string());
+            params.insert("buffer".into(), hex::encode_lower(&req.body));
+            params.insert("qua".into(), qua);
+            if !req.guid.is_empty() {
+                params.insert("guid".into(), req.guid.clone());
+            }
+            let android_id = if req.android_id.is_empty() {
+                req.guid.clone()
+            } else {
+                req.android_id.clone()
+            };
+            if !android_id.is_empty() {
+                params.insert("android_id".into(), android_id);
+            }
+            if !req.qimei36.is_empty() {
+                params.insert("qimei36".into(), req.qimei36.clone());
+            }
+            let (_status, raw) = router.route("POST", "/sign", params, &self.manager);
+            let parsed: serde_json::Value = serde_json::from_slice(&raw)
+                .map_err(|e| BackendError::Internal(format!("parse native sign reply: {e}")))?;
+            if parsed["code"].as_i64() != Some(0) {
+                let msg = parsed["msg"]
+                    .as_str()
+                    .unwrap_or("native sign failed")
+                    .to_string();
+                if msg.contains("Blacklist") {
+                    return Err(BackendError::Blacklisted);
+                }
+                return Err(BackendError::Internal(msg));
+            }
+            let data = &parsed["data"];
+            let sign = hex::decode(data["sign"].as_str().unwrap_or_default())
+                .map_err(|e| BackendError::Internal(e.to_string()))?;
+            let extra = hex::decode(data["extra"].as_str().unwrap_or_default())
+                .map_err(|e| BackendError::Internal(e.to_string()))?;
+            let token = hex::decode(data["token"].as_str().unwrap_or_default())
+                .map_err(|e| BackendError::Internal(e.to_string()))?;
+            let o3did = data["o3did"].as_str().unwrap_or_default().to_string();
+            let callbacks: Vec<SsoPacket> =
+                serde_json::from_value(data["requestCallback"].clone()).unwrap_or_default();
+            return Ok(SignOutput {
+                sign,
+                extra,
+                token,
+                o3did,
+                callbacks,
+            });
+        }
+
+        let android_id = if req.android_id.is_empty() {
+            req.guid.as_str()
+        } else {
+            req.android_id.as_str()
+        };
+        let mut guard = self
+            .manager
+            .borrow_or_auto_register(req.uin, android_id, &req.guid, &req.qimei36, Some(qua.clone()))
+            .map_err(map_session_err)?;
+        let vm = guard.vm_mut();
+        vm.set_qimei36(&req.qimei36);
+        let uin_str = req.uin.to_string();
+        let res = api::get_sign(vm, &qua, &req.cmd, &req.body, req.seq, &uin_str)
+            .map_err(|e| BackendError::Internal(format!("sign failed: {e}")))?;
+        let o3did = vm.o3did();
+        let callbacks = vm.drain_packets();
+        Ok(SignOutput {
+            sign: res.sign,
+            extra: res.extra,
+            token: res.token,
+            o3did,
+            callbacks,
+        })
+    }
+
+    fn register(&self, req: &RegisterInput) -> std::result::Result<bool, BackendError> {
+        let mut env = EnvData::from_config(
+            &self.manager.config,
+            req.uin,
+            req.android_id.clone(),
+            req.guid.to_lowercase(),
+            req.qimei36.to_lowercase(),
+            req.qua.clone(),
+            req.version.clone(),
+            req.code.clone(),
+        );
+        if let Some(o3did) = &req.o3did {
+            env.o3did = o3did.clone();
+        }
+        self.manager.register(env).map_err(map_session_err)
+    }
+
+    fn destroy(&self, uin: i64) -> std::result::Result<bool, BackendError> {
+        Ok(self.manager.close(uin))
+    }
+
+    fn submit(
+        &self,
+        uin: Option<i64>,
+        cmd: &str,
+        body: &[u8],
+        callback_id: i64,
+        _android_id: &str,
+        _guid: &str,
+    ) -> std::result::Result<Vec<SsoPacket>, BackendError> {
+        let uin = uin.ok_or_else(|| BackendError::BadRequest("lack of uin".into()))?;
+        let mut guard = self.manager.borrow(uin).map_err(map_session_err)?;
+        let vm = guard.vm_mut();
+        api::channel_on_native_receive(vm, cmd, body, callback_id)
+            .map_err(|e| BackendError::Internal(format!("submit failed: {e}")))?;
+        Ok(vm.drain_packets())
+    }
+
+    fn request_token(
+        &self,
+        uin: i64,
+        _android_id: &str,
+        _guid: &str,
+        _qimei36: &str,
+    ) -> std::result::Result<Vec<SsoPacket>, BackendError> {
+        let mut guard = self.manager.borrow(uin).map_err(map_session_err)?;
+        let vm = guard.vm_mut();
+        api::request_token(vm)
+            .map_err(|e| BackendError::Internal(format!("request_token failed: {e}")))?;
+        Ok(vm.drain_packets())
+    }
+
+    fn cmd_whitelist(&self, uin: Option<i64>) -> std::result::Result<Vec<String>, BackendError> {
+        if let Some(uin) = uin {
+            if let Ok(mut guard) = self.manager.borrow(uin) {
+                return Ok(api::get_cmd_whitelist(guard.vm_mut()));
+            }
+        }
+        Ok(self.manager.config.qq.protocol.cmd_whitelist.clone())
+    }
+
+    fn energy(
+        &self,
+        uin: i64,
+        data: &str,
+        salt: &[u8],
+        android_id: &str,
+        guid: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        let mut guard = self
+            .manager
+            .borrow_or_auto_register(uin, android_id, guid, "", None)
+            .map_err(map_session_err)?;
+        api::dandelion_energy(guard.vm_mut(), data, salt)
+            .map_err(|e| BackendError::Internal(format!("energy failed: {e}")))
+    }
+
+    fn custom_energy(
+        &self,
+        uin: i64,
+        data: &str,
+        salt: &[u8],
+        android_id: &str,
+        guid: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        let mut guard = self
+            .manager
+            .borrow_or_auto_register(uin, android_id, guid, "", None)
+            .map_err(map_session_err)?;
+        api::dandelion_energy(guard.vm_mut(), data, salt)
+            .map_err(|e| BackendError::Internal(format!("custom_energy failed: {e}")))
+    }
+
+    fn get_byte(
+        &self,
+        uin: i64,
+        data: &str,
+        salt: &[u8],
+        android_id: &str,
+        guid: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        let mut guard = self
+            .manager
+            .borrow_or_auto_register(uin, android_id, guid, "", None)
+            .map_err(map_session_err)?;
+        let vm = guard.vm_mut();
+        let _ = api::qsec_get_est(vm);
+        api::bytedata_get_byte(vm, &uin.to_string(), data, salt, guid)
+            .map_err(|e| BackendError::Internal(format!("get_byte failed: {e}")))
+    }
+
+    fn friend_sign(
+        &self,
+        uin: i64,
+        friend_uin: i64,
+        source: i32,
+        sub_source: i32,
+        android_id: &str,
+        guid: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        let mut guard = self
+            .manager
+            .borrow_or_auto_register(uin, android_id, guid, "", None)
+            .map_err(map_session_err)?;
+        let mut payload = Vec::with_capacity(24);
+        payload.extend_from_slice(&uin.to_be_bytes());
+        payload.extend_from_slice(&friend_uin.to_be_bytes());
+        payload.extend_from_slice(&source.to_be_bytes());
+        payload.extend_from_slice(&sub_source.to_be_bytes());
+        api::dandelion_energy(guard.vm_mut(), "add_friend", &payload)
+            .map_err(|e| BackendError::Internal(format!("friend_sign failed: {e}")))
+    }
+
+    fn group_sign(
+        &self,
+        uin: i64,
+        group_uin: i64,
+        source: i32,
+        sub_source: i32,
+        android_id: &str,
+        guid: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        let mut guard = self
+            .manager
+            .borrow_or_auto_register(uin, android_id, guid, "", None)
+            .map_err(map_session_err)?;
+        let mut payload = Vec::with_capacity(24);
+        payload.extend_from_slice(&uin.to_be_bytes());
+        payload.extend_from_slice(&group_uin.to_be_bytes());
+        payload.extend_from_slice(&source.to_be_bytes());
+        payload.extend_from_slice(&sub_source.to_be_bytes());
+        api::dandelion_energy(guard.vm_mut(), "add_group", &payload)
+            .map_err(|e| BackendError::Internal(format!("group_sign failed: {e}")))
+    }
+
+    fn est(
+        &self,
+        uin: i64,
+        android_id: &str,
+        guid: &str,
+        _qimei36: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        let mut guard = self
+            .manager
+            .borrow_or_auto_register(uin, android_id, guid, "", None)
+            .map_err(map_session_err)?;
+        api::qsec_get_est(guard.vm_mut())
+            .map_err(|e| BackendError::Internal(format!("est failed: {e}")))
+    }
+
+    fn lite_sign(
+        &self,
+        uin: i64,
+        cmd: &str,
+        body: &[u8],
+        android_id: &str,
+        guid: &str,
+        _qimei36: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        let mut guard = self
+            .manager
+            .borrow_or_auto_register(uin, android_id, guid, "", None)
+            .map_err(map_session_err)?;
+        api::qsec_get_lite_sign(guard.vm_mut(), cmd, body)
+            .map_err(|e| BackendError::Internal(format!("lite_sign failed: {e}")))
+    }
+
+    fn tlv553(
+        &self,
+        uin: i64,
+        data: &str,
+        android_id: &str,
+        guid: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        let mut guard = self
+            .manager
+            .borrow_or_auto_register(uin, android_id, guid, "", None)
+            .map_err(map_session_err)?;
+        api::qsec_get_xw_debug_id(guard.vm_mut(), data)
+            .map_err(|e| BackendError::Internal(format!("get_tlv553 failed: {e}")))
+    }
+
+    fn attach(
+        &self,
+        uin: i64,
+        cmd: &str,
+        sub_cmd: &str,
+        android_id: &str,
+        guid: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        let mut guard = self
+            .manager
+            .borrow_or_auto_register(uin, android_id, guid, "", None)
+            .map_err(map_session_err)?;
+        api::qsec_get_fekit_attach(guard.vm_mut(), &uin.to_string(), cmd, sub_cmd)
+            .map_err(|e| BackendError::Internal(format!("attach failed: {e}")))
+    }
+}

@@ -1,0 +1,831 @@
+pub mod android;
+pub mod ios;
+pub mod pc;
+pub mod remote;
+
+use anyhow::{Result, bail};
+use serde::Serialize;
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
+use crate::config::ProtocolConfig;
+use crate::qsec::jni_impl::SsoPacket;
+
+/// Supported QQ protocol platforms across mobile and desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum Platform {
+    Android,
+    IPhone,
+    IPad,
+    Linux,
+    Windows,
+    Mac,
+}
+
+impl Platform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Android => "Android",
+            Self::IPhone => "iPhone",
+            Self::IPad => "iPad",
+            Self::Linux => "Linux",
+            Self::Windows => "Windows",
+            Self::Mac => "Mac",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Android => "android",
+            Self::IPhone => "iphone",
+            Self::IPad => "ipad",
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+            Self::Mac => "mac",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "android" | "and" | "apad" | "watch" => Some(Self::Android),
+            "iphone" | "ios" | "iph" => Some(Self::IPhone),
+            "ipad" | "ipados" | "ipd" => Some(Self::IPad),
+            "linux" | "lnx" => Some(Self::Linux),
+            "windows" | "win" | "win32" | "win64" => Some(Self::Windows),
+            "mac" | "macos" | "osx" | "darwin" => Some(Self::Mac),
+            _ => None,
+        }
+    }
+
+    pub fn matches_label(self, label: &str) -> bool {
+        Self::parse(label) == Some(self)
+    }
+
+    /// Parse a full QQ QUA string into `(Platform, version_tag)`.
+    ///
+    /// Examples:
+    /// - `V1_AND_SQ_9.3.90_17090_YYB_D` -> `(Android, "9.3.90_17090")`
+    /// - `V1_IPH_SQ_9.3.95_1_APP_A`     -> `(IPhone, "9.3.95_1")`
+    /// - `V1_IPD_SQ_9.3.95_1_APP_A`     -> `(IPad, "9.3.95_1")`
+    /// - `V1_LNX_NQ_3.2.33_52892_GW_B`  -> `(Linux, "3.2.33_52892")`
+    /// - `V1_WIN_NQ_9.9.35_52892_GW_B`  -> `(Windows, "9.9.35_52892")`
+    /// - `V1_MAC_NQ_7.0.1_52892_GW_B`   -> `(Mac, "7.0.1_52892")`
+    pub fn parse_qua(qua: &str) -> Option<(Self, &str)> {
+        let rest = qua.strip_prefix("V1_")?;
+        if let Some((plat, ver)) = rest.split_once("_NQ_") {
+            let platform = match plat {
+                "LNX" => Self::Linux,
+                "WIN" => Self::Windows,
+                "MAC" => Self::Mac,
+                _ => return None,
+            };
+            let version = ver.strip_suffix("_GW_B")?;
+            let (release, build) = version.rsplit_once('_')?;
+            if release.is_empty() || build.is_empty() || !build.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            return Some((platform, version));
+        }
+        if let Some((plat, ver)) = rest.split_once("_SQ_") {
+            let platform = match plat {
+                "AND" => Self::Android,
+                "IPH" => Self::IPhone,
+                "IPD" => Self::IPad,
+                _ => return None,
+            };
+            let trimmed = ver
+                .strip_suffix("_APP_A")
+                .or_else(|| ver.strip_suffix("_APP_B"))
+                .or_else(|| ver.strip_suffix("_YYB_D"))
+                .or_else(|| ver.strip_suffix("_RDM_B"))
+                .unwrap_or(ver);
+            if trimmed.is_empty() {
+                return None;
+            }
+            return Some((platform, trimmed));
+        }
+        None
+    }
+}
+
+/// Capabilities exposed by a signing backend.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct BackendCapabilities {
+    pub sign: bool,
+    pub register: bool,
+    pub submit: bool,
+    pub request_token: bool,
+    pub cmd_whitelist: bool,
+    pub energy: bool,
+    pub tlv553: bool,
+    pub est: bool,
+    pub lite_sign: bool,
+    pub attach: bool,
+    pub get_byte: bool,
+    pub friend_group_sign: bool,
+}
+
+impl BackendCapabilities {
+    pub const fn android() -> Self {
+        Self {
+            sign: true,
+            register: true,
+            submit: true,
+            request_token: true,
+            cmd_whitelist: true,
+            energy: true,
+            tlv553: true,
+            est: true,
+            lite_sign: true,
+            attach: true,
+            get_byte: true,
+            friend_group_sign: true,
+        }
+    }
+
+    pub const fn ios() -> Self {
+        Self {
+            sign: true,
+            register: true,
+            submit: true,
+            request_token: true,
+            cmd_whitelist: true,
+            energy: false,
+            tlv553: false,
+            est: true,
+            lite_sign: true,
+            attach: false,
+            get_byte: false,
+            friend_group_sign: false,
+        }
+    }
+
+    pub const fn pc_only() -> Self {
+        Self {
+            sign: true,
+            register: false,
+            submit: false,
+            request_token: false,
+            cmd_whitelist: false,
+            energy: false,
+            tlv553: false,
+            est: false,
+            lite_sign: false,
+            attach: false,
+            get_byte: false,
+            friend_group_sign: false,
+        }
+    }
+}
+
+/// Standardized static metadata for any registered signing backend.
+#[derive(Debug, Clone)]
+pub struct BackendMeta {
+    pub name: String,
+    pub platform: Platform,
+    pub mode: &'static str,
+    pub engine: &'static str,
+    pub source: String,
+    pub protocol: ProtocolConfig,
+    pub capabilities: BackendCapabilities,
+}
+
+impl BackendMeta {
+    /// Display version used in `/api/sign/backends` and `/api/sign/sec-sign` responses.
+    pub fn display_version(&self) -> String {
+        if self.protocol.code.is_empty()
+            || self.protocol.version.contains(&self.protocol.code)
+        {
+            self.protocol.version.clone()
+        } else {
+            format!("{}-{}", self.protocol.version, self.protocol.code)
+        }
+    }
+}
+
+/// Live runtime metrics for a backend.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BackendStats {
+    pub uptime_secs: u64,
+    pub registered_uins: usize,
+    pub active_vms: usize,
+    pub total_requests: u64,
+}
+
+/// Standardized signing request accepted by every backend.
+#[derive(Debug, Clone)]
+pub struct SignInput {
+    pub uin: i64,
+    pub cmd: String,
+    pub seq: i32,
+    pub body: Vec<u8>,
+    pub qua: Option<String>,
+    pub guid: String,
+    pub qimei36: String,
+    pub android_id: String,
+}
+
+/// Standardized signing output returned by every backend.
+#[derive(Debug, Clone, Default)]
+pub struct SignOutput {
+    pub sign: Vec<u8>,
+    pub extra: Vec<u8>,
+    pub token: Vec<u8>,
+    pub o3did: String,
+    pub callbacks: Vec<SsoPacket>,
+}
+
+/// Standardized account registration request (for mobile backends).
+#[derive(Debug, Clone)]
+pub struct RegisterInput {
+    pub uin: i64,
+    pub android_id: String,
+    pub guid: String,
+    pub qimei36: String,
+    pub qua: Option<String>,
+    pub version: Option<String>,
+    pub code: Option<String>,
+    pub o3did: Option<String>,
+}
+
+/// Typed backend error mapped cleanly to both QSign and Lagrange V2 HTTP responses.
+#[derive(Debug)]
+pub enum BackendError {
+    BadRequest(String),
+    Blacklisted,
+    NotRegistered,
+    MissingDeviceInfo,
+    Unsupported(&'static str),
+    Timeout(String),
+    BadGateway(String),
+    Internal(String),
+}
+
+impl BackendError {
+    /// HTTP status code for Lagrange V2 (`/api/sign/*`) endpoints.
+    pub fn v2_status(&self) -> u16 {
+        match self {
+            Self::BadRequest(_) | Self::MissingDeviceInfo => 400,
+            Self::Blacklisted => 403,
+            Self::NotRegistered => 404,
+            Self::Unsupported(_) => 400,
+            Self::Timeout(_) => 504,
+            Self::BadGateway(_) => 502,
+            Self::Internal(_) => 500,
+        }
+    }
+
+    /// QSign JSON `code` field (legacy QSign endpoints return HTTP 200 with nonzero `code`).
+    pub fn qsign_code(&self) -> i32 {
+        match self {
+            Self::BadRequest(_) => -1,
+            Self::Blacklisted | Self::NotRegistered | Self::MissingDeviceInfo => 1,
+            Self::Unsupported(_) => -1,
+            Self::Timeout(_) => 1,
+            Self::BadGateway(_) | Self::Internal(_) => -1,
+        }
+    }
+}
+
+impl fmt::Display for BackendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadRequest(m) => write!(f, "{m}"),
+            Self::Blacklisted => write!(f, "Blacklist uin."),
+            Self::NotRegistered => write!(f, "Uin is not registered."),
+            Self::MissingDeviceInfo => {
+                write!(f, "First use must be submitted with android_id and guid.")
+            }
+            Self::Unsupported(op) => write!(f, "{op} is not supported by this backend."),
+            Self::Timeout(m) => write!(f, "{m}"),
+            Self::BadGateway(m) => write!(f, "{m}"),
+            Self::Internal(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl std::error::Error for BackendError {}
+
+/// Unified interface implemented by every signing backend (Android, iOS, PC, Remote Proxy).
+pub trait SignBackend: Send + Sync {
+    fn meta(&self) -> &BackendMeta;
+    fn stats(&self) -> BackendStats;
+    fn inc_requests(&self);
+
+    fn is_registered(&self, _uin: i64) -> bool {
+        false
+    }
+
+    /// Optional raw QSign route override (used by Android native-worker process isolation).
+    fn route_native_qsign(
+        &self,
+        _method: &str,
+        _path: &str,
+        _params: &HashMap<String, String>,
+    ) -> Option<(u16, Vec<u8>)> {
+        None
+    }
+
+    fn sign(&self, req: &SignInput) -> std::result::Result<SignOutput, BackendError>;
+
+    fn register(&self, _req: &RegisterInput) -> std::result::Result<bool, BackendError> {
+        Err(BackendError::Unsupported("register"))
+    }
+
+    fn destroy(&self, _uin: i64) -> std::result::Result<bool, BackendError> {
+        Err(BackendError::Unsupported("destroy"))
+    }
+
+    fn submit(
+        &self,
+        _uin: Option<i64>,
+        _cmd: &str,
+        _body: &[u8],
+        _callback_id: i64,
+        _android_id: &str,
+        _guid: &str,
+    ) -> std::result::Result<Vec<SsoPacket>, BackendError> {
+        Err(BackendError::Unsupported("submit"))
+    }
+
+    fn request_token(
+        &self,
+        _uin: i64,
+        _android_id: &str,
+        _guid: &str,
+        _qimei36: &str,
+    ) -> std::result::Result<Vec<SsoPacket>, BackendError> {
+        Err(BackendError::Unsupported("request_token"))
+    }
+
+    fn cmd_whitelist(&self, _uin: Option<i64>) -> std::result::Result<Vec<String>, BackendError> {
+        Err(BackendError::Unsupported("cmd_whitelist"))
+    }
+
+    fn energy(
+        &self,
+        _uin: i64,
+        _data: &str,
+        _salt: &[u8],
+        _android_id: &str,
+        _guid: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        Err(BackendError::Unsupported("energy"))
+    }
+
+    fn custom_energy(
+        &self,
+        _uin: i64,
+        _data: &str,
+        _salt: &[u8],
+        _android_id: &str,
+        _guid: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        Err(BackendError::Unsupported("custom_energy"))
+    }
+
+    fn get_byte(
+        &self,
+        _uin: i64,
+        _data: &str,
+        _salt: &[u8],
+        _android_id: &str,
+        _guid: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        Err(BackendError::Unsupported("get_byte"))
+    }
+
+    fn friend_sign(
+        &self,
+        _uin: i64,
+        _friend_uin: i64,
+        _source: i32,
+        _sub_source: i32,
+        _android_id: &str,
+        _guid: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        Err(BackendError::Unsupported("friend_sign"))
+    }
+
+    fn group_sign(
+        &self,
+        _uin: i64,
+        _group_uin: i64,
+        _source: i32,
+        _sub_source: i32,
+        _android_id: &str,
+        _guid: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        Err(BackendError::Unsupported("group_sign"))
+    }
+
+    fn est(
+        &self,
+        _uin: i64,
+        _android_id: &str,
+        _guid: &str,
+        _qimei36: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        Err(BackendError::Unsupported("est"))
+    }
+
+    fn lite_sign(
+        &self,
+        _uin: i64,
+        _cmd: &str,
+        _body: &[u8],
+        _android_id: &str,
+        _guid: &str,
+        _qimei36: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        Err(BackendError::Unsupported("lite_sign"))
+    }
+
+    fn tlv553(
+        &self,
+        _uin: i64,
+        _data: &str,
+        _android_id: &str,
+        _guid: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        Err(BackendError::Unsupported("get_tlv553"))
+    }
+
+    fn attach(
+        &self,
+        _uin: i64,
+        _cmd: &str,
+        _sub_cmd: &str,
+        _android_id: &str,
+        _guid: &str,
+    ) -> std::result::Result<Vec<u8>, BackendError> {
+        Err(BackendError::Unsupported("attach"))
+    }
+}
+
+/// Central registry holding all simultaneously active multi-version & multi-platform backends.
+#[derive(Default)]
+pub struct BackendRegistry {
+    backends: Vec<Arc<dyn SignBackend>>,
+    by_name: HashMap<String, usize>,
+    by_qua: HashMap<String, usize>,
+}
+
+impl BackendRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, backend: Arc<dyn SignBackend>) -> Result<()> {
+        let meta = backend.meta();
+        if self.by_name.contains_key(&meta.name) {
+            bail!("Duplicate backend instance name {:?}", meta.name);
+        }
+        let idx = self.backends.len();
+        self.by_name.insert(meta.name.clone(), idx);
+        if !meta.protocol.qua.is_empty() {
+            // Keep first registered backend for a given QUA if duplicates exist across explicit
+            // named instances (e.g. Watch builds sharing a QUA); callers can still target by name.
+            self.by_qua.entry(meta.protocol.qua.clone()).or_insert(idx);
+        }
+        self.backends.push(backend);
+        Ok(())
+    }
+
+    /// Register a backend while rejecting duplicate QUAs (used for `[pc_sign]` compatibility).
+    pub fn register_unique_qua(&mut self, backend: Arc<dyn SignBackend>) -> Result<()> {
+        let qua = &backend.meta().protocol.qua;
+        if !qua.is_empty() && self.by_qua.contains_key(qua) {
+            bail!("Duplicate signing backend for QUA {qua:?}");
+        }
+        self.register(backend)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.backends.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.backends.len()
+    }
+
+    pub fn all(&self) -> &[Arc<dyn SignBackend>] {
+        &self.backends
+    }
+
+    pub fn default_backend(&self) -> Option<&Arc<dyn SignBackend>> {
+        self.backends.first()
+    }
+
+    pub fn get_by_name(&self, name: &str) -> Option<&Arc<dyn SignBackend>> {
+        self.by_name.get(name).map(|&idx| &self.backends[idx])
+    }
+
+    pub fn get_by_qua(&self, qua: &str) -> Option<&Arc<dyn SignBackend>> {
+        self.by_qua.get(qua).map(|&idx| &self.backends[idx])
+    }
+
+    /// Generate a unique instance name based on `base` (appends `-2`, `-3`, ... on collision).
+    pub fn unique_name(&self, base: &str) -> String {
+        if !self.by_name.contains_key(base) {
+            return base.to_string();
+        }
+        for n in 2..1000 {
+            let candidate = format!("{base}-{n}");
+            if !self.by_name.contains_key(&candidate) {
+                return candidate;
+            }
+        }
+        format!("{base}-{}", self.backends.len() + 1)
+    }
+
+    /// Select a backend for an unprefixed QSign request using protocol metadata (`platform`, `qua`,
+    /// `ver`, `version`, `code`) or registered UIN affinity.
+    pub fn select_for_request(
+        &self,
+        path: &str,
+        params: &HashMap<String, String>,
+    ) -> std::result::Result<&Arc<dyn SignBackend>, &'static str> {
+        const AMBIGUOUS: &str = "Multiple QQ instances match. Specify an instance.";
+        let Some(first) = self.backends.first() else {
+            return Err("No QQ instances configured.");
+        };
+        if self.backends.len() == 1 || matches!(path, "/" | "/health" | "/ping" | "/ver") {
+            return Ok(first);
+        }
+
+        let field = |key| {
+            params
+                .get(key)
+                .map(String::as_str)
+                .filter(|value| !value.is_empty())
+        };
+
+        let platform_hint = match field("platform").or_else(|| field("os")) {
+            Some(raw) => Some(Platform::parse(raw).ok_or("Unknown platform selector.")?),
+            None => None,
+        };
+        let qua_hint = field("qua");
+        // On `/energy`, Yogurt passes `ver` as the wtlogin SDK version (e.g. "6.0.0.2589")
+        // alongside `version` as the QQ version (e.g. "9.3.90"), whereas legacy QSign passes
+        // `version` as the SDK version without `ver` and `code` as an SMS receipt key.
+        let (ver_hint, version_hint, code_hint) = match path {
+            "/energy" | "/custom_energy" | "/get_byte" => {
+                let version_hint = if field("ver").is_some() {
+                    field("version")
+                } else {
+                    None
+                };
+                (None, version_hint, None)
+            }
+            "/register" | "/sign" | "/get_tlv553" => {
+                (field("ver"), field("version"), field("code"))
+            }
+            _ => (field("ver"), None, None),
+        };
+
+        let has_hints = platform_hint.is_some()
+            || qua_hint.is_some()
+            || ver_hint.is_some()
+            || version_hint.is_some()
+            || code_hint.is_some();
+
+        if has_hints {
+            let mut matches = self.backends.iter().filter(|backend| {
+                let meta = backend.meta();
+                let proto = &meta.protocol;
+                platform_hint.is_none_or(|p| meta.platform == p)
+                    && qua_hint.is_none_or(|q| proto.qua == q)
+                    && ver_hint.is_none_or(|v| proto.version == v || meta.display_version() == v)
+                    && version_hint
+                        .is_none_or(|v| proto.version == v || meta.display_version() == v)
+                    && code_hint.is_none_or(|c| proto.code == c)
+            });
+            let found = matches
+                .next()
+                .ok_or("No QQ instance matches the supplied protocol metadata.")?;
+            return if matches.next().is_some() {
+                Err(AMBIGUOUS)
+            } else {
+                Ok(found)
+            };
+        }
+
+        if let Some(uin) = field("uin").and_then(|value| value.parse().ok()) {
+            let mut owners = self
+                .backends
+                .iter()
+                .filter(|backend| backend.is_registered(uin));
+            if let Some(owner) = owners.next() {
+                return if owners.next().is_some() {
+                    Err(AMBIGUOUS)
+                } else {
+                    Ok(owner)
+                };
+            }
+        }
+
+        Ok(first)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    struct DummyBackend {
+        meta: BackendMeta,
+        uins: HashSet<i64>,
+    }
+
+    impl DummyBackend {
+        fn new(name: &str, platform: Platform, version: &str, code: &str, qua: &str) -> Arc<Self> {
+            Arc::new(Self {
+                meta: BackendMeta {
+                    name: name.into(),
+                    platform,
+                    mode: "local",
+                    engine: "dummy",
+                    source: "test".into(),
+                    protocol: ProtocolConfig {
+                        qua: qua.into(),
+                        version: version.into(),
+                        code: code.into(),
+                        package_name: "com.tencent.test".into(),
+                        fe_version: "test".into(),
+                        apk_signature_md5: String::new(),
+                        cmd_whitelist: Vec::new(),
+                    },
+                    capabilities: BackendCapabilities::pc_only(),
+                },
+                uins: HashSet::new(),
+            })
+        }
+    }
+
+    impl SignBackend for DummyBackend {
+        fn meta(&self) -> &BackendMeta {
+            &self.meta
+        }
+        fn stats(&self) -> BackendStats {
+            BackendStats::default()
+        }
+        fn inc_requests(&self) {}
+        fn is_registered(&self, uin: i64) -> bool {
+            self.uins.contains(&uin)
+        }
+        fn sign(&self, _req: &SignInput) -> std::result::Result<SignOutput, BackendError> {
+            Ok(SignOutput::default())
+        }
+    }
+
+    #[test]
+    fn registry_routes_multi_platform_and_multi_version_simultaneously() {
+        let mut reg = BackendRegistry::new();
+        reg.register(DummyBackend::new(
+            "android-9.3.90",
+            Platform::Android,
+            "9.3.90",
+            "17090",
+            "V1_AND_SQ_9.3.90_17090_YYB_D",
+        ))
+        .unwrap();
+        reg.register(DummyBackend::new(
+            "android-9.3.85",
+            Platform::Android,
+            "9.3.85",
+            "16920",
+            "V1_AND_SQ_9.3.85_16920_YYB_D",
+        ))
+        .unwrap();
+        reg.register(DummyBackend::new(
+            "iphone-9.3.95",
+            Platform::IPhone,
+            "9.3.95",
+            "616",
+            "V1_IPH_SQ_9.3.95_1_APP_A",
+        ))
+        .unwrap();
+        reg.register(DummyBackend::new(
+            "ipad-9.3.95",
+            Platform::IPad,
+            "9.3.95",
+            "616",
+            "V1_IPD_SQ_9.3.95_1_APP_A",
+        ))
+        .unwrap();
+        reg.register(DummyBackend::new(
+            "mac-52892",
+            Platform::Mac,
+            "7.0.1",
+            "52892",
+            "V1_MAC_NQ_7.0.1_52892_GW_B",
+        ))
+        .unwrap();
+        reg.register(DummyBackend::new(
+            "mac-55173",
+            Platform::Mac,
+            "7.0.5",
+            "55173",
+            "V1_MAC_NQ_7.0.5_55173_GW_B",
+        ))
+        .unwrap();
+
+        // Exact QUA lookup works across all 6 backends
+        assert_eq!(
+            reg.get_by_qua("V1_IPD_SQ_9.3.95_1_APP_A").unwrap().meta().name,
+            "ipad-9.3.95"
+        );
+        assert_eq!(
+            reg.get_by_qua("V1_MAC_NQ_7.0.5_55173_GW_B").unwrap().meta().name,
+            "mac-55173"
+        );
+
+        // Platform + version routing
+        let p_ipad = HashMap::from([("platform".into(), "ipad".into())]);
+        assert_eq!(
+            reg.select_for_request("/sign", &p_ipad).unwrap().meta().name,
+            "ipad-9.3.95"
+        );
+
+        let p_mac_ambiguous = HashMap::from([("platform".into(), "mac".into())]);
+        assert!(reg.select_for_request("/sign", &p_mac_ambiguous).is_err());
+
+        let p_mac_ver = HashMap::from([
+            ("platform".into(), "mac".into()),
+            ("ver".into(), "7.0.5".into()),
+        ]);
+        assert_eq!(
+            reg.select_for_request("/sign", &p_mac_ver).unwrap().meta().name,
+            "mac-55173"
+        );
+
+        let p_android_ver = HashMap::from([
+            ("platform".into(), "android".into()),
+            ("ver".into(), "9.3.85".into()),
+        ]);
+        assert_eq!(
+            reg.select_for_request("/sign", &p_android_ver).unwrap().meta().name,
+            "android-9.3.85"
+        );
+
+        // Yogurt Android `/energy` passes `ver` as SDK version ("6.0.0.2589") alongside
+        // `version` ("9.3.85") and `qua`; routing must match the QQ version, not SDK `ver`.
+        let p_yogurt_energy = HashMap::from([
+            ("ver".into(), "6.0.0.2589".into()),
+            ("version".into(), "9.3.85".into()),
+            ("qua".into(), "V1_AND_SQ_9.3.85_16920_YYB_D".into()),
+        ]);
+        assert_eq!(
+            reg.select_for_request("/energy", &p_yogurt_energy)
+                .unwrap()
+                .meta()
+                .name,
+            "android-9.3.85"
+        );
+
+        // Yogurt Android `/get_tlv553` routes by `version` / `qua`.
+        let p_yogurt_553 = HashMap::from([
+            ("version".into(), "9.3.90".into()),
+            ("qua".into(), "V1_AND_SQ_9.3.90_17090_YYB_D".into()),
+        ]);
+        assert_eq!(
+            reg.select_for_request("/get_tlv553", &p_yogurt_553)
+                .unwrap()
+                .meta()
+                .name,
+            "android-9.3.90"
+        );
+    }
+
+    #[test]
+    fn platform_parses_all_six_qua_formats() {
+        assert_eq!(
+            Platform::parse_qua("V1_AND_SQ_9.3.90_17090_YYB_D"),
+            Some((Platform::Android, "9.3.90_17090"))
+        );
+        assert_eq!(
+            Platform::parse_qua("V1_IPH_SQ_9.3.95_1_APP_A"),
+            Some((Platform::IPhone, "9.3.95_1"))
+        );
+        assert_eq!(
+            Platform::parse_qua("V1_IPD_SQ_9.3.95_1_APP_A"),
+            Some((Platform::IPad, "9.3.95_1"))
+        );
+        assert_eq!(
+            Platform::parse_qua("V1_LNX_NQ_3.2.33_52892_GW_B"),
+            Some((Platform::Linux, "3.2.33_52892"))
+        );
+        assert_eq!(
+            Platform::parse_qua("V1_WIN_NQ_9.9.35_52892_GW_B"),
+            Some((Platform::Windows, "9.9.35_52892"))
+        );
+        assert_eq!(
+            Platform::parse_qua("V1_MAC_NQ_7.0.1_52892_GW_B"),
+            Some((Platform::Mac, "7.0.1_52892"))
+        );
+    }
+}
