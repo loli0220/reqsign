@@ -461,7 +461,6 @@ pub fn channel_on_native_receive(
             &[j_cmd, j_data, 1, callback_id as u64],
         )?;
     }
-    vm.has_submit = true;
     Ok(())
 }
 

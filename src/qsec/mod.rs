@@ -164,7 +164,6 @@ impl Runtime {
 pub struct QSecVm {
     emu: Runtime,
     pub initialized: bool,
-    pub has_submit: bool,
     pub unique_instances: HashMap<String, u64>,
 }
 
@@ -207,7 +206,6 @@ impl QSecVm {
         Ok(Self {
             emu: Runtime::Emulated(emu),
             initialized: false,
-            has_submit: false,
             unique_instances: HashMap::new(),
         })
     }
@@ -217,7 +215,6 @@ impl QSecVm {
         Ok(Self {
             emu: Runtime::Native(NativeRuntime::load(loader, assets, env_data)?),
             initialized: false,
-            has_submit: false,
             unique_instances: HashMap::new(),
         })
     }

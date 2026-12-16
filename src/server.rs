@@ -437,6 +437,13 @@ fn req_param<'a>(params: &'a HashMap<String, String>, key: &str) -> Result<&'a s
         .ok_or_else(|| (-1, format!("lack of {}", key)))
 }
 
+fn request_qimei36(params: &HashMap<String, String>) -> &str {
+    params
+        .get("qimei36")
+        .or_else(|| params.get("q36"))
+        .map_or("", String::as_str)
+}
+
 fn route_request(req: &HttpRequest, instances: &[Instance]) -> (u16, Vec<u8>) {
     let method = req.method.as_str();
     let mut params = req.merged_params();
@@ -622,11 +629,7 @@ fn handle_register(params: &HashMap<String, String>, mgr: &SessionManager) -> (u
         Ok(v) => v.to_lowercase(),
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    let qimei36 = params
-        .get("qimei36")
-        .or_else(|| params.get("q36"))
-        .map(|s| s.to_lowercase())
-        .unwrap_or_default();
+    let qimei36 = request_qimei36(params).to_lowercase();
     let key = params.get("key").map(|s| s.as_str()).unwrap_or("");
     if !mgr.config.service.key.is_empty() && key != mgr.config.service.key {
         return map_session_err(SessionError::WrongKey);
@@ -689,10 +692,14 @@ fn handle_sign(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, 
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    // QQ 9.x clients can supply the payload as "buffer" or "src".
-    let buf_hex = match req_param(params, "buffer").or_else(|_| req_param(params, "src")) {
-        Ok(v) => v,
-        Err((c, m)) => return err_json(c, m, Value::Null),
+    // Prefer a nonempty buffer, then src. An explicit empty payload can be signed.
+    let buffer_param = params.get("buffer");
+    let Some(buf_hex) = buffer_param
+        .filter(|value| !value.is_empty())
+        .or_else(|| params.get("src"))
+        .or(buffer_param)
+    else {
+        return err_json(-1, "lack of src", Value::Null);
     };
     let buffer = match hex::decode(buf_hex) {
         Ok(b) => b,
@@ -703,11 +710,7 @@ fn handle_sign(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16, 
         .filter(|s| !s.is_empty())
         .cloned()
         .unwrap_or_else(|| mgr.config.qq.protocol.qua.clone());
-    let qimei36 = params
-        .get("qimei36")
-        .or_else(|| params.get("q36"))
-        .map(|s| s.as_str())
-        .unwrap_or("");
+    let qimei36 = request_qimei36(params);
     let android_id = params
         .get("android_id")
         .or_else(|| params.get("androidId"))
@@ -820,7 +823,7 @@ fn build_energy_salt(
             salt.extend_from_slice(&(encrypted.len() as u16).to_be_bytes());
             salt.extend_from_slice(&encrypted);
         }
-        _ => {}
+        _ => return Err((-3, format!("invalid energy mode: {mode}"))),
     }
     Ok(salt)
 }
@@ -842,7 +845,8 @@ fn handle_energy(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
 
-    let mut guard = match mgr.borrow_or_auto_register(uin, android_id, guid, "", None) {
+    let qimei36 = request_qimei36(params);
+    let mut guard = match mgr.borrow_or_auto_register(uin, android_id, guid, qimei36, None) {
         Ok(g) => g,
         Err(e) => return map_session_err(e),
     };
@@ -873,7 +877,8 @@ fn handle_custom_energy(params: &HashMap<String, String>, mgr: &SessionManager) 
     let android_id = params.get("android_id").map(|s| s.as_str()).unwrap_or("");
     let guid = params.get("guid").map(|s| s.as_str()).unwrap_or("");
 
-    let mut guard = match mgr.borrow_or_auto_register(uin, android_id, guid, "", None) {
+    let qimei36 = request_qimei36(params);
+    let mut guard = match mgr.borrow_or_auto_register(uin, android_id, guid, qimei36, None) {
         Ok(g) => g,
         Err(e) => return map_session_err(e),
     };
@@ -932,9 +937,9 @@ fn handle_submit(params: &HashMap<String, String>, mgr: &SessionManager) -> (u16
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    let buf_hex = match req_param(params, "buffer") {
-        Ok(v) => v,
-        Err((c, m)) => return err_json(c, m, Value::Null),
+    // An SSO reply can have a zero-byte body.
+    let Some(buf_hex) = params.get("buffer") else {
+        return err_json(-1, "lack of buffer", Value::Null);
     };
     let buffer = match hex::decode(buf_hex) {
         Ok(b) => b,
@@ -958,22 +963,12 @@ fn handle_request_token(params: &HashMap<String, String>, mgr: &SessionManager) 
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    let force = params.get("force").map(|s| s == "true").unwrap_or(false);
-
     let mut guard = match mgr.borrow(uin) {
         Ok(g) => g,
         Err(e) => return map_session_err(e),
     };
 
     let vm = guard.vm_mut();
-    if !vm.has_submit && !force {
-        return err_json(
-            -1,
-            "QSign not initialized, unable to request_token, please submit the initialization package first.",
-            Value::String(String::new()),
-        );
-    }
-
     match api::request_token(vm) {
         Ok(()) => {
             let packets = vm.drain_packets();

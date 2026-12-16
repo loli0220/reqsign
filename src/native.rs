@@ -456,7 +456,7 @@ impl NativeRuntime {
                 if tid == main_tid {
                     return;
                 }
-                // QQ 9.3.90 writes its L2 cache before publishing the device token in memory.
+                // These builds write the L2 cache before publishing the device token in memory.
                 // Let the account's background worker finish handling that task before signing.
                 match std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")) {
                     Ok(stat)
@@ -512,7 +512,7 @@ impl NativeRuntime {
                 anyhow::anyhow!("The native runtime can only load one FEKit instance per process")
             })?;
         unsafe { (linker.set_hook)(linker_hook) };
-        let wait_for_device_cache = assets.qq_version == "9.3.90";
+        let wait_for_device_cache = matches!(assets.qq_version.as_str(), "9.3.85" | "9.3.90");
 
         let base = ptr::addr_of!(reqsign_jni_stubs) as usize;
         let env_table = Box::leak(Box::new(std::array::from_fn::<_, ENV_SLOTS, _>(|slot| {
