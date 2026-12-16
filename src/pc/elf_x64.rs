@@ -53,22 +53,18 @@ pub struct LinuxSignTargets {
     pub reg_channel_va: Option<u64>,
 }
 
-#[allow(dead_code)]
 struct Elf64Load {
     vaddr: u64,
     offset: u64,
     filesz: u64,
-    memsz: u64,
     flags: u32,
 }
 
-#[allow(dead_code)]
 struct LinuxEmuCtx {
     uc: *const UcX86,
     heap: GuestHeap,
     stubs: StubTable,
     image_base: u64,
-    image_end: u64,
     wrapper_name_addr: u64,
     errno_addr: u64,
     ctype_b_addr: u64,
@@ -138,7 +134,6 @@ impl LinuxPcSigner {
                     vaddr: p_vaddr,
                     offset: p_offset,
                     filesz: p_filesz,
-                    memsz: p_memsz,
                     flags: p_flags,
                 });
             } else if p_type == PT_DYNAMIC {
@@ -407,7 +402,6 @@ impl LinuxPcSigner {
             heap: GuestHeap::new(HEAP_BASE, HEAP_SIZE as u64),
             stubs,
             image_base: IMAGE_BASE,
-            image_end: IMAGE_BASE + image_size as u64,
             wrapper_name_addr,
             errno_addr,
             ctype_b_addr: ctype_b_ptr_addr,

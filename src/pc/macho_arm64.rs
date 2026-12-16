@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use md5::{Digest, Md5};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, c_void};
@@ -684,7 +684,6 @@ pub struct MacPcSigner {
 
 unsafe impl Send for MacPcSigner {}
 
-#[allow(dead_code)]
 struct MachoSegment {
     name: String,
     vmaddr: u64,
@@ -4306,11 +4305,6 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
     out
-}
-
-#[allow(dead_code)]
-fn _unused_anyhow_marker() {
-    let _ = anyhow!("ok");
 }
 
 struct MappedSeg {

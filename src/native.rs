@@ -272,13 +272,19 @@ static GUARD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 // Android ARM64 Bionic `__sF` is `FILE __sF[3]` with `sizeof(sFILE) == 152`.
 const BIONIC_SF_STRIDE: usize = 152;
-#[repr(align(16))]
-struct BionicStdioArray(#[allow(dead_code)] [u8; BIONIC_SF_STRIDE * 3]);
+#[repr(C, align(16))]
+struct BionicStdioArray([u8; BIONIC_SF_STRIDE * 3]);
 static mut BIONIC_SF: BionicStdioArray = BionicStdioArray([0; BIONIC_SF_STRIDE * 3]);
 
 #[inline]
+fn bionic_stdio_address() -> usize {
+    // SAFETY: Forming this raw pointer does not read or borrow the storage.
+    unsafe { ptr::addr_of_mut!(BIONIC_SF.0) as usize }
+}
+
+#[inline]
 unsafe fn resolve_file(stream: *mut libc::FILE) -> *mut libc::FILE {
-    let base = ptr::addr_of!(BIONIC_SF) as usize;
+    let base = bionic_stdio_address();
     let addr = stream as usize;
     if addr == base {
         unsafe { stdin }
@@ -888,7 +894,7 @@ unsafe extern "C" fn bionic_unresolved_stub() -> u64 {
 fn resolve_bionic_shim(name: &str) -> Option<u64> {
     let ptr: usize = match name {
         "__errno" => libc::__errno_location as *const () as usize,
-        "__sF" => ptr::addr_of!(BIONIC_SF) as usize,
+        "__sF" => bionic_stdio_address(),
         "__android_log_print" => bionic_android_log_print as *const () as usize,
         "__android_log_vprint" => bionic_android_log_vprint as *const () as usize,
         "__android_log_write" => bionic_android_log_write as *const () as usize,

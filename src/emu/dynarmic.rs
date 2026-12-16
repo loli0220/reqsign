@@ -1,7 +1,3 @@
-#![allow(non_camel_case_types)]
-
-extern crate dynarmic_sys;
-
 use anyhow::{Result, anyhow, bail};
 use std::cell::Cell;
 use std::os::raw::{c_char, c_int, c_void};

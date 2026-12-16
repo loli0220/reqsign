@@ -2,25 +2,18 @@ use anyhow::{Result, anyhow, bail};
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
-use unicorn_engine::RegisterX86;
 use unicorn_engine::unicorn_const::{Arch, HookType, Mode, Prot, uc_error};
 
 pub type UcHandle = *mut c_void;
 pub type UcHook = usize;
 
-#[allow(dead_code)]
 pub const UC_PROT_READ: u32 = Prot::READ.0;
-#[allow(dead_code)]
 pub const UC_PROT_WRITE: u32 = Prot::WRITE.0;
-#[allow(dead_code)]
-pub const UC_PROT_EXEC: u32 = Prot::EXEC.0;
-#[allow(dead_code)]
 pub const UC_PROT_ALL: u32 = Prot::ALL.0;
 
 pub const UC_HOOK_INTR: c_int = HookType::INTR.0 as c_int;
 pub const UC_HOOK_MEM_INVALID: c_int = HookType::MEM_INVALID.0 as c_int;
 
-#[allow(dead_code)]
 pub mod reg {
     use std::os::raw::c_int;
     use unicorn_engine::RegisterX86;
@@ -35,17 +28,9 @@ pub mod reg {
     pub const RSP: c_int = RegisterX86::RSP as c_int;
     pub const R8: c_int = RegisterX86::R8 as c_int;
     pub const R9: c_int = RegisterX86::R9 as c_int;
-    pub const R10: c_int = RegisterX86::R10 as c_int;
-    pub const R11: c_int = RegisterX86::R11 as c_int;
-    pub const R12: c_int = RegisterX86::R12 as c_int;
-    pub const R13: c_int = RegisterX86::R13 as c_int;
-    pub const R14: c_int = RegisterX86::R14 as c_int;
-    pub const R15: c_int = RegisterX86::R15 as c_int;
     pub const RIP: c_int = RegisterX86::RIP as c_int;
-    pub const EFLAGS: c_int = RegisterX86::EFLAGS as c_int;
     pub const FS_BASE: c_int = RegisterX86::FS_BASE as c_int;
     pub const GS_BASE: c_int = RegisterX86::GS_BASE as c_int;
-    pub const XMM0: c_int = RegisterX86::XMM0 as c_int;
 }
 
 unsafe extern "C" {
@@ -205,11 +190,6 @@ impl UcX86 {
             hooks: Vec::new(),
             _mmaps: Vec::new(),
         })
-    }
-
-    #[allow(dead_code)]
-    pub fn raw(&self) -> UcHandle {
-        self.handle
     }
 
     pub fn mem_map(&self, addr: u64, size: usize, perms: u32) -> Result<()> {
@@ -513,13 +493,6 @@ impl StubTable {
 pub fn write_return_stub(uc: &UcX86, addr: u64) -> Result<()> {
     // nop; nop; nop; nop
     uc.mem_write(addr, &[0x90, 0x90, 0x90, 0x90])
-}
-
-#[allow(dead_code)]
-pub fn check_x86_alive() -> Result<()> {
-    let uc = UcX86::new()?;
-    let _ = uc.reg_read(RegisterX86::RIP as c_int)?;
-    Ok(())
 }
 
 /// Helper to read a little-endian u64 from a byte slice.
