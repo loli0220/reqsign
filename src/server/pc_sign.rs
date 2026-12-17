@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::backend::{BackendError, BackendRegistry, SignInput};
+use crate::config::{AccountDenial, AccountPolicy};
 use crate::crypto::hex;
 use crate::qsec::jni_impl::SsoPacket;
 
@@ -29,19 +29,19 @@ struct SignValue {
 /// Lagrange V2 (`/api/sign/sec-sign`, `/api/sign/backends`) HTTP adapter over `BackendRegistry`.
 pub(super) struct V2SignGateway {
     key: Option<String>,
-    blacklist: HashSet<i64>,
+    account_policy: AccountPolicy,
     registry: Arc<BackendRegistry>,
 }
 
 impl V2SignGateway {
     pub(super) fn new(
         registry: Arc<BackendRegistry>,
-        blacklist: HashSet<i64>,
+        account_policy: AccountPolicy,
         key: Option<String>,
     ) -> Self {
         Self {
             key: key.filter(|k| !k.is_empty()),
-            blacklist,
+            account_policy,
             registry,
         }
     }
@@ -113,8 +113,11 @@ impl V2SignGateway {
         if request.command.is_empty() || !is_hex(&request.body) || !is_hex(&request.guid) {
             return error(400, "Expected a command and hexadecimal body and guid");
         }
-        if self.blacklist.contains(&request.uin) {
-            return error(403, "Account is blocked");
+        if let Err(denial) = self.account_policy.check(request.uin) {
+            return match denial {
+                AccountDenial::Blacklisted => error(403, "Account is blocked"),
+                AccountDenial::NotWhitelisted => error(403, "Account is not in the whitelist"),
+            };
         }
         let Some(backend) = self.registry.get_by_qua(&request.qua) else {
             return error(404, "No signer configured for this QUA");
@@ -205,8 +208,11 @@ mod tests {
         .unwrap();
         let reg = Arc::new(reg);
 
-        let authed =
-            V2SignGateway::new(Arc::clone(&reg), HashSet::new(), Some("global-key".into()));
+        let authed = V2SignGateway::new(
+            Arc::clone(&reg),
+            AccountPolicy::default(),
+            Some("global-key".into()),
+        );
         assert!(authed.has_key());
         assert_eq!(authed.list_backends(None, None).0, 401);
         assert_eq!(authed.list_backends(Some("Bearer wrong"), None).0, 401);
@@ -227,8 +233,46 @@ mod tests {
         assert_eq!(authed.sign(Some("Bearer global-key"), None, b"{}").0, 400);
         assert_eq!(authed.sign(None, Some("global-key"), b"{}").0, 400);
 
-        let open = V2SignGateway::new(reg, HashSet::new(), None);
+        let open = V2SignGateway::new(reg, AccountPolicy::default(), None);
         assert!(!open.has_key());
         assert_eq!(open.list_backends(None, None).0, 200);
+    }
+
+    #[test]
+    fn v2_gateway_enforces_account_policy() {
+        let mut registry = BackendRegistry::new();
+        registry
+            .register(DummyBackend::new(
+                "linux-test",
+                Platform::Linux,
+                "3.2.33",
+                "52892",
+                "V1_LNX_NQ_3.2.33_52892_GW_B",
+            ))
+            .unwrap();
+        let policy = crate::config::ServiceConfig {
+            white_list: vec![10, 20],
+            black_list: vec![20],
+            ..crate::config::ServiceConfig::default()
+        }
+        .account_policy();
+        let gateway = V2SignGateway::new(Arc::new(registry), policy, None);
+        for (uin, status, message) in [
+            (10, 200, ""),
+            (20, 403, "Account is blocked"),
+            (30, 403, "Account is not in the whitelist"),
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "command": "test", "seq": 1, "uin": uin, "body": "00", "guid": "00",
+                "qua": "V1_LNX_NQ_3.2.33_52892_GW_B",
+            }))
+            .unwrap();
+            let (actual, reply) = gateway.sign(None, None, &body);
+            assert_eq!(actual, status);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&reply).unwrap()["message"],
+                message
+            );
+        }
     }
 }

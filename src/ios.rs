@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -11,7 +10,7 @@ use tempfile::TempDir;
 use zip::ZipArchive;
 
 use crate::backend::{AccountRuntimes, BackendError};
-use crate::config::{ProtocolConfig, ServiceConfig};
+use crate::config::{AccountPolicy, ProtocolConfig, ServiceConfig};
 use crate::pc::macho_arm64::{IosBundleInfo, IosDeviceFamily, IosSignOutput, IosSigner};
 use crate::qsec::jni_impl::{CallbackHandles, SsoPacket};
 
@@ -474,7 +473,7 @@ pub struct IosSessionManager {
     pub start_time: Instant,
     pub total_requests: AtomicU64,
     assets: IosAssets,
-    blacklist: HashSet<i64>,
+    account_policy: AccountPolicy,
     accounts: AccountRuntimes<IosAccount>,
     preloaded: Mutex<Option<IosSigner>>,
     callbacks: IosCallbacks,
@@ -512,7 +511,7 @@ impl IosSessionManager {
         };
 
         let signer = IosSigner::load(&assets.binary_path, device_family, bundle, service.debug)?;
-        let blacklist = service.blacklist_set();
+        let account_policy = service.account_policy();
         let accounts = AccountRuntimes::new(service.count, true);
 
         Ok(Arc::new(Self {
@@ -522,7 +521,7 @@ impl IosSessionManager {
             start_time: Instant::now(),
             total_requests: AtomicU64::new(0),
             assets,
-            blacklist,
+            account_policy,
             accounts,
             preloaded: Mutex::new(Some(signer)),
             callbacks: IosCallbacks::default(),
@@ -563,6 +562,7 @@ impl IosSessionManager {
     }
 
     pub fn close(&self, uin: i64) -> Result<bool, BackendError> {
+        self.account_policy.check(uin)?;
         match self.accounts.with(uin, false, |slot| {
             self.callbacks.clear_account(uin);
             Ok(slot.take().is_some())
@@ -596,9 +596,7 @@ impl IosSessionManager {
         reset: bool,
         operation: impl FnOnce(&mut IosAccount, bool) -> Result<R, BackendError>,
     ) -> Result<R, BackendError> {
-        if self.blacklist.contains(&uin) {
-            return Err(BackendError::Blacklisted);
-        }
+        self.account_policy.check(uin)?;
         self.accounts
             .with(uin, reset || self.service.auto_register, |slot| {
                 let previous = slot.as_ref().filter(|_| !reset);
@@ -690,6 +688,7 @@ impl IosSessionManager {
         id: i64,
     ) -> Result<Vec<SsoPacket>, BackendError> {
         let owner = self.callbacks.owner(id).ok_or_else(unknown_callback)?;
+        self.account_policy.check(owner)?;
         if uin.is_some_and(|uin| uin != owner) {
             return Err(unknown_callback());
         }
@@ -723,6 +722,7 @@ impl IosSessionManager {
         let Some(uin) = uin.or_else(|| self.accounts.only_account()) else {
             return Ok(self.protocol.cmd_whitelist.clone());
         };
+        self.account_policy.check(uin)?;
         self.accounts.with(uin, false, |slot| {
             slot.as_mut()
                 .ok_or(BackendError::NotRegistered)?

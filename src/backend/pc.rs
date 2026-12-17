@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, bail};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,7 +8,7 @@ use crate::backend::{
     AccountRuntimes, BackendCapabilities, BackendError, BackendMeta, BackendStats, Platform,
     SignBackend, SignInput, SignOutput,
 };
-use crate::config::{ProtocolConfig, ServiceConfig};
+use crate::config::{AccountPolicy, ProtocolConfig, ServiceConfig};
 use crate::pc::{LocalPcSigner, PcPlatform, PcSignOutput, detect_qua_near_wrapper};
 
 fn map_pc_platform(p: PcPlatform) -> Platform {
@@ -82,7 +81,7 @@ fn detect_pc_sub_id_near_wrapper(wrapper_path: &Path, platform: Platform) -> u32
 /// Standardized local desktop QQNT signing backend (Linux x86_64 ELF, Windows x86_64 PE, macOS ARM64 Mach-O).
 pub struct LocalPcBackend {
     meta: BackendMeta,
-    blacklist: HashSet<i64>,
+    account_policy: AccountPolicy,
     accounts: AccountRuntimes<PcAccount>,
     preloaded: Mutex<Option<LocalPcSigner>>,
     wrapper_path: PathBuf,
@@ -167,7 +166,7 @@ impl LocalPcBackend {
 
         Ok(Arc::new(Self {
             meta,
-            blacklist: service.blacklist_set(),
+            account_policy: service.account_policy(),
             accounts: AccountRuntimes::new(service.count, platform != Platform::Linux),
             preloaded: Mutex::new(Some(signer)),
             wrapper_path,
@@ -213,6 +212,7 @@ impl SignBackend for LocalPcBackend {
     }
 
     fn destroy(&self, uin: i64) -> Result<bool, BackendError> {
+        self.account_policy.check(uin)?;
         match self
             .accounts
             .with(uin, false, |account| Ok(account.take().is_some()))
@@ -223,9 +223,7 @@ impl SignBackend for LocalPcBackend {
     }
 
     fn sign(&self, req: &SignInput) -> std::result::Result<SignOutput, BackendError> {
-        if self.blacklist.contains(&req.uin) {
-            return Err(BackendError::Blacklisted);
-        }
+        self.account_policy.check(req.uin)?;
         let out: PcSignOutput = self.accounts.with(req.uin, true, |slot| {
             let qua = req
                 .qua

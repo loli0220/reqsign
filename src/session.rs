@@ -1,18 +1,18 @@
 use anyhow::{Result, bail};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::config::{EnvData, QSignConfig};
+use crate::config::{AccountDenial, AccountPolicy, EnvData, QSignConfig};
 use crate::qsec::{QSecVm, SharedVmAssets};
 
 #[derive(Debug)]
 pub enum SessionError {
     NotFound,
-    Blacklisted,
+    Denied(AccountDenial),
     MissingKey,
     ContextChanged,
     Timeout,
@@ -23,7 +23,7 @@ impl std::fmt::Display for SessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SessionError::NotFound => write!(f, "Uin is not registered."),
-            SessionError::Blacklisted => write!(f, "Blacklist uin."),
+            SessionError::Denied(reason) => write!(f, "{reason}"),
             SessionError::MissingKey => {
                 write!(f, "First use must be submitted with android_id and guid.")
             }
@@ -125,7 +125,7 @@ impl Drop for SessionGuard {
 pub struct SessionManager {
     pub config: QSignConfig,
     pub assets: Arc<SharedVmAssets>,
-    blacklist: HashSet<i64>,
+    account_policy: AccountPolicy,
     pools: Mutex<HashMap<i64, Arc<VmPool>>>,
     pub start_time: Instant,
     pub total_requests: AtomicU64,
@@ -141,11 +141,11 @@ impl SessionManager {
     }
 
     fn build(config: QSignConfig, assets: SharedVmAssets) -> Self {
-        let blacklist = config.service.blacklist_set();
+        let account_policy = config.service.account_policy();
         Self {
             config,
             assets: Arc::new(assets),
-            blacklist,
+            account_policy,
             pools: Mutex::new(HashMap::new()),
             start_time: Instant::now(),
             total_requests: AtomicU64::new(0),
@@ -189,11 +189,13 @@ impl SessionManager {
         self.register_env(env_data, true)
     }
 
+    pub(crate) fn check_account(&self, uin: i64) -> Result<(), SessionError> {
+        self.account_policy.check(uin).map_err(SessionError::Denied)
+    }
+
     fn register_env(&self, env_data: EnvData, replace: bool) -> Result<bool, SessionError> {
         let uin = env_data.uin;
-        if self.blacklist.contains(&uin) {
-            return Err(SessionError::Blacklisted);
-        }
+        self.check_account(uin)?;
         let mut pools = self.pools.lock().unwrap();
         if !replace && pools.contains_key(&uin) {
             return Ok(true);
@@ -208,17 +210,19 @@ impl SessionManager {
         }
     }
 
-    pub fn close(&self, uin: i64) -> bool {
+    pub fn close(&self, uin: i64) -> Result<bool, SessionError> {
+        self.check_account(uin)?;
         let removed = self.pools.lock().unwrap().remove(&uin);
         if let Some(pool) = removed {
             pool.retire();
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 
     pub fn borrow(&self, uin: i64) -> Result<SessionGuard, SessionError> {
+        self.check_account(uin)?;
         let pool = self
             .pools
             .lock()

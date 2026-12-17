@@ -244,6 +244,8 @@ pub struct ServiceConfig {
     pub auto_register: bool,
     #[serde(default, alias = "blackList")]
     pub black_list: Vec<i64>,
+    #[serde(default, alias = "whiteList")]
+    pub white_list: Vec<i64>,
     /// Maximum concurrent account sessions per desktop or iOS instance.
     #[serde(default = "default_count")]
     pub count: usize,
@@ -262,6 +264,7 @@ impl Default for ServiceConfig {
             key_env: None,
             auto_register: true,
             black_list: Vec::new(),
+            white_list: Vec::new(),
             count: default_count(),
             share_token: false,
             debug: false,
@@ -300,8 +303,44 @@ impl ServiceConfig {
         Ok(())
     }
 
-    pub fn blacklist_set(&self) -> HashSet<i64> {
-        self.black_list.iter().copied().collect()
+    pub(crate) fn account_policy(&self) -> AccountPolicy {
+        AccountPolicy {
+            blacklist: self.black_list.iter().copied().collect(),
+            whitelist: self.white_list.iter().copied().collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountDenial {
+    Blacklisted,
+    NotWhitelisted,
+}
+
+impl std::fmt::Display for AccountDenial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Blacklisted => f.write_str("Blacklist uin."),
+            Self::NotWhitelisted => f.write_str("Uin is not in the whitelist."),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AccountPolicy {
+    blacklist: HashSet<i64>,
+    whitelist: HashSet<i64>,
+}
+
+impl AccountPolicy {
+    pub(crate) fn check(&self, uin: i64) -> Result<(), AccountDenial> {
+        if self.blacklist.contains(&uin) {
+            return Err(AccountDenial::Blacklisted);
+        }
+        if !self.whitelist.is_empty() && !self.whitelist.contains(&uin) {
+            return Err(AccountDenial::NotWhitelisted);
+        }
+        Ok(())
     }
 }
 
@@ -591,6 +630,32 @@ impl EnvData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_lists_preserve_legacy_blacklist_and_apply_blacklist_first() {
+        let legacy: ServiceConfig = toml::from_str("blackList = [20]").unwrap();
+        assert!(legacy.account_policy().check(10).is_ok());
+        assert_eq!(
+            legacy.account_policy().check(20),
+            Err(AccountDenial::Blacklisted)
+        );
+
+        let configured: ServiceConfig =
+            toml::from_str("white_list = [10, 20, 20]\nblack_list = [20, 30]").unwrap();
+        let policy = configured.account_policy();
+        assert_eq!(policy.check(10), Ok(()));
+        assert_eq!(policy.check(20), Err(AccountDenial::Blacklisted));
+        assert_eq!(policy.check(30), Err(AccountDenial::Blacklisted));
+        assert_eq!(policy.check(40), Err(AccountDenial::NotWhitelisted));
+
+        let aliased: ServiceConfig = toml::from_str("whiteList = [10]").unwrap();
+        assert_eq!(aliased.account_policy().check(10), Ok(()));
+        assert_eq!(
+            aliased.account_policy().check(20),
+            Err(AccountDenial::NotWhitelisted)
+        );
+        assert_eq!(ServiceConfig::default().account_policy().check(20), Ok(()));
+    }
 
     #[test]
     fn resolve_key_handles_literal_cli_and_validation() {

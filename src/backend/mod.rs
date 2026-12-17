@@ -9,7 +9,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
-use crate::config::ProtocolConfig;
+use crate::config::{AccountDenial, ProtocolConfig};
 use crate::qsec::jni_impl::SsoPacket;
 
 /// Supported QQ protocol platforms across mobile and desktop.
@@ -248,6 +248,7 @@ pub struct RegisterInput {
 pub enum BackendError {
     BadRequest(String),
     Blacklisted,
+    NotWhitelisted,
     NotRegistered,
     MissingDeviceInfo,
     Unsupported(&'static str),
@@ -262,7 +263,7 @@ impl BackendError {
     pub fn v2_status(&self) -> u16 {
         match self {
             Self::BadRequest(_) | Self::MissingDeviceInfo => 400,
-            Self::Blacklisted => 403,
+            Self::Blacklisted | Self::NotWhitelisted => 403,
             Self::NotRegistered => 404,
             Self::Unsupported(_) => 400,
             Self::Busy | Self::AccountLimit => 503,
@@ -275,7 +276,10 @@ impl BackendError {
     pub fn qsign_code(&self) -> i32 {
         match self {
             Self::BadRequest(_) => -1,
-            Self::Blacklisted | Self::NotRegistered | Self::MissingDeviceInfo => 1,
+            Self::Blacklisted
+            | Self::NotWhitelisted
+            | Self::NotRegistered
+            | Self::MissingDeviceInfo => 1,
             Self::Unsupported(_) => -1,
             Self::Busy | Self::AccountLimit | Self::Timeout(_) => 1,
             Self::Internal(_) => -1,
@@ -287,7 +291,8 @@ impl fmt::Display for BackendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BadRequest(m) => write!(f, "{m}"),
-            Self::Blacklisted => write!(f, "Blacklist uin."),
+            Self::Blacklisted => write!(f, "{}", AccountDenial::Blacklisted),
+            Self::NotWhitelisted => write!(f, "{}", AccountDenial::NotWhitelisted),
             Self::NotRegistered => write!(f, "Uin is not registered."),
             Self::MissingDeviceInfo => {
                 write!(f, "First use must be submitted with android_id and guid.")
@@ -302,6 +307,15 @@ impl fmt::Display for BackendError {
 }
 
 impl std::error::Error for BackendError {}
+
+impl From<AccountDenial> for BackendError {
+    fn from(denial: AccountDenial) -> Self {
+        match denial {
+            AccountDenial::Blacklisted => Self::Blacklisted,
+            AccountDenial::NotWhitelisted => Self::NotWhitelisted,
+        }
+    }
+}
 
 /// Keep at most one request waiting on a slow serial signing runtime.
 pub(crate) struct SerialSigner<T> {

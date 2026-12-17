@@ -25,7 +25,7 @@ fn dynarmic_engine(manager: &SessionManager) -> &'static str {
 fn map_session_err(err: SessionError) -> BackendError {
     match err {
         SessionError::NotFound => BackendError::NotRegistered,
-        SessionError::Blacklisted => BackendError::Blacklisted,
+        SessionError::Denied(reason) => reason.into(),
         SessionError::MissingKey => BackendError::MissingDeviceInfo,
         SessionError::ContextChanged => BackendError::BadRequest(err.to_string()),
         SessionError::Timeout => BackendError::Timeout(err.to_string()),
@@ -124,6 +124,9 @@ impl SignBackend for AndroidBackend {
     }
 
     fn sign(&self, req: &SignInput) -> std::result::Result<SignOutput, BackendError> {
+        self.manager
+            .check_account(req.uin)
+            .map_err(map_session_err)?;
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
         if let Some(router) = &self.native {
             let mut params = HashMap::new();
@@ -233,7 +236,7 @@ impl SignBackend for AndroidBackend {
     }
 
     fn destroy(&self, uin: i64) -> std::result::Result<bool, BackendError> {
-        Ok(self.manager.close(uin))
+        self.manager.close(uin).map_err(map_session_err)
     }
 
     fn submit(
@@ -280,10 +283,11 @@ impl SignBackend for AndroidBackend {
     }
 
     fn cmd_whitelist(&self, uin: Option<i64>) -> std::result::Result<Vec<String>, BackendError> {
-        if let Some(uin) = uin
-            && let Ok(mut guard) = self.manager.borrow(uin)
-        {
-            return Ok(api::get_cmd_whitelist(guard.vm_mut()));
+        if let Some(uin) = uin {
+            self.manager.check_account(uin).map_err(map_session_err)?;
+            if let Ok(mut guard) = self.manager.borrow(uin) {
+                return Ok(api::get_cmd_whitelist(guard.vm_mut()));
+            }
         }
         Ok(self.manager.config.qq.protocol.cmd_whitelist.clone())
     }

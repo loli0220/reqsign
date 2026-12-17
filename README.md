@@ -126,6 +126,17 @@ Protect all signing endpoints using constant-time key verification (keys must be
 - **Client Credentials**: send `Authorization: Bearer <key>`, `X-API-Key: <key>`, or the `key` query/form/JSON parameter on QSign endpoints.
 - **Public Health Probes**: only `GET /health` and `GET /ping` bypass authentication; all other requests return HTTP `401` on missing or invalid credentials.
 
+## Account access lists
+
+Configure QQ account UINs at the top level of `config.toml`.
+
+```toml
+white_list = [123456789, 987654321]
+black_list = [987654321]
+```
+
+The example permits account `123456789`. An empty `white_list` allows all accounts outside `black_list`. A nonempty whitelist permits only the listed accounts, and the blacklist always takes precedence. Account restrictions are applied across all instances, QSign account operations, and Lagrange V2 signing. Denied requests return QSign application code `1` or HTTP `403` on Lagrange V2. API key authentication is applied independently. Configuration changes take effect on service restart.
+
 ## Common CLI Options
 
 - `--config PATH`: path to the service config file (default: `./config.toml`).

@@ -12,7 +12,7 @@ use subtle::ConstantTimeEq;
 
 use crate::backend::android::AndroidBackend;
 use crate::backend::{BackendError, BackendRegistry, RegisterInput, SignBackend, SignInput};
-use crate::config::{ProtocolConfig, ServerConfig, ServiceConfig};
+use crate::config::{AccountPolicy, ProtocolConfig, ServerConfig, ServiceConfig};
 use crate::crypto::{crypt, hex};
 use crate::qsec::jni_impl::SsoPacket;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -109,8 +109,9 @@ pub(crate) fn run_server(
     if registry.is_empty() {
         bail!("No QQ signing backends configured");
     }
+    let account_policy = config.account_policy();
     let gateway =
-        pc_sign::V2SignGateway::new(Arc::clone(&registry), config.blacklist_set(), v2_key);
+        pc_sign::V2SignGateway::new(Arc::clone(&registry), account_policy.clone(), v2_key);
     let auth_mode = if !config.key.is_empty() {
         "enabled"
     } else if gateway.has_key() {
@@ -130,7 +131,7 @@ pub(crate) fn run_server(
             let api_key = request.headers.get("x-api-key").map(String::as_str);
             return gateway.list_backends(auth, api_key);
         }
-        route_request(request, &registry, &server_key)
+        route_request(request, &registry, &server_key, &account_policy)
     })
 }
 
@@ -735,6 +736,7 @@ fn route_request(
     req: &HttpRequest,
     registry: &BackendRegistry,
     server_key: &str,
+    account_policy: &AccountPolicy,
 ) -> (u16, Vec<u8>) {
     let method = req.method.as_str();
     let mut params = req.merged_params();
@@ -758,6 +760,34 @@ fn route_request(
         && !is_request_authorized(req, &params, server_key)
     {
         return unauthorized_api_json();
+    }
+
+    if matches!(
+        path,
+        "/register"
+            | "/destroy"
+            | "/sign"
+            | "/energy"
+            | "/custom_energy"
+            | "/get_byte"
+            | "/submit"
+            | "/request_token"
+            | "/friend_sign"
+            | "/group_sign"
+            | "/cmd_whitelist"
+            | "/est"
+            | "/lite_sign"
+            | "/attach"
+            | "/get_tlv553"
+            | "/profile"
+    ) && let Some(uin) = params.get("uin")
+    {
+        let Ok(uin) = uin.parse() else {
+            return err_json(-1, "invalid uin", Value::Null);
+        };
+        if let Err(denial) = account_policy.check(uin) {
+            return map_backend_err(denial.into());
+        }
     }
 
     if let Some(name) = prefix.or(selector.as_deref()) {
@@ -1823,7 +1853,7 @@ mod tests {
 
         for path in ["/health", "/ping"] {
             let req = make_req("GET", path, &[], b"");
-            let (status, _) = route_request(&req, &reg, secret);
+            let (status, _) = route_request(&req, &reg, secret, &AccountPolicy::default());
             assert_eq!(status, 200, "GET {path} should bypass auth");
         }
 
@@ -1838,7 +1868,7 @@ mod tests {
             ("POST", "/destroy"),
         ] {
             let req = make_req(method, target, &[], b"");
-            let (status, body) = route_request(&req, &reg, secret);
+            let (status, body) = route_request(&req, &reg, secret, &AccountPolicy::default());
             assert_eq!(status, 401, "{method} {target} should require auth");
             let parsed: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(parsed["code"], 401);
@@ -1854,10 +1884,93 @@ mod tests {
             make_req("GET", "/instances", &[("X-API-Key", "top-secret")], b""),
             make_req("GET", "/instances?key=top-secret", &[], b""),
         ] {
-            let (status, body) = route_request(&req, &reg, secret);
+            let (status, body) = route_request(&req, &reg, secret, &AccountPolicy::default());
             assert_eq!(status, 200);
             let parsed: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(parsed["code"], 0);
+        }
+    }
+
+    #[test]
+    fn account_policy_applies_to_direct_named_and_selected_qsign_routes() {
+        let mut registry = BackendRegistry::new();
+        registry
+            .register(crate::backend::tests::DummyBackend::new(
+                "linux-test",
+                crate::backend::Platform::Linux,
+                "3.2.33",
+                "52892",
+                "V1_LNX_NQ_3.2.33_52892_GW_B",
+            ))
+            .unwrap();
+        let policy = ServiceConfig {
+            white_list: vec![10, 20],
+            black_list: vec![20],
+            ..ServiceConfig::default()
+        }
+        .account_policy();
+
+        for endpoint in [
+            "/register",
+            "/destroy",
+            "/sign",
+            "/energy",
+            "/custom_energy",
+            "/get_byte",
+            "/submit",
+            "/request_token",
+            "/friend_sign",
+            "/group_sign",
+            "/cmd_whitelist",
+            "/est",
+            "/lite_sign",
+            "/attach",
+            "/get_tlv553",
+            "/profile",
+        ] {
+            for (uin, message) in [(20, "Blacklist uin."), (30, "Uin is not in the whitelist.")] {
+                for path in [
+                    format!("{endpoint}?uin={uin}"),
+                    format!("/instances/linux-test{endpoint}?uin={uin}"),
+                    format!("{endpoint}?uin={uin}&instance=linux-test"),
+                ] {
+                    let req = make_req("GET", &path, &[], b"");
+                    let (status, body) = route_request(&req, &registry, "", &policy);
+                    let reply: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(status, 200, "{path}");
+                    assert_eq!(reply["code"], 1, "{path}");
+                    assert_eq!(reply["msg"], message, "{path}");
+                }
+            }
+        }
+        let json_headers = [("Content-Type", "application/json")];
+        let allowed = make_req(
+            "POST",
+            "/sign?uin=20",
+            &json_headers,
+            br#"{"uin":10,"cmd":"test","seq":1,"buffer":"00"}"#,
+        );
+        let (status, body) = route_request(&allowed, &registry, "", &policy);
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["code"], 0);
+
+        let denied = make_req(
+            "POST",
+            "/sign?uin=10",
+            &json_headers,
+            br#"{"uin":20,"cmd":"test","seq":1,"buffer":"00"}"#,
+        );
+        let (_, body) = route_request(&denied, &registry, "", &policy);
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["code"], 1);
+        assert_eq!(reply["msg"], "Blacklist uin.");
+        assert_eq!(route_request(&denied, &registry, "secret", &policy).0, 401);
+
+        for path in ["/health", "/ping", "/instances"] {
+            let (status, body) =
+                route_request(&make_req("GET", path, &[], b""), &registry, "", &policy);
+            assert_eq!(status, 200);
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["code"], 0);
         }
     }
 
@@ -1966,7 +2079,7 @@ mod tests {
             &[],
             b"",
         );
-        let (st, body) = route_request(&req, &reg, "");
+        let (st, body) = route_request(&req, &reg, "", &AccountPolicy::default());
         assert_eq!(st, 200);
         let parsed: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["code"], 0);
@@ -2002,7 +2115,7 @@ mod tests {
             &[],
             b"",
         );
-        let (st, body) = route_request(&req_pad, &reg, "");
+        let (st, body) = route_request(&req_pad, &reg, "", &AccountPolicy::default());
         assert_eq!(st, 200);
         let parsed: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["data"]["device"]["os"], "ANDROID");
@@ -2015,7 +2128,7 @@ mod tests {
             &[("Content-Type", "application/json")],
             br#"{"platform":"mac","version":"55173"}"#,
         );
-        let (st, body) = route_request(&req_mac, &reg, "");
+        let (st, body) = route_request(&req_mac, &reg, "", &AccountPolicy::default());
         assert_eq!(st, 200);
         let parsed: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["data"]["device"]["os"], "Mac");
@@ -2027,7 +2140,7 @@ mod tests {
 
         // 4) Non-matching platform returns error cleanly
         let req_miss = make_req("GET", "/profile?platform=windows&version=9.9.35", &[], b"");
-        let (_, body) = route_request(&req_miss, &reg, "");
+        let (_, body) = route_request(&req_miss, &reg, "", &AccountPolicy::default());
         let parsed: Value = serde_json::from_slice(&body).unwrap();
         assert_ne!(parsed["code"], 0);
     }

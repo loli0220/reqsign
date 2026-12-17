@@ -3,6 +3,8 @@
 key = ""
 # key_env = "REQSIGN_KEY"
 auto_register = true
+# Account UINs. An empty white_list permits all accounts except those in black_list.
+white_list = []
 black_list = []
 # Maximum retained account sessions per desktop or iOS instance.
 count = 4

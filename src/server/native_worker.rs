@@ -204,6 +204,9 @@ impl Router {
         let Some(uin) = params.get("uin").and_then(|value| value.parse().ok()) else {
             return route_params(method, path, &params, mgr);
         };
+        if let Err(error) = mgr.check_account(uin) {
+            return err_json(1, error.to_string(), Value::Null);
+        }
         let account = {
             let mut accounts = self.accounts.lock().unwrap();
             if may_create {
