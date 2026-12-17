@@ -24,7 +24,6 @@ impl IosBackend {
         let meta = BackendMeta {
             name,
             platform,
-            mode: "local",
             engine: manager.engine(),
             source,
             protocol: manager.protocol.clone(),

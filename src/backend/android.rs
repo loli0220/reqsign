@@ -47,7 +47,6 @@ impl AndroidBackend {
         let meta = BackendMeta {
             name,
             platform: Platform::Android,
-            mode: "local",
             engine,
             source,
             protocol: manager.config.qq.protocol.clone(),
@@ -67,7 +66,6 @@ impl AndroidBackend {
         let meta = BackendMeta {
             name,
             platform: Platform::Android,
-            mode: "native",
             engine: native_worker::ENGINE,
             source,
             protocol: manager.config.qq.protocol.clone(),

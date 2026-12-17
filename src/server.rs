@@ -783,7 +783,6 @@ fn route_request(
                     "name": meta.name,
                     "path": format!("/instances/{}/", meta.name),
                     "platform": meta.platform.as_str(),
-                    "mode": meta.mode,
                     "engine": meta.engine,
                     "capabilities": meta.capabilities,
                     "protocol": meta.protocol,
@@ -1585,7 +1584,6 @@ fn handle_profile(params: &HashMap<String, String>, backend: &dyn SignBackend) -
                 "name": meta.name,
                 "path": format!("/instances/{}/", meta.name),
                 "platform": meta.platform.as_str(),
-                "mode": meta.mode,
                 "engine": meta.engine,
                 "capabilities": meta.capabilities,
             },
@@ -1914,7 +1912,6 @@ mod tests {
             meta: BackendMeta {
                 name: "android-9.5.0".into(),
                 platform: Platform::Android,
-                mode: "native",
                 engine: "reqsign-rust-native-arm64",
                 source: "QQ-9.5.0.apk".into(),
                 protocol: ProtocolConfig {
@@ -1941,7 +1938,6 @@ mod tests {
             meta: BackendMeta {
                 name: "mac-55173".into(),
                 platform: Platform::Mac,
-                mode: "local",
                 engine: "reqsign-rust-pc-mac-arm64",
                 source: "wrapper.node".into(),
                 protocol: ProtocolConfig {

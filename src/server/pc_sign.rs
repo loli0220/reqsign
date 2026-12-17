@@ -76,7 +76,6 @@ impl V2SignGateway {
                     "qua": meta.protocol.qua,
                     "platform": meta.platform.as_str(),
                     "version": meta.display_version(),
-                    "mode": meta.mode,
                     "engine": meta.engine,
                     "source": meta.source,
                     "capabilities": meta.capabilities,

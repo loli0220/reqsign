@@ -181,7 +181,6 @@ impl BackendCapabilities {
 pub struct BackendMeta {
     pub name: String,
     pub platform: Platform,
-    pub mode: &'static str,
     pub engine: &'static str,
     pub source: String,
     pub protocol: ProtocolConfig,
@@ -998,7 +997,6 @@ pub(crate) mod tests {
                 meta: BackendMeta {
                     name: name.into(),
                     platform,
-                    mode: "local",
                     engine: "dummy",
                     source: "test".into(),
                     protocol: ProtocolConfig {

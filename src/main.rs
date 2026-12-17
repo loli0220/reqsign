@@ -542,10 +542,9 @@ fn load_cached_ios_assets(
 fn print_registered_backend(backend: &dyn SignBackend) {
     let meta = backend.meta();
     println!(
-        "Backend [{}]: platform={} mode={} engine={} version={} qua={} source={}",
+        "Backend [{}]: platform={} engine={} version={} qua={} source={}",
         meta.name,
         meta.platform.as_str(),
-        meta.mode,
         meta.engine,
         meta.display_version(),
         meta.protocol.qua,

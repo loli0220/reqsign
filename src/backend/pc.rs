@@ -159,7 +159,6 @@ impl LocalPcBackend {
         let meta = BackendMeta {
             name: instance_name,
             platform,
-            mode: "local",
             engine: pc_engine(platform),
             source: source_path.display().to_string(),
             protocol,
