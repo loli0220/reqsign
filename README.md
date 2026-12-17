@@ -136,6 +136,17 @@ Protect all signing endpoints using constant-time key verification (keys must be
 
 ## HTTP API Reference
 
+Idle HTTP keep-alive connections release their request worker. Desktop and iOS runtimes are scoped to an instance and UIN. Each account executes requests serially, while different accounts can execute concurrently. Windows, macOS, and iOS can queue one additional request per account. The `count` setting (default 4) bounds retained account runtimes per desktop or iOS instance. Use `/instances/<name>/destroy` to release a finished account. Requests beyond capacity return HTTP 503 on Lagrange V2 or JSON `code = 1` on QSign. Android and Watch sessions each retain a dedicated VM or native worker.
+
+### Session and callback continuity
+
+- Initialization, signing, token refresh, and callback submission can access mutable SDK state and must use the same account runtime. A successful `/register` replaces that account's session on the mobile backends. Legacy `share_token` configurations also use isolated account sessions, with session recreation controlled by registration and destruction.
+- Desktop SDK storage callbacks and iOS persistence delegates keep values in runtime-owned memory. These values are retained across requests within an active session and discarded when the session is destroyed or the service restarts.
+- Retain the instance selector and UIN for each account. Consistent GUID and protocol metadata keep the same desktop or iOS runtime. A changed device identity starts a fresh session. Android device identity changes require explicit registration. A later QIMEI value can be applied within the active mobile session.
+- Mobile `/sign` and `/request_token` may return callback packets. Keep the returned command and callback ID together on `/submit`. A successful submission can return further packets. Nonnegative IDs identify pending callbacks for the originating session. Session replacement, destruction, or a consumed callback invalidates its ID. Negative IDs represent packets without a callback submission.
+- icqq can queue callbacks while logging in and handle them asynchronously when the account is online. Handling a callback can itself involve a signing request. The server therefore serializes individual operations within an account, retaining outstanding callbacks across subsequent signatures.
+- Callbacks accumulated during initialization or operations that return only bytes remain pending in the account runtime until a callback-bearing response is produced. Lagrange V2 includes a `value.requestCallback` array when callbacks are present. Client-side callback handling is required for these responses.
+
 | Endpoint | Methods | Description |
 |---|---|---|
 | `/` | `GET` | Server info, protocol metadata, active sessions, and memory usage |

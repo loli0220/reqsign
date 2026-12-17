@@ -1232,7 +1232,10 @@ fn handle_get_byte(params: &HashMap<String, String>, backend: &dyn SignBackend) 
 }
 
 fn handle_submit(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (u16, Vec<u8>) {
-    let uin = params.get("uin").and_then(|s| s.parse::<i64>().ok());
+    let uin = match params.get("uin").map(|s| s.parse::<i64>()).transpose() {
+        Ok(uin) => uin,
+        Err(_) => return err_json(-1, "invalid uin", Value::Null),
+    };
     let cmd = match req_param(params, "cmd") {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),

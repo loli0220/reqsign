@@ -66,13 +66,6 @@ pub fn fekit_init(vm: &mut QSecVm, uin: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn fekit_change_uin(vm: &mut QSecVm, uin: &str) -> Result<()> {
-    vm.emu.ctx_mut().bridge.uin = uin.to_string();
-    dtn_init_uin(vm, uin)?;
-    dispatch_event(vm, "Kicked", uin)?;
-    Ok(())
-}
-
 pub fn init_safe_mode(vm: &mut QSecVm, safe: bool) -> Result<()> {
     let this = vm.unique_instance("com/tencent/mobileqq/sign/QQSecuritySign");
     let _ = call_native(

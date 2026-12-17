@@ -27,6 +27,7 @@ fn map_session_err(err: SessionError) -> BackendError {
         SessionError::NotFound => BackendError::NotRegistered,
         SessionError::Blacklisted => BackendError::Blacklisted,
         SessionError::MissingKey => BackendError::MissingDeviceInfo,
+        SessionError::ContextChanged => BackendError::BadRequest(err.to_string()),
         SessionError::Timeout => BackendError::Timeout(err.to_string()),
         SessionError::Internal(e) => BackendError::Internal(e.to_string()),
     }
@@ -125,13 +126,6 @@ impl SignBackend for AndroidBackend {
     }
 
     fn sign(&self, req: &SignInput) -> std::result::Result<SignOutput, BackendError> {
-        let qua = req
-            .qua
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.manager.config.qq.protocol.qua)
-            .to_string();
-
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
         if let Some(router) = &self.native {
             let mut params = HashMap::new();
@@ -139,7 +133,9 @@ impl SignBackend for AndroidBackend {
             params.insert("cmd".into(), req.cmd.clone());
             params.insert("seq".into(), req.seq.to_string());
             params.insert("buffer".into(), hex::encode_lower(&req.body));
-            params.insert("qua".into(), qua);
+            if let Some(qua) = &req.qua {
+                params.insert("qua".into(), qua.clone());
+            }
             if !req.guid.is_empty() {
                 params.insert("guid".into(), req.guid.clone());
             }
@@ -164,6 +160,9 @@ impl SignBackend for AndroidBackend {
                     .to_string();
                 if msg.contains("Blacklist") {
                     return Err(BackendError::Blacklisted);
+                }
+                if msg == SessionError::ContextChanged.to_string() {
+                    return Err(BackendError::BadRequest(msg));
                 }
                 return Err(BackendError::Internal(msg));
             }
@@ -198,11 +197,12 @@ impl SignBackend for AndroidBackend {
                 android_id,
                 &req.guid,
                 &req.qimei36,
-                Some(qua.clone()),
+                req.qua.clone(),
             )
             .map_err(map_session_err)?;
         let vm = guard.vm_mut();
         vm.set_qimei36(&req.qimei36);
+        let qua = vm.env_data().qua;
         let uin_str = req.uin.to_string();
         let res = api::get_sign(vm, &qua, &req.cmd, &req.body, req.seq, &uin_str)
             .map_err(|e| BackendError::Internal(format!("sign failed: {e}")))?;
@@ -244,12 +244,20 @@ impl SignBackend for AndroidBackend {
         cmd: &str,
         body: &[u8],
         callback_id: i64,
-        _android_id: &str,
-        _guid: &str,
+        android_id: &str,
+        guid: &str,
     ) -> std::result::Result<Vec<SsoPacket>, BackendError> {
         let uin = uin.ok_or_else(|| BackendError::BadRequest("lack of uin".into()))?;
         let mut guard = self.manager.borrow(uin).map_err(map_session_err)?;
+        guard
+            .check_context(android_id, guid, None)
+            .map_err(map_session_err)?;
         let vm = guard.vm_mut();
+        let callback_id = vm.take_callback(callback_id, cmd).ok_or_else(|| {
+            BackendError::BadRequest(
+                "No pending Android callback for this account and instance.".into(),
+            )
+        })?;
         api::channel_on_native_receive(vm, cmd, body, callback_id)
             .map_err(|e| BackendError::Internal(format!("submit failed: {e}")))?;
         Ok(vm.drain_packets())
@@ -258,12 +266,16 @@ impl SignBackend for AndroidBackend {
     fn request_token(
         &self,
         uin: i64,
-        _android_id: &str,
-        _guid: &str,
-        _qimei36: &str,
+        android_id: &str,
+        guid: &str,
+        qimei36: &str,
     ) -> std::result::Result<Vec<SsoPacket>, BackendError> {
         let mut guard = self.manager.borrow(uin).map_err(map_session_err)?;
+        guard
+            .check_context(android_id, guid, None)
+            .map_err(map_session_err)?;
         let vm = guard.vm_mut();
+        vm.set_qimei36(qimei36);
         api::request_token(vm)
             .map_err(|e| BackendError::Internal(format!("request_token failed: {e}")))?;
         Ok(vm.drain_packets())
@@ -377,12 +389,13 @@ impl SignBackend for AndroidBackend {
         uin: i64,
         android_id: &str,
         guid: &str,
-        _qimei36: &str,
+        qimei36: &str,
     ) -> std::result::Result<Vec<u8>, BackendError> {
         let mut guard = self
             .manager
-            .borrow_or_auto_register(uin, android_id, guid, "", None)
+            .borrow_or_auto_register(uin, android_id, guid, qimei36, None)
             .map_err(map_session_err)?;
+        guard.vm_mut().set_qimei36(qimei36);
         api::qsec_get_est(guard.vm_mut())
             .map_err(|e| BackendError::Internal(format!("est failed: {e}")))
     }
@@ -394,12 +407,13 @@ impl SignBackend for AndroidBackend {
         body: &[u8],
         android_id: &str,
         guid: &str,
-        _qimei36: &str,
+        qimei36: &str,
     ) -> std::result::Result<Vec<u8>, BackendError> {
         let mut guard = self
             .manager
-            .borrow_or_auto_register(uin, android_id, guid, "", None)
+            .borrow_or_auto_register(uin, android_id, guid, qimei36, None)
             .map_err(map_session_err)?;
+        guard.vm_mut().set_qimei36(qimei36);
         api::qsec_get_lite_sign(guard.vm_mut(), cmd, body)
             .map_err(|e| BackendError::Internal(format!("lite_sign failed: {e}")))
     }

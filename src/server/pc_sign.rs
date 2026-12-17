@@ -3,8 +3,9 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::backend::{BackendRegistry, SignInput};
+use crate::backend::{BackendError, BackendRegistry, SignInput};
 use crate::crypto::hex;
+use crate::qsec::jni_impl::SsoPacket;
 
 #[derive(Deserialize)]
 struct SignRequest {
@@ -21,6 +22,8 @@ struct SignValue {
     sec_sign: String,
     sec_token: String,
     sec_extra: String,
+    #[serde(rename = "requestCallback", skip_serializing_if = "Vec::is_empty")]
+    request_callback: Vec<SsoPacket>,
 }
 
 /// Lagrange V2 (`/api/sign/sec-sign`, `/api/sign/backends`) HTTP adapter over `BackendRegistry`.
@@ -140,6 +143,7 @@ impl V2SignGateway {
                     sec_sign: hex::encode_lower(&out.sign),
                     sec_token: hex::encode_lower(&out.token),
                     sec_extra: hex::encode_lower(&out.extra),
+                    request_callback: out.callbacks,
                 };
                 (
                     200,
@@ -157,7 +161,8 @@ impl V2SignGateway {
             }
             Err(err) => {
                 let status = err.v2_status();
-                if status >= 500 {
+                if status >= 500 && !matches!(err, BackendError::Busy | BackendError::AccountLimit)
+                {
                     eprintln!("[v2_sign] sign failed for {}: {err}", request.qua);
                 }
                 error(status, &err.to_string())

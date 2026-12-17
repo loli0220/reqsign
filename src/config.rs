@@ -232,10 +232,6 @@ fn default_count() -> usize {
     4
 }
 
-fn default_reload_interval() -> u64 {
-    40
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceConfig {
     #[serde(default)]
@@ -248,13 +244,12 @@ pub struct ServiceConfig {
     pub auto_register: bool,
     #[serde(default, alias = "blackList")]
     pub black_list: Vec<i64>,
+    /// Maximum concurrent account sessions per desktop or iOS instance.
     #[serde(default = "default_count")]
     pub count: usize,
+    /// Accepted for compatibility with older config files.
     #[serde(default, alias = "shareToken")]
     pub share_token: bool,
-    /// Periodic pool reload interval in minutes (0 = disabled)
-    #[serde(default = "default_reload_interval", alias = "reloadInterval")]
-    pub reload_interval: u64,
     #[serde(default)]
     pub debug: bool,
 }
@@ -269,7 +264,6 @@ impl Default for ServiceConfig {
             black_list: Vec::new(),
             count: default_count(),
             share_token: false,
-            reload_interval: default_reload_interval(),
             debug: false,
         }
     }

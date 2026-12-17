@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +14,7 @@ pub enum SessionError {
     NotFound,
     Blacklisted,
     MissingKey,
+    ContextChanged,
     Timeout,
     Internal(anyhow::Error),
 }
@@ -26,6 +27,10 @@ impl std::fmt::Display for SessionError {
             SessionError::MissingKey => {
                 write!(f, "First use must be submitted with android_id and guid.")
             }
+            SessionError::ContextChanged => write!(
+                f,
+                "Account device context changed. Register the account again."
+            ),
             SessionError::Timeout => write!(f, "Timed out waiting for an available VM worker."),
             SessionError::Internal(e) => write!(f, "{}", e),
         }
@@ -39,89 +44,89 @@ impl From<anyhow::Error> for SessionError {
 }
 
 struct PoolInner {
-    idle: VecDeque<QSecVm>,
-    created: usize,
-    max_size: usize,
-    generation: u64,
+    idle: Option<QSecVm>,
+    created: bool,
     retired: bool,
-    seed_env: EnvData,
 }
 
 struct VmPool {
+    env: EnvData,
     inner: Mutex<PoolInner>,
     cond: Condvar,
 }
 
 impl VmPool {
-    fn new(seed_env: EnvData, max_size: usize) -> Self {
+    fn new(env: EnvData) -> Self {
         Self {
+            env,
             inner: Mutex::new(PoolInner {
-                idle: VecDeque::with_capacity(max_size),
-                created: 0,
-                max_size: max_size.max(1),
-                generation: 0,
+                idle: None,
+                created: false,
                 retired: false,
-                seed_env,
             }),
             cond: Condvar::new(),
         }
     }
 
-    fn clear_idle(&self, retire: bool) {
-        let mut g = self.inner.lock().unwrap();
-        let idle = std::mem::take(&mut g.idle);
-        g.created = g.created.saturating_sub(idle.len());
-        g.generation += 1;
-        g.retired |= retire;
+    fn retire(&self) {
+        let mut state = self.inner.lock().unwrap();
+        state.retired = true;
+        let idle = state.idle.take();
         self.cond.notify_all();
-        drop(g);
+        drop(state);
         drop(idle);
     }
 
     fn active_count(&self) -> usize {
-        self.inner.lock().unwrap().created
+        usize::from(self.inner.lock().unwrap().created)
     }
 }
 
 pub struct SessionGuard {
     pool: Arc<VmPool>,
     vm: Option<QSecVm>,
-    generation: u64,
 }
 
 impl SessionGuard {
     pub fn vm_mut(&mut self) -> &mut QSecVm {
         self.vm.as_mut().expect("SessionGuard already released")
     }
+
+    pub(crate) fn check_context(
+        &self,
+        android_id: &str,
+        guid: &str,
+        qua: Option<&str>,
+    ) -> Result<(), SessionError> {
+        let env = &self.pool.env;
+        // Some older signing clients use the GUID as a fallback Android ID.
+        if (!android_id.is_empty()
+            && !android_id.eq_ignore_ascii_case(guid)
+            && !android_id.eq_ignore_ascii_case(&env.android_id))
+            || (!guid.is_empty() && !guid.eq_ignore_ascii_case(&env.guid))
+            || qua.is_some_and(|qua| !qua.is_empty() && qua != env.qua)
+        {
+            return Err(SessionError::ContextChanged);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        if let Some(vm) = self.vm.take() {
-            let mut g = self.pool.inner.lock().unwrap();
-            if g.generation == self.generation {
-                g.idle.push_back(vm);
-            } else {
-                // Stale generation from reload; drop this VM and free the slot
-                g.created = g.created.saturating_sub(1);
-                drop(vm);
-            }
+        let mut state = self.pool.inner.lock().unwrap();
+        if !state.retired {
+            state.idle = self.vm.take();
             self.pool.cond.notify_one();
         }
     }
-}
-
-#[derive(Default)]
-struct SessionRegistry {
-    env_by_uin: HashMap<i64, EnvData>,
-    pools: HashMap<i64, Arc<VmPool>>,
 }
 
 pub struct SessionManager {
     pub config: QSignConfig,
     pub assets: Arc<SharedVmAssets>,
     blacklist: HashSet<i64>,
-    registry: Mutex<SessionRegistry>,
+    pools: Mutex<HashMap<i64, Arc<VmPool>>>,
     pub start_time: Instant,
     pub total_requests: AtomicU64,
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -132,9 +137,7 @@ pub struct SessionManager {
 
 impl SessionManager {
     pub fn new(config: QSignConfig, assets: SharedVmAssets) -> Arc<Self> {
-        let mgr = Arc::new(Self::build(config, assets));
-        mgr.start_periodic_reload();
-        mgr
+        Arc::new(Self::build(config, assets))
     }
 
     fn build(config: QSignConfig, assets: SharedVmAssets) -> Self {
@@ -143,7 +146,7 @@ impl SessionManager {
             config,
             assets: Arc::new(assets),
             blacklist,
-            registry: Mutex::new(SessionRegistry::default()),
+            pools: Mutex::new(HashMap::new()),
             start_time: Instant::now(),
             total_requests: AtomicU64::new(0),
             #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -154,8 +157,7 @@ impl SessionManager {
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    pub(crate) fn new_native_worker(mut config: QSignConfig, assets: SharedVmAssets) -> Self {
-        config.service.share_token = false;
+    pub(crate) fn new_native_worker(config: QSignConfig, assets: SharedVmAssets) -> Self {
         let mut manager = Self::build(config, assets);
         manager.native_mode = true;
         manager
@@ -166,42 +168,20 @@ impl SessionManager {
         self.native_init_failed.load(Ordering::Relaxed)
     }
 
-    fn start_periodic_reload(self: &Arc<Self>) {
-        // Optional background periodic pool reload (matches unidbg-fetch-qsign 40-min reload)
-        if self.config.service.share_token && self.config.service.reload_interval > 0 {
-            let weak = Arc::downgrade(self);
-            let interval = Duration::from_secs(self.config.service.reload_interval * 60);
-            std::thread::Builder::new()
-                .name("reqsign-reload".into())
-                .spawn(move || {
-                    loop {
-                        std::thread::sleep(interval);
-                        let Some(m) = weak.upgrade() else { break };
-                        let pool = m.registry.lock().unwrap().pools.get(&0).cloned();
-                        if let Some(pool) = pool {
-                            pool.clear_idle(false);
-                        }
-                    }
-                })
-                .ok();
-        }
-    }
-
     pub fn registered_count(&self) -> usize {
-        self.registry.lock().unwrap().env_by_uin.len()
+        self.pools.lock().unwrap().len()
     }
 
     pub(crate) fn is_registered(&self, uin: i64) -> bool {
-        self.registry.lock().unwrap().env_by_uin.contains_key(&uin)
+        self.pools.lock().unwrap().contains_key(&uin)
     }
 
     pub fn active_vm_count(&self) -> usize {
-        self.registry
+        self.pools
             .lock()
             .unwrap()
-            .pools
             .values()
-            .map(|p| p.active_count())
+            .map(|pool| pool.active_count())
             .sum()
     }
 
@@ -210,130 +190,76 @@ impl SessionManager {
     }
 
     fn register_env(&self, env_data: EnvData, replace: bool) -> Result<bool, SessionError> {
-        if self.blacklist.contains(&env_data.uin) {
+        let uin = env_data.uin;
+        if self.blacklist.contains(&uin) {
             return Err(SessionError::Blacklisted);
         }
-        let uin = env_data.uin;
-        let mut registry = self.registry.lock().unwrap();
-        let existed = registry.env_by_uin.contains_key(&uin);
-        if existed && !replace {
+        let mut pools = self.pools.lock().unwrap();
+        if !replace && pools.contains_key(&uin) {
             return Ok(true);
         }
-        registry.env_by_uin.insert(uin, env_data.clone());
-
-        if self.config.service.share_token {
-            registry
-                .pools
-                .entry(0)
-                .or_insert_with(|| Arc::new(VmPool::new(env_data, self.config.service.count)));
+        let previous = pools.insert(uin, Arc::new(VmPool::new(env_data)));
+        drop(pools);
+        if let Some(pool) = previous {
+            pool.retire();
+            Ok(true)
         } else {
-            // Signing and its callbacks must reuse the same FEKit state for this UIN.
-            let previous = registry
-                .pools
-                .insert(uin, Arc::new(VmPool::new(env_data, 1)));
-            drop(registry);
-            if let Some(pool) = previous {
-                pool.clear_idle(true);
-            }
+            Ok(false)
         }
-        Ok(existed)
     }
 
     pub fn close(&self, uin: i64) -> bool {
-        let mut registry = self.registry.lock().unwrap();
-        let removed = registry.env_by_uin.remove(&uin).is_some();
-        if !self.config.service.share_token {
-            let pool = registry.pools.remove(&uin);
-            drop(registry);
-            if let Some(pool) = pool {
-                pool.clear_idle(true);
-            }
+        let removed = self.pools.lock().unwrap().remove(&uin);
+        if let Some(pool) = removed {
+            pool.retire();
+            true
+        } else {
+            false
         }
-        removed
     }
 
     pub fn borrow(&self, uin: i64) -> Result<SessionGuard, SessionError> {
-        let (env_data, pool) = {
-            let registry = self.registry.lock().unwrap();
-            let env_data = registry
-                .env_by_uin
-                .get(&uin)
-                .cloned()
-                .ok_or(SessionError::NotFound)?;
-            let pool_key = if self.config.service.share_token {
-                0
-            } else {
-                uin
-            };
-            let pool = registry
-                .pools
-                .get(&pool_key)
-                .cloned()
-                .ok_or(SessionError::NotFound)?;
-            (env_data, pool)
-        };
-
+        let pool = self
+            .pools
+            .lock()
+            .unwrap()
+            .get(&uin)
+            .cloned()
+            .ok_or(SessionError::NotFound)?;
         let deadline = Instant::now() + Duration::from_secs(60);
-        let mut need_create = false;
-        let generation;
-        let mut seed_env_opt: Option<EnvData> = None;
-
-        let mut vm_opt: Option<QSecVm> = {
-            let mut g = pool.inner.lock().unwrap();
-            loop {
-                if g.retired {
-                    return Err(SessionError::NotFound);
-                }
-                if let Some(vm) = g.idle.pop_front() {
-                    generation = g.generation;
-                    break Some(vm);
-                }
-                if g.created < g.max_size {
-                    g.created += 1;
-                    generation = g.generation;
-                    need_create = true;
-                    seed_env_opt = Some(g.seed_env.clone());
-                    break None;
-                }
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(SessionError::Timeout);
-                }
-                let (ng, _) = pool
-                    .cond
-                    .wait_timeout(g, deadline.saturating_duration_since(now))
-                    .unwrap();
-                g = ng;
+        let mut state = pool.inner.lock().unwrap();
+        loop {
+            if state.retired {
+                return Err(SessionError::NotFound);
             }
-        };
+            if let Some(vm) = state.idle.take() {
+                drop(state);
+                return Ok(SessionGuard { pool, vm: Some(vm) });
+            }
+            if !state.created {
+                state.created = true;
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(SessionError::Timeout);
+            }
+            (state, _) = pool.cond.wait_timeout(state, deadline - now).unwrap();
+        }
+        drop(state);
 
-        if need_create {
-            let init_env = seed_env_opt.unwrap_or_else(|| env_data.clone());
-            match self.create_and_init_vm(init_env) {
-                Ok(vm) => vm_opt = Some(vm),
-                Err(e) => {
-                    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-                    if self.native_mode {
-                        self.native_init_failed.store(true, Ordering::Relaxed);
-                    }
-                    let mut g = pool.inner.lock().unwrap();
-                    g.created = g.created.saturating_sub(1);
-                    pool.cond.notify_one();
-                    return Err(SessionError::Internal(e));
+        match self.create_and_init_vm(pool.env.clone()) {
+            Ok(vm) => Ok(SessionGuard { pool, vm: Some(vm) }),
+            Err(error) => {
+                #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                if self.native_mode {
+                    self.native_init_failed.store(true, Ordering::Relaxed);
                 }
+                pool.inner.lock().unwrap().created = false;
+                pool.cond.notify_one();
+                Err(SessionError::Internal(error))
             }
         }
-
-        let mut vm = vm_opt.expect("VM must be available");
-        if self.config.service.share_token {
-            vm.update_env(&env_data)?;
-        }
-
-        Ok(SessionGuard {
-            pool,
-            vm: Some(vm),
-            generation,
-        })
     }
 
     pub fn borrow_or_auto_register(
@@ -344,8 +270,8 @@ impl SessionManager {
         qimei36: &str,
         qua: Option<String>,
     ) -> Result<SessionGuard, SessionError> {
-        match self.borrow(uin) {
-            Ok(guard) => Ok(guard),
+        let guard = match self.borrow(uin) {
+            Ok(guard) => guard,
             Err(SessionError::NotFound) => {
                 if !self.config.service.auto_register {
                     return Err(SessionError::NotFound);
@@ -367,15 +293,17 @@ impl SessionManager {
                     effective_android_id,
                     guid.to_lowercase(),
                     qimei36.to_string(),
-                    qua,
+                    qua.clone(),
                     None,
                     None,
                 );
                 self.register_env(env, false)?;
-                self.borrow(uin)
+                self.borrow(uin)?
             }
-            Err(e) => Err(e),
-        }
+            Err(e) => return Err(e),
+        };
+        guard.check_context(android_id, guid, qua.as_deref())?;
+        Ok(guard)
     }
 
     fn create_and_init_vm(&self, env_data: EnvData) -> Result<QSecVm> {

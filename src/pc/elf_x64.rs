@@ -494,7 +494,7 @@ impl LinuxPcSigner {
         uin: &str,
         guid: &str,
     ) -> Result<PcSignOutput> {
-        let _ = self.ensure_init(qua, uin, guid);
+        self.ensure_init(qua, uin, guid)?;
 
         let cmd_ptr = self.alloc_cstr(cmd)?;
         let src_ptr = self

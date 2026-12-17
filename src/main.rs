@@ -347,9 +347,8 @@ fn main() -> Result<()> {
             "Select assets with --apk, --basePath, --ipa, --pc-wrapper, or --pc-installer for --smoke-test"
         );
     }
-    if total_android_count > 1 && service.share_token {
-        println!("Using per-account sessions for multi-version signing");
-        service.share_token = false;
+    if service.share_token {
+        println!("Legacy share_token configuration uses per-account signing sessions");
     }
 
     let fallback_key = (!service.key.is_empty()).then_some(service.key.as_str());
@@ -361,6 +360,7 @@ fn main() -> Result<()> {
     // Build unified BackendRegistry across ALL platforms & versions!
     let mut registry = BackendRegistry::new();
     let mut extracted_dirs = Vec::new();
+    let mut desktop_installers = Vec::new();
     let mut ios_assets_cache: HashMap<PathBuf, IosAssets> = HashMap::new();
 
     for instance in instances {
@@ -435,8 +435,7 @@ fn main() -> Result<()> {
                 wrapper_path,
                 source,
                 qua_override.clone(),
-                service.blacklist_set(),
-                service.debug,
+                &service,
             )?;
             let mut backend_arc: Arc<dyn SignBackend> = backend;
             if registry.get_by_name(&backend_arc.meta().name).is_some() {
@@ -446,12 +445,12 @@ fn main() -> Result<()> {
                     wrapper_path,
                     source,
                     qua_override,
-                    service.blacklist_set(),
-                    service.debug,
+                    &service,
                 )?;
             }
             print_registered_backend(backend_arc.as_ref());
             registry.register(backend_arc)?;
+            desktop_installers.extend(extracted);
             continue;
         }
 
@@ -476,8 +475,6 @@ fn main() -> Result<()> {
                 let vm = QSecVm::new_native(&assets, sample_env(&cfg))?;
                 return run_smoke_test(&cfg, vm, start);
             }
-            let mut cfg = cfg;
-            cfg.service.share_token = false;
             let backend =
                 AndroidBackend::native(name, SessionManager::new(cfg, assets), source_label)?;
             print_registered_backend(backend.as_ref());
@@ -566,14 +563,8 @@ fn register_legacy_pc_backend(
         bail!("Each pc_sign.backends entry requires exactly one of `wrapper` or `ipa`");
     }
     if let Some(wrapper_path) = backend.wrapper {
-        let loaded = LocalPcBackend::load(
-            None,
-            &wrapper_path,
-            &wrapper_path,
-            backend.qua,
-            service.blacklist_set(),
-            service.debug,
-        )?;
+        let loaded =
+            LocalPcBackend::load(None, &wrapper_path, &wrapper_path, backend.qua, service)?;
         let unique = registry.unique_name(&loaded.meta().name);
         let b: Arc<dyn SignBackend> = if unique == loaded.meta().name {
             loaded
@@ -583,8 +574,7 @@ fn register_legacy_pc_backend(
                 &wrapper_path,
                 &wrapper_path,
                 Some(loaded.meta().protocol.qua.clone()),
-                service.blacklist_set(),
-                service.debug,
+                service,
             )?
         };
         print_registered_backend(b.as_ref());

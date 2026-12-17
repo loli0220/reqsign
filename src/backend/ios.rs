@@ -9,17 +9,6 @@ use crate::ios::IosSessionManager;
 use crate::pc::macho_arm64::IosDeviceFamily;
 use crate::qsec::jni_impl::SsoPacket;
 
-fn map_ios_err(err: anyhow::Error) -> BackendError {
-    let msg = err.to_string();
-    if msg.contains("Blacklist") {
-        BackendError::Blacklisted
-    } else if msg.contains("not registered") {
-        BackendError::NotRegistered
-    } else {
-        BackendError::Internal(msg)
-    }
-}
-
 /// Standardized iOS signing backend (iPhone & iPad via Unicorn ARM64 Mach-O FGESDK).
 pub struct IosBackend {
     meta: BackendMeta,
@@ -78,10 +67,11 @@ impl SignBackend for IosBackend {
     }
 
     fn stats(&self) -> BackendStats {
+        let registered_uins = self.manager.registered_count();
         BackendStats {
             uptime_secs: self.manager.start_time.elapsed().as_secs(),
-            registered_uins: self.manager.registered_count(),
-            active_vms: 1,
+            registered_uins,
+            active_vms: registered_uins,
             total_requests: self.manager.total_requests.load(Ordering::Relaxed),
         }
     }
@@ -94,19 +84,20 @@ impl SignBackend for IosBackend {
         self.manager.is_registered(uin)
     }
 
+    fn owns_callback(&self, callback_id: i64) -> bool {
+        self.manager.owns_callback(callback_id)
+    }
+
     fn sign(&self, req: &SignInput) -> std::result::Result<SignOutput, BackendError> {
-        let out = self
-            .manager
-            .sign(
-                req.uin,
-                &req.cmd,
-                &req.body,
-                req.seq,
-                &req.guid,
-                &req.qimei36,
-                req.qua.as_deref(),
-            )
-            .map_err(map_ios_err)?;
+        let out = self.manager.sign(
+            req.uin,
+            &req.cmd,
+            &req.body,
+            req.seq,
+            &req.guid,
+            &req.qimei36,
+            req.qua.as_deref(),
+        )?;
         Ok(SignOutput {
             sign: out.sign,
             extra: out.extra,
@@ -117,32 +108,24 @@ impl SignBackend for IosBackend {
     }
 
     fn register(&self, req: &RegisterInput) -> std::result::Result<bool, BackendError> {
-        let guid = if req.guid.is_empty() {
-            format!("{:032x}", req.uin as u64)
-        } else {
-            req.guid.to_lowercase()
-        };
         self.manager
-            .register(req.uin, guid, req.qimei36.to_lowercase(), req.qua.clone())
-            .map_err(map_ios_err)
+            .register(req.uin, &req.guid, &req.qimei36, req.qua.as_deref())
     }
 
     fn destroy(&self, uin: i64) -> std::result::Result<bool, BackendError> {
-        Ok(self.manager.close(uin))
+        self.manager.close(uin)
     }
 
     fn submit(
         &self,
-        _uin: Option<i64>,
+        uin: Option<i64>,
         cmd: &str,
         body: &[u8],
         callback_id: i64,
         _android_id: &str,
         _guid: &str,
     ) -> std::result::Result<Vec<SsoPacket>, BackendError> {
-        self.manager
-            .submit(cmd, body, callback_id)
-            .map_err(map_ios_err)
+        self.manager.submit(uin, cmd, body, callback_id)
     }
 
     fn request_token(
@@ -152,13 +135,11 @@ impl SignBackend for IosBackend {
         guid: &str,
         qimei36: &str,
     ) -> std::result::Result<Vec<SsoPacket>, BackendError> {
-        self.manager
-            .request_token(uin, guid, qimei36)
-            .map_err(map_ios_err)
+        self.manager.request_token(uin, guid, qimei36)
     }
 
-    fn cmd_whitelist(&self, _uin: Option<i64>) -> std::result::Result<Vec<String>, BackendError> {
-        self.manager.cmd_whitelist().map_err(map_ios_err)
+    fn cmd_whitelist(&self, uin: Option<i64>) -> std::result::Result<Vec<String>, BackendError> {
+        self.manager.cmd_whitelist(uin)
     }
 
     fn est(
@@ -168,7 +149,7 @@ impl SignBackend for IosBackend {
         guid: &str,
         qimei36: &str,
     ) -> std::result::Result<Vec<u8>, BackendError> {
-        self.manager.est(uin, guid, qimei36).map_err(map_ios_err)
+        self.manager.est(uin, guid, qimei36)
     }
 
     fn lite_sign(
@@ -180,8 +161,6 @@ impl SignBackend for IosBackend {
         guid: &str,
         qimei36: &str,
     ) -> std::result::Result<Vec<u8>, BackendError> {
-        self.manager
-            .lite_sign(uin, cmd, body, guid, qimei36)
-            .map_err(map_ios_err)
+        self.manager.lite_sign(uin, cmd, body, guid, qimei36)
     }
 }

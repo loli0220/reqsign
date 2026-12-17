@@ -1,16 +1,16 @@
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::backend::{
-    BackendCapabilities, BackendError, BackendMeta, BackendStats, Platform, SignBackend, SignInput,
-    SignOutput,
+    AccountRuntimes, BackendCapabilities, BackendError, BackendMeta, BackendStats, Platform,
+    SignBackend, SignInput, SignOutput,
 };
-use crate::config::ProtocolConfig;
-use crate::pc::{LocalPcSigner, PcPlatform, detect_qua_near_wrapper};
+use crate::config::{ProtocolConfig, ServiceConfig};
+use crate::pc::{LocalPcSigner, PcPlatform, PcSignOutput, detect_qua_near_wrapper};
 
 fn map_pc_platform(p: PcPlatform) -> Platform {
     match p {
@@ -83,9 +83,18 @@ fn detect_pc_sub_id_near_wrapper(wrapper_path: &Path, platform: Platform) -> u32
 pub struct LocalPcBackend {
     meta: BackendMeta,
     blacklist: HashSet<i64>,
-    signer: Mutex<LocalPcSigner>,
+    accounts: AccountRuntimes<PcAccount>,
+    preloaded: Mutex<Option<LocalPcSigner>>,
+    wrapper_path: PathBuf,
+    debug: bool,
     start_time: Instant,
     total_requests: AtomicU64,
+}
+
+struct PcAccount {
+    signer: LocalPcSigner,
+    qua: String,
+    guid: String,
 }
 
 impl LocalPcBackend {
@@ -94,17 +103,17 @@ impl LocalPcBackend {
         wrapper_path: &Path,
         source_path: &Path,
         qua_override: Option<String>,
-        blacklist: HashSet<i64>,
-        debug: bool,
+        service: &ServiceConfig,
     ) -> Result<Arc<Self>> {
-        let signer = LocalPcSigner::load(wrapper_path, debug)
+        let wrapper_path = wrapper_path.canonicalize()?;
+        let signer = LocalPcSigner::load(&wrapper_path, service.debug)
             .with_context(|| format!("Load local PC wrapper {}", wrapper_path.display()))?;
         let pc_plat = signer.platform();
         let platform = map_pc_platform(pc_plat);
 
         let qua = match qua_override.filter(|s| !s.is_empty()) {
             Some(q) => q,
-            None => detect_qua_near_wrapper(wrapper_path, pc_plat).with_context(|| {
+            None => detect_qua_near_wrapper(&wrapper_path, pc_plat).with_context(|| {
                 format!(
                     "Could not auto-detect QUA near {}; specify `qua`",
                     wrapper_path.display()
@@ -133,7 +142,7 @@ impl LocalPcBackend {
         };
         let instance_name = name.filter(|s| !s.is_empty()).unwrap_or(default_name);
 
-        let sub_id = detect_pc_sub_id_near_wrapper(wrapper_path, platform);
+        let sub_id = detect_pc_sub_id_near_wrapper(&wrapper_path, platform);
         let protocol = ProtocolConfig {
             qua: qua.clone(),
             version: release.to_string(),
@@ -159,11 +168,25 @@ impl LocalPcBackend {
 
         Ok(Arc::new(Self {
             meta,
-            blacklist,
-            signer: Mutex::new(signer),
+            blacklist: service.blacklist_set(),
+            accounts: AccountRuntimes::new(service.count, platform != Platform::Linux),
+            preloaded: Mutex::new(Some(signer)),
+            wrapper_path,
+            debug: service.debug,
             start_time: Instant::now(),
             total_requests: AtomicU64::new(0),
         }))
+    }
+
+    fn new_signer(&self) -> Result<LocalPcSigner, BackendError> {
+        let preloaded = self.preloaded.lock().unwrap().take();
+        preloaded.map_or_else(
+            || {
+                LocalPcSigner::load(&self.wrapper_path, self.debug)
+                    .map_err(|e| BackendError::Internal(format!("Load local PC signer: {e:#}")))
+            },
+            Ok,
+        )
     }
 }
 
@@ -173,10 +196,11 @@ impl SignBackend for LocalPcBackend {
     }
 
     fn stats(&self) -> BackendStats {
+        let active_vms = self.accounts.count();
         BackendStats {
             uptime_secs: self.start_time.elapsed().as_secs(),
-            registered_uins: 0,
-            active_vms: 1,
+            registered_uins: active_vms,
+            active_vms,
             total_requests: self.total_requests.load(Ordering::Relaxed),
         }
     }
@@ -185,25 +209,69 @@ impl SignBackend for LocalPcBackend {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn is_registered(&self, uin: i64) -> bool {
+        self.accounts.contains(uin)
+    }
+
+    fn destroy(&self, uin: i64) -> Result<bool, BackendError> {
+        match self
+            .accounts
+            .with(uin, false, |account| Ok(account.take().is_some()))
+        {
+            Err(BackendError::NotRegistered) => Ok(false),
+            result => result,
+        }
+    }
+
     fn sign(&self, req: &SignInput) -> std::result::Result<SignOutput, BackendError> {
         if self.blacklist.contains(&req.uin) {
             return Err(BackendError::Blacklisted);
         }
-        let qua = req
-            .qua
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.meta.protocol.qua);
-        let guid = if req.guid.is_empty() {
-            format!("{:032x}", req.uin as u64)
-        } else {
-            req.guid.clone()
-        };
-        let uin_str = req.uin.to_string();
-        let mut guard = self.signer.lock().unwrap_or_else(|e| e.into_inner());
-        let out = guard
-            .sign(&req.cmd, &req.body, req.seq, qua, &uin_str, &guid)
-            .map_err(|e| BackendError::Internal(format!("local PC sign failed: {e}")))?;
+        let out: PcSignOutput = self.accounts.with(req.uin, true, |slot| {
+            let qua = req
+                .qua
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| slot.as_ref().map(|account| account.qua.as_str()))
+                .unwrap_or(&self.meta.protocol.qua)
+                .to_owned();
+            let guid = if req.guid.is_empty() {
+                slot.as_ref()
+                    .map(|account| account.guid.clone())
+                    .unwrap_or_else(|| format!("{:032x}", req.uin as u64))
+            } else {
+                req.guid.clone()
+            };
+            let uin = req.uin.to_string();
+            let sign = |account: &mut PcAccount| {
+                account
+                    .signer
+                    .sign(
+                        &req.cmd,
+                        &req.body,
+                        req.seq,
+                        &account.qua,
+                        &uin,
+                        &account.guid,
+                    )
+                    .map_err(|e| BackendError::Internal(format!("local PC sign failed: {e:#}")))
+            };
+            if let Some(account) = slot
+                && account.qua == qua
+                && account.guid == guid
+            {
+                return sign(account);
+            }
+
+            let mut account = PcAccount {
+                signer: self.new_signer()?,
+                qua,
+                guid,
+            };
+            let output = sign(&mut account)?;
+            *slot = Some(account);
+            Ok(output)
+        })?;
         Ok(SignOutput {
             sign: out.sec_sign,
             extra: out.sec_extra,

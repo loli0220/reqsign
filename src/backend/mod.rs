@@ -6,7 +6,8 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use crate::config::ProtocolConfig;
 use crate::qsec::jni_impl::SsoPacket;
@@ -251,6 +252,8 @@ pub enum BackendError {
     NotRegistered,
     MissingDeviceInfo,
     Unsupported(&'static str),
+    Busy,
+    AccountLimit,
     Timeout(String),
     Internal(String),
 }
@@ -263,6 +266,7 @@ impl BackendError {
             Self::Blacklisted => 403,
             Self::NotRegistered => 404,
             Self::Unsupported(_) => 400,
+            Self::Busy | Self::AccountLimit => 503,
             Self::Timeout(_) => 504,
             Self::Internal(_) => 500,
         }
@@ -274,7 +278,7 @@ impl BackendError {
             Self::BadRequest(_) => -1,
             Self::Blacklisted | Self::NotRegistered | Self::MissingDeviceInfo => 1,
             Self::Unsupported(_) => -1,
-            Self::Timeout(_) => 1,
+            Self::Busy | Self::AccountLimit | Self::Timeout(_) => 1,
             Self::Internal(_) => -1,
         }
     }
@@ -290,6 +294,8 @@ impl fmt::Display for BackendError {
                 write!(f, "First use must be submitted with android_id and guid.")
             }
             Self::Unsupported(op) => write!(f, "{op} is not supported by this backend."),
+            Self::Busy => write!(f, "Signing backend is busy. Retry later."),
+            Self::AccountLimit => write!(f, "Signing backend has reached its account limit."),
             Self::Timeout(m) => write!(f, "{m}"),
             Self::Internal(m) => write!(f, "{m}"),
         }
@@ -297,6 +303,123 @@ impl fmt::Display for BackendError {
 }
 
 impl std::error::Error for BackendError {}
+
+/// Keep at most one request waiting on a slow serial signing runtime.
+pub(crate) struct SerialSigner<T> {
+    inner: Mutex<T>,
+    waiting: AtomicBool,
+}
+
+impl<T> SerialSigner<T> {
+    pub(crate) fn new(signer: T) -> Self {
+        Self {
+            inner: Mutex::new(signer),
+            waiting: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, T> {
+        self.inner.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub(crate) fn lock_with_backpressure(
+        &self,
+    ) -> std::result::Result<MutexGuard<'_, T>, BackendError> {
+        if self.waiting.load(Ordering::Acquire) {
+            return Err(BackendError::Busy);
+        }
+        match self.inner.try_lock() {
+            Ok(signer) => Ok(signer),
+            Err(TryLockError::Poisoned(err)) => Ok(err.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                if self.waiting.swap(true, Ordering::AcqRel) {
+                    return Err(BackendError::Busy);
+                }
+                let signer = self.lock();
+                self.waiting.store(false, Ordering::Release);
+                Ok(signer)
+            }
+        }
+    }
+}
+
+type AccountSlot<T> = Arc<SerialSigner<Option<T>>>;
+
+/// Keep one serial runtime per account and hold the map lock only for lookups.
+pub(crate) struct AccountRuntimes<T> {
+    accounts: Mutex<HashMap<i64, AccountSlot<T>>>,
+    limit: usize,
+    backpressure: bool,
+}
+
+impl<T> AccountRuntimes<T> {
+    pub(crate) fn new(limit: usize, backpressure: bool) -> Self {
+        Self {
+            accounts: Mutex::new(HashMap::new()),
+            limit,
+            backpressure,
+        }
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.accounts.lock().unwrap().len()
+    }
+
+    pub(crate) fn contains(&self, uin: i64) -> bool {
+        self.accounts.lock().unwrap().contains_key(&uin)
+    }
+
+    pub(crate) fn only_account(&self) -> Option<i64> {
+        let accounts = self.accounts.lock().unwrap();
+        if accounts.len() == 1 {
+            accounts.keys().next().copied()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn with<R>(
+        &self,
+        uin: i64,
+        create: bool,
+        operation: impl FnOnce(&mut Option<T>) -> Result<R, BackendError>,
+    ) -> Result<R, BackendError> {
+        let slot = {
+            let mut accounts = self.accounts.lock().unwrap();
+            if let Some(slot) = accounts.get(&uin) {
+                Arc::clone(slot)
+            } else if !create {
+                return Err(BackendError::NotRegistered);
+            } else if accounts.len() >= self.limit {
+                return Err(BackendError::AccountLimit);
+            } else {
+                let slot = Arc::new(SerialSigner::new(None));
+                accounts.insert(uin, Arc::clone(&slot));
+                slot
+            }
+        };
+        let mut runtime = if self.backpressure {
+            slot.lock_with_backpressure()?
+        } else {
+            slot.lock()
+        };
+        if !self
+            .accounts
+            .lock()
+            .unwrap()
+            .get(&uin)
+            .is_some_and(|current| Arc::ptr_eq(current, &slot))
+        {
+            return Err(BackendError::NotRegistered);
+        }
+
+        let result = operation(&mut runtime);
+        if runtime.is_none() && (create || result.is_ok()) {
+            self.accounts.lock().unwrap().remove(&uin);
+        }
+        result
+    }
+}
 
 /// Unified interface implemented by the Android, iOS, and PC signing backends.
 pub trait SignBackend: Send + Sync {
@@ -334,6 +457,10 @@ pub trait SignBackend: Send + Sync {
     fn inc_requests(&self);
 
     fn is_registered(&self, _uin: i64) -> bool {
+        false
+    }
+
+    fn owns_callback(&self, _callback_id: i64) -> bool {
         false
     }
 
@@ -601,6 +728,11 @@ impl BackendRegistry {
         {
             return Some(b);
         }
+        if let Some(callback_id) = callback_id(params)
+            && let Some(&b) = members.iter().find(|b| b.owns_callback(callback_id))
+        {
+            return Some(b);
+        }
         if let Some(uin) = field("uin").and_then(|value| value.parse().ok()) {
             let mut owners = members.iter().copied().filter(|b| b.is_registered(uin));
             if let Some(owner) = owners.next()
@@ -685,6 +817,7 @@ impl BackendRegistry {
             || ver_hint.is_some()
             || version_hint.is_some()
             || code_hint.is_some();
+        let callback = (path == "/submit").then(|| callback_id(params)).flatten();
 
         if has_hints {
             let mut matches = self.backends.iter().filter(|backend| {
@@ -698,6 +831,11 @@ impl BackendRegistry {
                     && version_hint.is_none_or(matches_ver)
                     && code_hint.is_none_or(|c| proto.code == c)
             });
+            if let Some(id) = callback
+                && let Some(owner) = matches.clone().find(|backend| backend.owns_callback(id))
+            {
+                return Ok(owner);
+            }
             let found = matches
                 .next()
                 .ok_or("No QQ instance matches the supplied protocol metadata.")?;
@@ -708,10 +846,23 @@ impl BackendRegistry {
             };
         }
 
+        if let Some(id) = callback
+            && let Some(backend) = self.backends.iter().find(|b| b.owns_callback(id))
+        {
+            return Ok(backend);
+        }
+
         if let Some(uin) = field("uin").and_then(|value| value.parse().ok()) {
             let mut owners = self
                 .backends
                 .iter()
+                .filter(|backend| {
+                    matches!(path, "/sign" | "/destroy")
+                        || !matches!(
+                            backend.meta().platform,
+                            Platform::Linux | Platform::Windows | Platform::Mac
+                        )
+                })
                 .filter(|backend| backend.is_registered(uin));
             if let Some(owner) = owners.next() {
                 return if owners.next().is_some() {
@@ -726,14 +877,113 @@ impl BackendRegistry {
     }
 }
 
+fn callback_id(params: &HashMap<String, String>) -> Option<i64> {
+    params
+        .get("callback_id")
+        .or_else(|| params.get("callbackId"))?
+        .parse()
+        .ok()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn slow_signer_limits_its_waiting_requests() {
+        let signer = SerialSigner::new(0);
+        std::thread::scope(|scope| {
+            let active = signer.lock_with_backpressure().unwrap();
+            let waiter = scope.spawn(|| *signer.lock_with_backpressure().unwrap() += 1);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !signer.waiting.load(Ordering::Acquire) {
+                assert!(
+                    Instant::now() < deadline,
+                    "signing request did not enter the queue"
+                );
+                std::thread::yield_now();
+            }
+            assert!(matches!(
+                signer.lock_with_backpressure(),
+                Err(BackendError::Busy)
+            ));
+            drop(active);
+            waiter.join().unwrap();
+        });
+        assert_eq!(*signer.lock_with_backpressure().unwrap(), 1);
+    }
+
+    #[test]
+    fn account_runtimes_keep_independent_state_and_release_capacity() {
+        let accounts = AccountRuntimes::new(2, true);
+        accounts
+            .with(10, true, |slot| {
+                *slot = Some(7);
+                Ok(())
+            })
+            .unwrap();
+        std::thread::scope(|scope| {
+            let (entered, ready) = std::sync::mpsc::channel();
+            let (resume, waiting) = std::sync::mpsc::channel();
+            let accounts = &accounts;
+            let first = scope.spawn(move || {
+                accounts
+                    .with(10, false, |slot| {
+                        entered.send(()).unwrap();
+                        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+                        assert_eq!(*slot, Some(7));
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            ready.recv_timeout(Duration::from_secs(3)).unwrap();
+            accounts
+                .with(20, true, |slot| {
+                    *slot = Some(8);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(matches!(
+                accounts.with(30, true, |_| Ok(())),
+                Err(BackendError::AccountLimit)
+            ));
+            resume.send(()).unwrap();
+            first.join().unwrap();
+        });
+        accounts
+            .with(10, false, |slot| {
+                assert_eq!(slot.take(), Some(7));
+                Ok(())
+            })
+            .unwrap();
+        assert!(!accounts.contains(10));
+        assert_eq!(accounts.count(), 1);
+        accounts
+            .with(20, false, |slot| {
+                assert_eq!(*slot, Some(8));
+                Ok(())
+            })
+            .unwrap();
+        let failed = accounts.with(30, true, |_| {
+            Err::<(), _>(BackendError::Internal("load failed".into()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(accounts.count(), 1);
+        accounts
+            .with(30, true, |slot| {
+                *slot = Some(9);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(accounts.count(), 2);
+    }
 
     pub(crate) struct DummyBackend {
         meta: BackendMeta,
         uins: HashSet<i64>,
+        callbacks: HashSet<i64>,
     }
 
     impl DummyBackend {
@@ -764,6 +1014,7 @@ pub(crate) mod tests {
                     capabilities: BackendCapabilities::pc_only(),
                 },
                 uins: HashSet::new(),
+                callbacks: HashSet::new(),
             })
         }
     }
@@ -779,9 +1030,43 @@ pub(crate) mod tests {
         fn is_registered(&self, uin: i64) -> bool {
             self.uins.contains(&uin)
         }
+        fn owns_callback(&self, id: i64) -> bool {
+            self.callbacks.contains(&id)
+        }
         fn sign(&self, _req: &SignInput) -> std::result::Result<SignOutput, BackendError> {
             Ok(SignOutput::default())
         }
+    }
+
+    #[test]
+    fn callback_owner_resolves_same_version_and_device_alias() {
+        let mut registry = BackendRegistry::new();
+        let iphone = DummyBackend::new("iphone", Platform::IPhone, "9.3.95", "616", "iphone");
+        let mut ipad = DummyBackend::new("ipad", Platform::IPad, "9.3.95", "616", "ipad");
+        Arc::get_mut(&mut ipad).unwrap().callbacks.insert(42);
+        registry.register(iphone).unwrap();
+        registry.register(ipad).unwrap();
+        registry.register_alias("ios".into(), &["iphone".into(), "ipad".into()]);
+        let params = HashMap::from([
+            ("callback_id".into(), "42".into()),
+            ("ver".into(), "9.3.95".into()),
+        ]);
+        assert_eq!(
+            registry
+                .select_for_request("/submit", &params)
+                .unwrap()
+                .meta()
+                .name,
+            "ipad"
+        );
+        assert_eq!(
+            registry
+                .resolve_instance("ios", &params)
+                .unwrap()
+                .meta()
+                .name,
+            "ipad"
+        );
     }
 
     #[test]

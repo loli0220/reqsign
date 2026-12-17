@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -10,9 +10,10 @@ use std::time::Instant;
 use tempfile::TempDir;
 use zip::ZipArchive;
 
+use crate::backend::{AccountRuntimes, BackendError};
 use crate::config::{ProtocolConfig, ServiceConfig};
 use crate::pc::macho_arm64::{IosBundleInfo, IosDeviceFamily, IosSignOutput, IosSigner};
-use crate::qsec::jni_impl::SsoPacket;
+use crate::qsec::jni_impl::{CallbackHandles, SsoPacket};
 
 /// Extracted or on-disk iOS QQ assets (`Payload/QQ.app/QQ` + `Info.plist`).
 pub struct IosAssets {
@@ -422,11 +423,47 @@ fn parse_info_plist_xml(xml: &str) -> (IosBundleInfo, Vec<u32>) {
     (info, families)
 }
 
-#[derive(Debug, Clone)]
-pub struct IosAccountEnv {
-    pub guid: String,
-    pub q36: String,
-    pub qua: String,
+struct IosAccount {
+    guid: String,
+    q36: String,
+    qua: String,
+    signer: IosSigner,
+}
+
+#[derive(Default)]
+struct IosCallbacks(Mutex<CallbackHandles>);
+
+impl IosCallbacks {
+    fn publish(&self, uin: i64, packets: &mut [SsoPacket]) {
+        if packets.is_empty() {
+            return;
+        }
+        self.0.lock().unwrap().publish(uin, packets);
+    }
+
+    fn owner(&self, id: i64) -> Option<i64> {
+        self.0.lock().unwrap().owner(id)
+    }
+
+    fn take(&self, uin: i64, id: i64, cmd: &str) -> Result<i64, BackendError> {
+        self.0
+            .lock()
+            .unwrap()
+            .take(uin, id, cmd)
+            .ok_or_else(unknown_callback)
+    }
+
+    fn clear_account(&self, uin: i64) {
+        self.0.lock().unwrap().clear_account(uin);
+    }
+}
+
+fn unknown_callback() -> BackendError {
+    BackendError::BadRequest("No pending iOS callback for this account and instance.".into())
+}
+
+fn ios_error(error: anyhow::Error) -> BackendError {
+    BackendError::Internal(format!("iOS runtime: {error:#}"))
 }
 
 /// Thread-safe session manager for an iOS (iPhone or iPad) QQ signing instance.
@@ -436,10 +473,11 @@ pub struct IosSessionManager {
     pub device_family: IosDeviceFamily,
     pub start_time: Instant,
     pub total_requests: AtomicU64,
-    _assets: IosAssets,
+    assets: IosAssets,
     blacklist: HashSet<i64>,
-    accounts: Mutex<HashMap<i64, IosAccountEnv>>,
-    signer: Mutex<IosSigner>,
+    accounts: AccountRuntimes<IosAccount>,
+    preloaded: Mutex<Option<IosSigner>>,
+    callbacks: IosCallbacks,
 }
 
 impl IosSessionManager {
@@ -475,6 +513,7 @@ impl IosSessionManager {
 
         let signer = IosSigner::load(&assets.binary_path, device_family, bundle, service.debug)?;
         let blacklist = service.blacklist_set();
+        let accounts = AccountRuntimes::new(service.count, true);
 
         Ok(Arc::new(Self {
             service,
@@ -482,10 +521,11 @@ impl IosSessionManager {
             device_family,
             start_time: Instant::now(),
             total_requests: AtomicU64::new(0),
-            _assets: assets,
+            assets,
             blacklist,
-            accounts: Mutex::new(HashMap::new()),
-            signer: Mutex::new(signer),
+            accounts,
+            preloaded: Mutex::new(Some(signer)),
+            callbacks: IosCallbacks::default(),
         }))
     }
 
@@ -501,100 +541,116 @@ impl IosSessionManager {
     }
 
     pub fn is_registered(&self, uin: i64) -> bool {
-        self.accounts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&uin)
+        self.accounts.contains(uin)
     }
 
     pub fn registered_count(&self) -> usize {
-        self.accounts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.accounts.count()
+    }
+
+    pub fn owns_callback(&self, id: i64) -> bool {
+        self.callbacks.owner(id).is_some()
     }
 
     pub fn register(
         &self,
         uin: i64,
-        guid: String,
-        q36: String,
-        qua: Option<String>,
-    ) -> Result<bool> {
-        if self.blacklist.contains(&uin) {
-            bail!("Blacklist uin.");
+        guid: &str,
+        q36: &str,
+        qua: Option<&str>,
+    ) -> Result<bool, BackendError> {
+        self.with_account(uin, guid, q36, qua, true, |_, existed| Ok(existed))
+    }
+
+    pub fn close(&self, uin: i64) -> Result<bool, BackendError> {
+        match self.accounts.with(uin, false, |slot| {
+            self.callbacks.clear_account(uin);
+            Ok(slot.take().is_some())
+        }) {
+            Err(BackendError::NotRegistered) => Ok(false),
+            result => result,
         }
-        let effective_qua = qua
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.protocol.qua.clone());
-        let existed = self
-            .accounts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                uin,
-                IosAccountEnv {
-                    guid: guid.clone(),
-                    q36: q36.clone(),
-                    qua: effective_qua.clone(),
-                },
-            )
-            .is_some();
-        let uin_str = uin.to_string();
-        let mut signer = self.signer.lock().unwrap_or_else(|e| e.into_inner());
-        signer.ensure_init(&effective_qua, &uin_str, &guid, &q36)?;
-        Ok(existed)
     }
 
-    pub fn close(&self, uin: i64) -> bool {
-        self.accounts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&uin)
-            .is_some()
+    fn load_signer(&self) -> Result<IosSigner, BackendError> {
+        if let Some(signer) = self.preloaded.lock().unwrap().take() {
+            return Ok(signer);
+        }
+        let mut bundle = self.assets.bundle.clone();
+        bundle.qua.clone_from(&self.protocol.qua);
+        IosSigner::load(
+            &self.assets.binary_path,
+            self.device_family,
+            bundle,
+            self.service.debug,
+        )
+        .map_err(ios_error)
     }
 
-    fn resolve_env(
+    fn with_account<R>(
         &self,
         uin: i64,
         guid: &str,
         q36: &str,
         qua: Option<&str>,
-    ) -> Result<IosAccountEnv> {
+        reset: bool,
+        operation: impl FnOnce(&mut IosAccount, bool) -> Result<R, BackendError>,
+    ) -> Result<R, BackendError> {
         if self.blacklist.contains(&uin) {
-            bail!("Blacklist uin.");
+            return Err(BackendError::Blacklisted);
         }
-        let mut map = self.accounts.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(env) = map.get_mut(&uin) {
-            if !guid.is_empty() {
-                env.guid = guid.to_string();
-            }
-            if !q36.is_empty() {
-                env.q36 = q36.to_string();
-            }
-            if let Some(q) = qua.filter(|s| !s.is_empty()) {
-                env.qua = q.to_string();
-            }
-            return Ok(env.clone());
-        }
-        if !self.service.auto_register {
-            bail!("Uin is not registered.");
-        }
-        let effective_guid = if guid.is_empty() {
-            format!("{:032x}", uin as u64)
-        } else {
-            guid.to_string()
-        };
-        let env = IosAccountEnv {
-            guid: effective_guid,
-            q36: q36.to_string(),
-            qua: qua
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&self.protocol.qua)
-                .to_string(),
-        };
-        map.insert(uin, env.clone());
-        Ok(env)
+        self.accounts
+            .with(uin, reset || self.service.auto_register, |slot| {
+                let previous = slot.as_ref().filter(|_| !reset);
+                let qua = qua
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| previous.map(|account| account.qua.as_str()))
+                    .unwrap_or(&self.protocol.qua)
+                    .to_owned();
+                let guid = if guid.is_empty() {
+                    previous
+                        .map(|account| account.guid.clone())
+                        .unwrap_or_else(|| format!("{:032x}", uin as u64))
+                } else {
+                    guid.to_ascii_lowercase()
+                };
+                let q36 = if q36.is_empty() {
+                    previous
+                        .map(|account| account.q36.clone())
+                        .unwrap_or_default()
+                } else {
+                    q36.to_ascii_lowercase()
+                };
+                let uin_str = uin.to_string();
+                let existed = slot.is_some();
+                if !reset
+                    && let Some(account) = slot.as_mut()
+                    && account.qua == qua
+                    && account.guid == guid
+                    && (account.q36.is_empty() || account.q36 == q36)
+                {
+                    // QIMEI may arrive after the first request. Preserve this runtime's callbacks.
+                    account
+                        .signer
+                        .ensure_init(&qua, &uin_str, &guid, &q36)
+                        .map_err(ios_error)?;
+                    account.q36 = q36;
+                    return operation(account, existed);
+                }
+
+                let mut signer = self.load_signer()?;
+                signer
+                    .ensure_init(&qua, &uin_str, &guid, &q36)
+                    .map_err(ios_error)?;
+                self.callbacks.clear_account(uin);
+                let account = slot.insert(IosAccount {
+                    guid,
+                    q36,
+                    qua,
+                    signer,
+                });
+                operation(account, existed)
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -607,37 +663,79 @@ impl IosSessionManager {
         guid: &str,
         q36: &str,
         qua: Option<&str>,
-    ) -> Result<IosSignOutput> {
-        let env = self.resolve_env(uin, guid, q36, qua)?;
-        let uin_str = uin.to_string();
-        let mut signer = self.signer.lock().unwrap_or_else(|e| e.into_inner());
-        signer.sign(cmd, body, seq, &env.qua, &uin_str, &env.guid, &env.q36)
+    ) -> Result<IosSignOutput, BackendError> {
+        self.with_account(uin, guid, q36, qua, false, |account, _| {
+            let mut output = account
+                .signer
+                .sign(
+                    cmd,
+                    body,
+                    seq,
+                    &account.qua,
+                    &uin.to_string(),
+                    &account.guid,
+                    &account.q36,
+                )
+                .map_err(ios_error)?;
+            self.callbacks.publish(uin, &mut output.callbacks);
+            Ok(output)
+        })
     }
 
-    pub fn submit(&self, cmd: &str, body: &[u8], callback_id: i64) -> Result<Vec<SsoPacket>> {
-        let mut signer = self.signer.lock().unwrap_or_else(|e| e.into_inner());
-        signer.submit(cmd, body, callback_id)
+    pub fn submit(
+        &self,
+        uin: Option<i64>,
+        cmd: &str,
+        body: &[u8],
+        id: i64,
+    ) -> Result<Vec<SsoPacket>, BackendError> {
+        let owner = self.callbacks.owner(id).ok_or_else(unknown_callback)?;
+        if uin.is_some_and(|uin| uin != owner) {
+            return Err(unknown_callback());
+        }
+        self.accounts.with(owner, false, |slot| {
+            let account = slot.as_mut().ok_or(BackendError::NotRegistered)?;
+            // Consume inside the account lock. A reset or another submit may have retired the ID.
+            let sdk_id = self.callbacks.take(owner, id, cmd)?;
+            let mut packets = account
+                .signer
+                .submit(cmd, body, sdk_id)
+                .map_err(ios_error)?;
+            self.callbacks.publish(owner, &mut packets);
+            Ok(packets)
+        })
     }
 
-    pub fn request_token(&self, uin: i64, guid: &str, q36: &str) -> Result<Vec<SsoPacket>> {
-        let env = self.resolve_env(uin, guid, q36, None)?;
-        let uin_str = uin.to_string();
-        let mut signer = self.signer.lock().unwrap_or_else(|e| e.into_inner());
-        signer.ensure_init(&env.qua, &uin_str, &env.guid, &env.q36)?;
-        signer.request_token()
+    pub fn request_token(
+        &self,
+        uin: i64,
+        guid: &str,
+        q36: &str,
+    ) -> Result<Vec<SsoPacket>, BackendError> {
+        self.with_account(uin, guid, q36, None, false, |account, _| {
+            let mut packets = account.signer.request_token().map_err(ios_error)?;
+            self.callbacks.publish(uin, &mut packets);
+            Ok(packets)
+        })
     }
 
-    pub fn cmd_whitelist(&self) -> Result<Vec<String>> {
-        let mut signer = self.signer.lock().unwrap_or_else(|e| e.into_inner());
-        signer.cmd_whitelist()
+    pub fn cmd_whitelist(&self, uin: Option<i64>) -> Result<Vec<String>, BackendError> {
+        let Some(uin) = uin.or_else(|| self.accounts.only_account()) else {
+            return Ok(self.protocol.cmd_whitelist.clone());
+        };
+        self.accounts.with(uin, false, |slot| {
+            slot.as_mut()
+                .ok_or(BackendError::NotRegistered)?
+                .signer
+                .cmd_whitelist()
+                .map_err(ios_error)
+        })
     }
 
-    pub fn est(&self, uin: i64, guid: &str, q36: &str) -> Result<Vec<u8>> {
-        let env = self.resolve_env(uin, guid, q36, None)?;
-        let uin_str = uin.to_string();
-        let mut signer = self.signer.lock().unwrap_or_else(|e| e.into_inner());
-        signer.ensure_init(&env.qua, &uin_str, &env.guid, &env.q36)?;
-        signer.est(&uin_str)
+    pub fn est(&self, uin: i64, guid: &str, q36: &str) -> Result<Vec<u8>, BackendError> {
+        self.with_account(uin, guid, q36, None, false, |account, _| {
+            account.signer.est(&uin.to_string()).map_err(ios_error)
+        })
     }
 
     pub fn lite_sign(
@@ -647,12 +745,13 @@ impl IosSessionManager {
         body: &[u8],
         guid: &str,
         q36: &str,
-    ) -> Result<Vec<u8>> {
-        let env = self.resolve_env(uin, guid, q36, None)?;
-        let uin_str = uin.to_string();
-        let mut signer = self.signer.lock().unwrap_or_else(|e| e.into_inner());
-        signer.ensure_init(&env.qua, &uin_str, &env.guid, &env.q36)?;
-        signer.lite_sign(&uin_str, cmd, body)
+    ) -> Result<Vec<u8>, BackendError> {
+        self.with_account(uin, guid, q36, None, false, |account, _| {
+            account
+                .signer
+                .lite_sign(&uin.to_string(), cmd, body)
+                .map_err(ios_error)
+        })
     }
 }
 

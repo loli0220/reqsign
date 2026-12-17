@@ -4,9 +4,8 @@ key = ""
 # key_env = "REQSIGN_KEY"
 auto_register = true
 black_list = []
-share_token = false
+# Maximum retained account sessions per desktop or iOS instance.
 count = 4
-reload_interval = 40
 debug = false
 
 [server]

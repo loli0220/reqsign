@@ -1070,7 +1070,7 @@ impl MacPcSigner {
             let r = self.ctx.storage_read_cb;
             let w = self.ctx.storage_write_cb;
             let f = self.ctx.storage_free_cb;
-            let _ = self.call_arm64(IMAGE_BASE + reg_storage, &[r, w, f]);
+            self.call_arm64(IMAGE_BASE + reg_storage, &[r, w, f])?;
         }
         if let Some(init_va) = self.targets.fekit_init_va {
             let s_empty = self.alloc_cstr("")?;
@@ -1096,10 +1096,11 @@ impl MacPcSigner {
             self.ctx.heap.free(s_qua);
             self.ctx.heap.free(s_uin);
             self.ctx.heap.free(s_guid);
+            init_res?;
         }
         if let Some(reg_chan) = self.targets.reg_channel_va {
             let cb = self.ctx.channel_cb;
-            let _ = self.call_arm64(IMAGE_BASE + reg_chan, &[cb]);
+            self.call_arm64(IMAGE_BASE + reg_chan, &[cb])?;
         }
         self.initialized_for = Some(key);
         Ok(())
@@ -1114,7 +1115,7 @@ impl MacPcSigner {
         uin: &str,
         guid: &str,
     ) -> Result<PcSignOutput> {
-        let _ = self.ensure_init(qua, uin, guid);
+        self.ensure_init(qua, uin, guid)?;
 
         let cmd_ptr = self.alloc_cstr(cmd)?;
         let src_ptr = self
@@ -5153,10 +5154,11 @@ impl IosSigner {
                 eprintln!("[ios] initSDKWithContext finished!");
             }
             self.initialized = true;
-        } else if let Some(upd_imp) =
-            self.ctx
+        } else {
+            let upd_imp = self
+                .ctx
                 .lookup_internal_imp(self.fgesdk_cls, "updateInfoWithContext:", true)
-        {
+                .context("FGESDK missing updateInfoWithContext:")?;
             self.call_arm64_stack(upd_imp, &[self.fgesdk_cls, 0, ctx_obj], &[])?;
         }
         self.last_ctx_key = Some(key);

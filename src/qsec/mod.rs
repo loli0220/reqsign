@@ -14,7 +14,7 @@ use crate::emu::elf::ArmAbi;
 use crate::emu::jni::JniContext;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 use crate::native::{NativeRuntime, NativeState};
-use crate::qsec::jni_impl::{QSecJni, SsoPacket, build_system_props};
+use crate::qsec::jni_impl::{CallbackHandles, QSecJni, SsoPacket, build_system_props};
 
 pub struct SharedVmAssets {
     pub abi: ArmAbi,
@@ -164,6 +164,7 @@ pub struct QSecVm {
     emu: Runtime,
     pub initialized: bool,
     pub unique_instances: HashMap<String, u64>,
+    pending_callbacks: CallbackHandles,
 }
 
 impl QSecVm {
@@ -206,6 +207,7 @@ impl QSecVm {
             emu: Runtime::Emulated(emu),
             initialized: false,
             unique_instances: HashMap::new(),
+            pending_callbacks: CallbackHandles::default(),
         })
     }
 
@@ -219,6 +221,7 @@ impl QSecVm {
             emu: Runtime::Native(NativeRuntime::load(assets, env_data)?),
             initialized: false,
             unique_instances: HashMap::new(),
+            pending_callbacks: CallbackHandles::default(),
         })
     }
 
@@ -236,28 +239,6 @@ impl QSecVm {
         Ok(())
     }
 
-    pub fn update_env(&mut self, env_data: &EnvData) -> Result<()> {
-        let old_uin = self.emu.ctx().bridge.env_data.uin;
-        {
-            let b = &mut self.emu.ctx_mut().bridge;
-            b.env_data = env_data.clone();
-            b.uin = env_data.uin.to_string();
-            b.guid = env_data.guid.to_lowercase();
-            b.qimei36 = env_data.qimei36.to_lowercase();
-            if !env_data.o3did.is_empty() {
-                b.o3did = env_data.o3did.clone();
-            }
-            if !env_data.seed.is_empty() {
-                b.seed = env_data.seed.clone();
-            }
-        }
-        if old_uin != env_data.uin {
-            let uin_str = env_data.uin.to_string();
-            let _ = api::fekit_change_uin(self, &uin_str);
-        }
-        Ok(())
-    }
-
     pub fn set_qimei36(&mut self, qimei36: &str) {
         if !qimei36.is_empty() {
             let low = qimei36.to_lowercase();
@@ -272,7 +253,15 @@ impl QSecVm {
     }
 
     pub fn drain_packets(&mut self) -> Vec<SsoPacket> {
-        std::mem::take(&mut self.emu.ctx_mut().bridge.packets)
+        let mut packets = std::mem::take(&mut self.emu.ctx_mut().bridge.packets);
+        self.pending_callbacks
+            .publish(self.emu.ctx().bridge.env_data.uin, &mut packets);
+        packets
+    }
+
+    pub(crate) fn take_callback(&mut self, id: i64, cmd: &str) -> Option<i64> {
+        self.pending_callbacks
+            .take(self.emu.ctx().bridge.env_data.uin, id, cmd)
     }
 
     pub fn unique_instance(&mut self, class_name: &str) -> u64 {

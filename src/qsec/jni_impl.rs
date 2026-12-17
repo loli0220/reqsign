@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{DeviceConfig, EnvData};
@@ -15,6 +16,96 @@ pub struct SsoPacket {
     pub body: String,
     #[serde(rename = "callbackId", alias = "callback_id")]
     pub callback_id: i64,
+}
+
+fn next_callback_handle() -> i64 {
+    // Each process has its own sequence. Leave room for increments within the JS integer range.
+    static NEXT: LazyLock<AtomicI64> =
+        LazyLock::new(|| AtomicI64::new(fastrand::i64((1_i64 << 52)..(3_i64 << 51))));
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+struct PendingCallback {
+    uin: i64,
+    sdk_id: i64,
+    command: String,
+}
+
+#[derive(Default)]
+pub(crate) struct CallbackHandles(HashMap<i64, PendingCallback>);
+
+impl CallbackHandles {
+    pub(crate) fn publish(&mut self, uin: i64, packets: &mut [SsoPacket]) {
+        for packet in packets {
+            if packet.callback_id >= 0 {
+                let id = next_callback_handle();
+                self.0.insert(
+                    id,
+                    PendingCallback {
+                        uin,
+                        sdk_id: packet.callback_id,
+                        command: packet.cmd.clone(),
+                    },
+                );
+                packet.callback_id = id;
+            }
+        }
+    }
+
+    pub(crate) fn owner(&self, id: i64) -> Option<i64> {
+        self.0.get(&id).map(|pending| pending.uin)
+    }
+
+    pub(crate) fn take(&mut self, uin: i64, id: i64, command: &str) -> Option<i64> {
+        let pending = self.0.get(&id)?;
+        if pending.uin != uin || pending.command != command {
+            return None;
+        }
+        self.0.remove(&id).map(|pending| pending.sdk_id)
+    }
+
+    pub(crate) fn clear_account(&mut self, uin: i64) {
+        self.0.retain(|_, pending| pending.uin != uin);
+    }
+}
+
+#[cfg(test)]
+mod callback_tests {
+    use super::*;
+
+    #[test]
+    fn callback_handles_follow_their_account_and_runtime_generation() {
+        let packet = |id| SsoPacket {
+            cmd: "test.callback".into(),
+            body: String::new(),
+            callback_id: id,
+        };
+        let mut handles = CallbackHandles::default();
+        let mut first = [packet(5), packet(-1)];
+        let mut second = [packet(5)];
+        handles.publish(10, &mut first);
+        handles.publish(20, &mut second);
+        let first_id = first[0].callback_id;
+        let second_id = second[0].callback_id;
+        assert_ne!(first_id, second_id);
+        assert_eq!(first[1].callback_id, -1);
+        assert!(first_id < (1_i64 << 53));
+        assert_eq!(handles.owner(first_id), Some(10));
+        assert_eq!(handles.take(20, first_id, "test.callback"), None);
+        assert_eq!(handles.take(20, second_id, "other.command"), None);
+        assert_eq!(handles.take(20, second_id, "test.callback"), Some(5));
+        assert_eq!(handles.take(20, second_id, "test.callback"), None);
+        handles.clear_account(10);
+        assert_eq!(handles.owner(first_id), None);
+        let mut renewed = [packet(5)];
+        handles.publish(10, &mut renewed);
+        assert_ne!(renewed[0].callback_id, first_id);
+        assert_eq!(handles.take(10, first_id, "test.callback"), None);
+        assert_eq!(
+            handles.take(10, renewed[0].callback_id, "test.callback"),
+            Some(5)
+        );
+    }
 }
 
 #[derive(Debug, Clone, Default)]
