@@ -1,4 +1,5 @@
 pub mod elf_x64;
+pub(crate) mod installer;
 pub mod macho_arm64;
 pub mod pe_x64;
 pub mod x86_emu;

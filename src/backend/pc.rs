@@ -92,6 +92,7 @@ impl LocalPcBackend {
     pub fn load(
         name: Option<String>,
         wrapper_path: &Path,
+        source_path: &Path,
         qua_override: Option<String>,
         blacklist: HashSet<i64>,
         debug: bool,
@@ -151,7 +152,7 @@ impl LocalPcBackend {
             platform,
             mode: "local",
             engine: pc_engine(platform),
-            source: wrapper_path.display().to_string(),
+            source: source_path.display().to_string(),
             protocol,
             capabilities: BackendCapabilities::pc_only(),
         };

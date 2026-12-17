@@ -367,7 +367,6 @@ fn write_raw_json_response(
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
-        502 => "Bad Gateway",
         504 => "Gateway Timeout",
         _ => "Internal Server Error",
     };

@@ -320,7 +320,7 @@ pub(crate) fn validate_secret_token(token: &str, source: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn read_secret_env(name: &str) -> Result<String> {
+fn read_secret_env(name: &str) -> Result<String> {
     if name.is_empty() || name.contains(['=', '\0']) {
         bail!("Invalid secret key environment variable name");
     }
@@ -433,19 +433,6 @@ pub(crate) struct PcSignBackendConfig {
     pub ipa: Option<PathBuf>,
     /// Optional iOS device family (`"iphone"` or `"ipad"`) when using `ipa`.
     pub device: Option<String>,
-    /// Optional external signing service URL (mutually exclusive with `wrapper` and `ipa`).
-    pub url: Option<String>,
-    pub token_env: Option<String>,
-    #[serde(default)]
-    pub api: PcSignApi,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum PcSignApi {
-    LagrangeV1,
-    #[default]
-    LagrangeV2,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -458,16 +445,11 @@ pub(crate) struct InstanceConfig {
     pub ipa: Option<PathBuf>,
     /// Local PC QQNT `wrapper.node` path (Linux ELF x86_64, Windows PE x86_64, or macOS Mach-O ARM64).
     pub wrapper: Option<PathBuf>,
-    /// Remote Lagrange V1/V2 signing service URL.
-    pub url: Option<String>,
-    /// Environment variable containing Bearer token for remote `url` backends.
-    pub token_env: Option<String>,
-    /// Remote signing API format (`lagrange_v2` default, or `lagrange_v1`).
-    #[serde(default)]
-    pub api: PcSignApi,
+    /// Local desktop QQ installer (`.deb`, `.exe`, or `.dmg`).
+    pub installer: Option<PathBuf>,
     /// iOS device family when using `ipa` (`"both"` default, `"iphone"`, or `"ipad"`).
     pub device: Option<String>,
-    /// Optional QUA override (required for `url`, optional for `ipa`/`wrapper`).
+    /// Optional full QUA for `ipa`, `wrapper`, or `installer`. With `installer` it must match the package.
     pub qua: Option<String>,
     pub qq_config: Option<PathBuf>,
     pub dtconfig: Option<PathBuf>,
@@ -505,10 +487,10 @@ impl ServiceFile {
                 + usize::from(instance.base_path.is_some())
                 + usize::from(instance.ipa.is_some())
                 + usize::from(instance.wrapper.is_some())
-                + usize::from(instance.url.is_some());
+                + usize::from(instance.installer.is_some());
             if source_count != 1 {
                 bail!(
-                    "Instance {name:?} requires exactly one of apk, base_path, ipa, wrapper, or url"
+                    "Instance {name:?} requires exactly one of apk, base_path, ipa, wrapper, or installer"
                 );
             }
             if instance.dtconfig.is_some() && instance.apk.is_none() {
@@ -523,24 +505,19 @@ impl ServiceFile {
             if instance.device.is_some() && instance.ipa.is_none() {
                 bail!("Instance {name:?} field `device` requires `ipa`");
             }
-            if instance.token_env.is_some() && instance.url.is_none() {
-                bail!("Instance {name:?} field `token_env` requires `url`");
-            }
-            if instance.url.is_some() && instance.qua.is_none() {
-                bail!("Instance {name:?} with `url` requires `qua`");
-            }
             if instance.qua.is_some()
                 && instance.ipa.is_none()
                 && instance.wrapper.is_none()
-                && instance.url.is_none()
+                && instance.installer.is_none()
             {
-                bail!("Instance {name:?} field `qua` applies to ipa, wrapper, or url");
+                bail!("Instance {name:?} field `qua` applies to ipa, wrapper, or installer");
             }
             for asset in [
                 &mut instance.apk,
                 &mut instance.base_path,
                 &mut instance.ipa,
                 &mut instance.wrapper,
+                &mut instance.installer,
                 &mut instance.qq_config,
                 &mut instance.dtconfig,
             ]
@@ -708,11 +685,12 @@ name = "mac-55173"
 wrapper = "pc/mac/wrapper.node"
 
 [[instances]]
-name = "remote-win"
-url = "https://sign.example.com/api/sign/sec-sign"
+name = "windows-52892"
+installer = "packages/QQ-x64.exe"
+
+[[pc_sign.backends]]
+wrapper = "pc/windows/wrapper.node"
 qua = "V1_WIN_NQ_9.9.35_52892_GW_B"
-api = "lagrange_v2"
-token_env = "REMOTE_SIGN_TOKEN"
 "#;
         let parsed: ServiceFile = toml::from_str(valid_toml).unwrap();
         let file = parsed
@@ -730,8 +708,12 @@ token_env = "REMOTE_SIGN_TOKEN"
             Some(Path::new("/srv/reqsign/pc/linux/wrapper.node"))
         );
         assert_eq!(
-            file.instances[6].url.as_deref(),
-            Some("https://sign.example.com/api/sign/sec-sign")
+            file.instances[6].installer.as_deref(),
+            Some(Path::new("/srv/reqsign/packages/QQ-x64.exe"))
+        );
+        assert_eq!(
+            file.pc_sign.unwrap().backends[0].wrapper.as_deref(),
+            Some(Path::new("/srv/reqsign/pc/windows/wrapper.node"))
         );
 
         let invalid_cases = [
@@ -742,16 +724,16 @@ name = "bad-two-sources"
 base_path = "txlib/9.3.90"
 wrapper = "wrapper.node"
 "#,
+            r#"
+[[instances]]
+name = "bad-two-pc-sources"
+installer = "QQ.exe"
+wrapper = "wrapper.node"
+"#,
             // No source
             r#"
 [[instances]]
 name = "bad-empty"
-"#,
-            // url without qua
-            r#"
-[[instances]]
-name = "bad-remote"
-url = "https://sign.example.com/sign"
 "#,
             // device without ipa
             r#"
@@ -759,13 +741,6 @@ url = "https://sign.example.com/sign"
 name = "bad-device"
 wrapper = "wrapper.node"
 device = "ipad"
-"#,
-            // token_env without url
-            r#"
-[[instances]]
-name = "bad-token"
-wrapper = "wrapper.node"
-token_env = "SOME_TOKEN"
 "#,
             // Duplicate names
             r#"
@@ -786,6 +761,25 @@ wrapper = "wrapper.node"
                     .is_err(),
                 "invalid case #{idx} should have been rejected"
             );
+        }
+    }
+
+    #[test]
+    fn service_file_rejects_external_signing_config() {
+        for table in ["[[instances]]\nname = 'test'", "[[pc_sign.backends]]"] {
+            for (field, value) in [
+                ("url", "'https://sign.example.com/sign'"),
+                ("token_env", "'REMOTE_SIGN_TOKEN'"),
+                ("api", "'lagrange_v2'"),
+            ] {
+                let config = format!("{table}\nwrapper = 'wrapper.node'\n{field} = {value}");
+                let error = toml::from_str::<ServiceFile>(&config).err().unwrap();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("unknown field `{field}`"))
+                );
+            }
         }
     }
 }

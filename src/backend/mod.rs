@@ -1,7 +1,6 @@
 pub mod android;
 pub mod ios;
 pub mod pc;
-pub mod remote;
 
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -56,10 +55,6 @@ impl Platform {
             "mac" | "macos" | "osx" | "darwin" => Some(Self::Mac),
             _ => None,
         }
-    }
-
-    pub fn matches_label(self, label: &str) -> bool {
-        Self::parse(label) == Some(self)
     }
 
     /// Parse a full QQ QUA string into `(Platform, version_tag)`.
@@ -257,7 +252,6 @@ pub enum BackendError {
     MissingDeviceInfo,
     Unsupported(&'static str),
     Timeout(String),
-    BadGateway(String),
     Internal(String),
 }
 
@@ -270,7 +264,6 @@ impl BackendError {
             Self::NotRegistered => 404,
             Self::Unsupported(_) => 400,
             Self::Timeout(_) => 504,
-            Self::BadGateway(_) => 502,
             Self::Internal(_) => 500,
         }
     }
@@ -282,7 +275,7 @@ impl BackendError {
             Self::Blacklisted | Self::NotRegistered | Self::MissingDeviceInfo => 1,
             Self::Unsupported(_) => -1,
             Self::Timeout(_) => 1,
-            Self::BadGateway(_) | Self::Internal(_) => -1,
+            Self::Internal(_) => -1,
         }
     }
 }
@@ -298,7 +291,6 @@ impl fmt::Display for BackendError {
             }
             Self::Unsupported(op) => write!(f, "{op} is not supported by this backend."),
             Self::Timeout(m) => write!(f, "{m}"),
-            Self::BadGateway(m) => write!(f, "{m}"),
             Self::Internal(m) => write!(f, "{m}"),
         }
     }
@@ -306,7 +298,7 @@ impl fmt::Display for BackendError {
 
 impl std::error::Error for BackendError {}
 
-/// Unified interface implemented by every signing backend (Android, iOS, PC, Remote Proxy).
+/// Unified interface implemented by the Android, iOS, and PC signing backends.
 pub trait SignBackend: Send + Sync {
     fn meta(&self) -> &BackendMeta;
 
@@ -735,17 +727,23 @@ impl BackendRegistry {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    struct DummyBackend {
+    pub(crate) struct DummyBackend {
         meta: BackendMeta,
         uins: HashSet<i64>,
     }
 
     impl DummyBackend {
-        fn new(name: &str, platform: Platform, version: &str, code: &str, qua: &str) -> Arc<Self> {
+        pub(crate) fn new(
+            name: &str,
+            platform: Platform,
+            version: &str,
+            code: &str,
+            qua: &str,
+        ) -> Arc<Self> {
             Arc::new(Self {
                 meta: BackendMeta {
                     name: name.into(),

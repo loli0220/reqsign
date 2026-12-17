@@ -10,21 +10,30 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"
+ar = "0.9"
+bzip2 = "0.6"
 clap = { version = "4.6.10", features = ["derive"] }
+dmg = { package = "dmg-core", version = "0.1.5" }
 dynarmic-sys-mythrax = "0.3.7"
 fastrand = "2.5.0"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+hfsplus = "0.5.1"
 httparse = "1.10.1"
 libc = "0.2.191"
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
 md-5 = "0.11.0"
+object = { version = "0.40", default-features = false, features = ["read_core", "pe", "std"] }
 percent-encoding = "2.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sevenz-rust2 = { version = "0.28", default-features = false }
 subtle = "2.6.1"
+tar = { version = "0.4", default-features = false }
 tempfile = "3.27"
 toml = "1.2.3"
 unicorn-engine = { version = "2.1", default-features = false, features = ["arch_aarch64", "arch_x86"] }
-ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zstd = { version = "0.13", default-features = false }
 
 [profile.release]
 opt-level = 3

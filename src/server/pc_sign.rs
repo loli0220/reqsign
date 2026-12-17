@@ -185,23 +185,19 @@ pub(super) fn error(status: u16, message: &str) -> (u16, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::remote::RemoteProxyBackend;
-    use crate::config::PcSignApi;
+    use crate::backend::Platform;
+    use crate::backend::tests::DummyBackend;
 
     #[test]
     fn v2_gateway_enforces_auth_and_lists_backends() {
         let mut reg = BackendRegistry::new();
-        reg.register(
-            RemoteProxyBackend::new(
-                Some("linux-test".into()),
-                "V1_LNX_NQ_3.2.33_52892_GW_B".into(),
-                "http://127.0.0.1:19999/api/sign/sec-sign",
-                None,
-                PcSignApi::LagrangeV2,
-                HashSet::new(),
-            )
-            .unwrap(),
-        )
+        reg.register(DummyBackend::new(
+            "linux-test",
+            Platform::Linux,
+            "3.2.33",
+            "52892",
+            "V1_LNX_NQ_3.2.33_52892_GW_B",
+        ))
         .unwrap();
         let reg = Arc::new(reg);
 

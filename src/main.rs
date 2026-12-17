@@ -21,7 +21,6 @@ use std::time::Instant;
 use crate::backend::android::AndroidBackend;
 use crate::backend::ios::IosBackend;
 use crate::backend::pc::LocalPcBackend;
-use crate::backend::remote::RemoteProxyBackend;
 use crate::backend::{BackendRegistry, Platform, SignBackend};
 use crate::config::{
     EnvData, InstanceConfig, PcSignBackendConfig, QSignConfig, QqConfig, ServiceConfig, ServiceFile,
@@ -74,7 +73,11 @@ struct Cli {
     #[arg(long = "pc-wrapper", value_name = "WRAPPER_NODE")]
     pc_wrappers: Vec<PathBuf>,
 
-    /// Optional QUA override when using a single --pc-wrapper without sibling metadata
+    /// Local PC QQ installer (.deb, .exe, or .dmg, repeatable)
+    #[arg(long = "pc-installer", value_name = "INSTALLER")]
+    pc_installers: Vec<PathBuf>,
+
+    /// Optional QUA for a single PC source. Must match the package when using --pc-installer
     #[arg(long = "pc-qua", value_name = "QUA")]
     pc_qua: Option<String>,
 
@@ -123,7 +126,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Action {
-    /// Inspect an APK, IPA, HAP, HSP, or HarmonyOS App Pack
+    /// Inspect an APK, IPA, HAP, HSP, HarmonyOS App Pack, or PC installer
     Inspect { package: PathBuf },
 
     /// Extract QQ signing assets from an APK or IPA
@@ -151,6 +154,8 @@ fn main() -> Result<()> {
         Some(Action::Inspect { package }) => {
             if ios::is_ipa_path(&package) {
                 let report = ios::inspect_ipa(&package)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if let Some(report) = pc::installer::inspect(&package)? {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 let report = apk::inspect(&package)?;
@@ -214,8 +219,9 @@ fn main() -> Result<()> {
     service.resolve_key(cli.key)?;
     service.validate()?;
 
-    if cli.pc_qua.is_some() && cli.pc_wrappers.len() != 1 {
-        bail!("--pc-qua requires exactly one --pc-wrapper");
+    let pc_source_count = cli.pc_wrappers.len() + cli.pc_installers.len();
+    if cli.pc_qua.is_some() && pc_source_count != 1 {
+        bail!("--pc-qua requires one PC source specified with --pc-wrapper or --pc-installer");
     }
     if cli.dtconfig.is_some() && cli.apks.len() != 1 {
         bail!("--dtconfig requires exactly one --apk");
@@ -224,10 +230,25 @@ fn main() -> Result<()> {
         bail!("--qq-config can only be used with a single --apk or --basePath");
     }
 
-    // Smoke-test shortcuts for PC wrappers or iOS IPAs
+    let cli_pc_instances: Vec<_> = cli
+        .pc_wrappers
+        .into_iter()
+        .map(|path| InstanceConfig {
+            wrapper: Some(path),
+            qua: cli.pc_qua.clone(),
+            ..InstanceConfig::default()
+        })
+        .chain(cli.pc_installers.into_iter().map(|path| InstanceConfig {
+            installer: Some(path),
+            qua: cli.pc_qua.clone(),
+            ..InstanceConfig::default()
+        }))
+        .collect();
+
+    // Smoke-test shortcuts for PC and iOS packages
     if cli.smoke_test {
-        if !cli.pc_wrappers.is_empty() {
-            return run_pc_smoke_test(&cli.pc_wrappers, cli.pc_qua.as_deref(), service.debug);
+        if !cli_pc_instances.is_empty() {
+            return run_pc_smoke_test(&cli_pc_instances, service.debug);
         }
         if !cli.ipas.is_empty() {
             let families: &[IosDeviceFamily] = match cli.ios_device {
@@ -245,7 +266,7 @@ fn main() -> Result<()> {
     let has_cli_assets = !cli.apks.is_empty()
         || !cli.base_paths.is_empty()
         || !cli.ipas.is_empty()
-        || !cli.pc_wrappers.is_empty();
+        || !cli_pc_instances.is_empty();
 
     // When CLI asset flags are given without an explicit `--config`, serve only the requested CLI
     // assets (still respecting service settings like `key` / `server` from `./config.toml`).
@@ -296,15 +317,8 @@ fn main() -> Result<()> {
             });
         }
     }
-    // Append CLI PC wrappers
-    for wrapper in &cli.pc_wrappers {
-        instances.push(InstanceConfig {
-            name: String::new(), // auto-derived from platform + build
-            wrapper: Some(wrapper.clone()),
-            qua: cli.pc_qua.clone(),
-            ..InstanceConfig::default()
-        });
-    }
+    // CLI PC instance names are derived from the platform and build.
+    instances.extend(cli_pc_instances);
 
     let has_legacy_pc = pc_sign.as_ref().is_some_and(|pc| !pc.backends.is_empty());
     let use_default_android = instances.is_empty()
@@ -330,7 +344,7 @@ fn main() -> Result<()> {
         .count();
     if cli.smoke_test && total_android_count != 1 {
         bail!(
-            "Select one set of assets with --apk, --basePath, --ipa, or --pc-wrapper for --smoke-test"
+            "Select assets with --apk, --basePath, --ipa, --pc-wrapper, or --pc-installer for --smoke-test"
         );
     }
     if total_android_count > 1 && service.share_token {
@@ -402,12 +416,25 @@ fn main() -> Result<()> {
             continue;
         }
 
-        if let Some(wrapper_path) = &instance.wrapper {
+        let extracted = instance
+            .installer
+            .as_deref()
+            .map(|path| pc::installer::extract(path, instance.qua.as_deref()))
+            .transpose()
+            .with_context(|| format!("Load PC installer for instance {:?}", instance.name))?;
+        let extracted_wrapper = extracted.as_ref().map(|assets| assets.wrapper_path());
+        if let Some(wrapper_path) = extracted_wrapper.as_deref().or(instance.wrapper.as_deref()) {
+            let source = instance.installer.as_deref().unwrap_or(wrapper_path);
+            let qua_override = extracted
+                .as_ref()
+                .map(|assets| assets.qua.clone())
+                .or_else(|| instance.qua.clone());
             let explicit_name = (!instance.name.is_empty()).then_some(instance.name.clone());
             let backend = LocalPcBackend::load(
                 explicit_name,
                 wrapper_path,
-                instance.qua.clone(),
+                source,
+                qua_override.clone(),
                 service.blacklist_set(),
                 service.debug,
             )?;
@@ -417,31 +444,14 @@ fn main() -> Result<()> {
                 backend_arc = LocalPcBackend::load(
                     Some(unique),
                     wrapper_path,
-                    instance.qua.clone(),
+                    source,
+                    qua_override,
                     service.blacklist_set(),
                     service.debug,
                 )?;
             }
             print_registered_backend(backend_arc.as_ref());
             registry.register(backend_arc)?;
-            continue;
-        }
-
-        if let Some(raw_url) = &instance.url {
-            let qua = instance.qua.clone().with_context(|| {
-                format!("Instance {:?} with `url` requires `qua`", instance.name)
-            })?;
-            let explicit_name = (!instance.name.is_empty()).then_some(instance.name.clone());
-            let backend = RemoteProxyBackend::new(
-                explicit_name,
-                qua,
-                raw_url,
-                instance.token_env.as_deref(),
-                instance.api,
-                service.blacklist_set(),
-            )?;
-            print_registered_backend(backend.as_ref());
-            registry.register(backend)?;
             continue;
         }
 
@@ -552,18 +562,13 @@ fn register_legacy_pc_backend(
     ios_cache: &mut HashMap<PathBuf, IosAssets>,
     backend: PcSignBackendConfig,
 ) -> Result<()> {
-    let source_count = usize::from(backend.wrapper.is_some())
-        + usize::from(backend.ipa.is_some())
-        + usize::from(backend.url.is_some());
-    if source_count != 1 {
-        bail!("Each pc_sign.backends entry requires exactly one of `wrapper`, `ipa`, or `url`");
+    if backend.wrapper.is_some() == backend.ipa.is_some() {
+        bail!("Each pc_sign.backends entry requires exactly one of `wrapper` or `ipa`");
     }
     if let Some(wrapper_path) = backend.wrapper {
-        if backend.token_env.is_some() {
-            bail!("Local pc_sign wrapper backend does not accept `token_env`");
-        }
         let loaded = LocalPcBackend::load(
             None,
+            &wrapper_path,
             &wrapper_path,
             backend.qua,
             service.blacklist_set(),
@@ -576,6 +581,7 @@ fn register_legacy_pc_backend(
             LocalPcBackend::load(
                 Some(unique),
                 &wrapper_path,
+                &wrapper_path,
                 Some(loaded.meta().protocol.qua.clone()),
                 service.blacklist_set(),
                 service.debug,
@@ -584,9 +590,6 @@ fn register_legacy_pc_backend(
         print_registered_backend(b.as_ref());
         registry.register_unique_qua(b)?;
     } else if let Some(ipa_path) = backend.ipa {
-        if backend.token_env.is_some() {
-            bail!("Local iOS ipa backend does not accept `token_env`");
-        }
         let family = if let Some(dev) = backend.device.as_deref() {
             IosDeviceFamily::parse(dev).with_context(|| {
                 format!("Invalid iOS device {dev:?} (expected `iphone` or `ipad`)")
@@ -608,34 +611,6 @@ fn register_legacy_pc_backend(
             mgr.protocol.version
         ));
         let b = IosBackend::new(name, mgr, ipa_path.display().to_string());
-        print_registered_backend(b.as_ref());
-        registry.register_unique_qua(b)?;
-    } else {
-        let raw_url = backend.url.unwrap();
-        let qua = backend
-            .qua
-            .context("Remote pc_sign backend requires `qua`")?;
-        let loaded = RemoteProxyBackend::new(
-            None,
-            qua.clone(),
-            &raw_url,
-            backend.token_env.as_deref(),
-            backend.api,
-            service.blacklist_set(),
-        )?;
-        let unique = registry.unique_name(&loaded.meta().name);
-        let b: Arc<dyn SignBackend> = if unique == loaded.meta().name {
-            loaded
-        } else {
-            RemoteProxyBackend::new(
-                Some(unique),
-                qua,
-                &raw_url,
-                backend.token_env.as_deref(),
-                backend.api,
-                service.blacklist_set(),
-            )?
-        };
         print_registered_backend(b.as_ref());
         registry.register_unique_qua(b)?;
     }
@@ -698,13 +673,29 @@ fn sample_env(cfg: &QSignConfig) -> EnvData {
     )
 }
 
-fn run_pc_smoke_test(wrappers: &[PathBuf], qua_override: Option<&str>, debug: bool) -> Result<()> {
+fn run_pc_smoke_test(instances: &[InstanceConfig], debug: bool) -> Result<()> {
     let payload = [0x02u8, 0x03, 0x48, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
-    for wrapper in wrappers {
+    for instance in instances {
         let t0 = Instant::now();
+        let source = instance
+            .installer
+            .as_deref()
+            .or(instance.wrapper.as_deref())
+            .context("Missing PC asset source")?;
+        let extracted = instance
+            .installer
+            .as_deref()
+            .map(|installer| pc::installer::extract(installer, instance.qua.as_deref()))
+            .transpose()?;
+        let extracted_wrapper = extracted.as_ref().map(|assets| assets.wrapper_path());
+        let wrapper = extracted_wrapper.as_deref().unwrap_or(source);
         let mut signer = pc::LocalPcSigner::load(wrapper, debug)
-            .with_context(|| format!("Load PC wrapper {}", wrapper.display()))?;
+            .with_context(|| format!("Load PC assets from {}", source.display()))?;
         let platform = signer.platform();
+        let qua_override = extracted
+            .as_ref()
+            .map(|assets| assets.qua.as_str())
+            .or(instance.qua.as_deref());
         let qua = match qua_override {
             Some(q) => q.to_string(),
             None => pc::detect_qua_near_wrapper(wrapper, platform)
@@ -712,7 +703,7 @@ fn run_pc_smoke_test(wrappers: &[PathBuf], qua_override: Option<&str>, debug: bo
         };
         println!(
             "[pc-smoke] loaded {} ({}, qua={}) in {:?}",
-            wrapper.display(),
+            source.display(),
             platform.as_str(),
             qua,
             t0.elapsed()

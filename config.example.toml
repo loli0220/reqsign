@@ -15,7 +15,7 @@ port = 8080
 workers = 16
 
 # Unified multi-platform, multi-version signing instances.
-# Each entry defines a unique `name` and one source (`apk`, `base_path`, `ipa`, `wrapper`, or `url`).
+# Each entry defines a unique `name` and one local signing source (`apk`, `base_path`, `ipa`, `wrapper`, or `installer`).
 # Paths are relative to this file. All instances run simultaneously in one process.
 #
 # --- Android (APK or extracted directory from `reqsign dump`) ---
@@ -33,35 +33,29 @@ workers = 16
 # name = "ios-9.3.95"
 # ipa = "com.tencent.mqq_9.3.95.ipa" # or extracted dir from `reqsign dump --ipa ...`
 #
-# --- PC QQNT (Linux / Windows / macOS official `wrapper.node`) ---
-# `qua` can be omitted when sibling `package.json` or `major.node` is alongside `wrapper.node`.
+# --- PC QQNT (Linux / Windows / macOS) ---
+# Installers are unpacked by reqsign and supply the QUA automatically.
 # [[instances]]
 # name = "linux-52892"
-# wrapper = "txlib/pc/linux-52892/wrapper.node"
-# qua = "V1_LNX_NQ_3.2.33_52892_GW_B"
+# installer = "packages/QQ_3.2.33_260902_amd64_01.deb"
 #
 # [[instances]]
 # name = "windows-52892"
-# wrapper = "txlib/pc/windows-52892/wrapper.node"
-# qua = "V1_WIN_NQ_9.9.35_52892_GW_B"
+# installer = "packages/QQ_9.9.35_260902_x64_01.exe"
 #
 # [[instances]]
 # name = "mac-52892"
-# wrapper = "txlib/pc/macos-52892/wrapper.node"
-# qua = "V1_MAC_NQ_7.0.1_52892_GW_B"
+# installer = "packages/QQ_7.0.1_260902_01.dmg"
 #
 # [[instances]]
 # name = "mac-55173"
+# installer = "packages/QQ_7.0.5_261202_01.dmg"
+#
+# An already extracted wrapper can be used as a source. A sibling package.json or major.node can supply the QUA.
+# [[instances]]
+# name = "mac-wrapper-55173"
 # wrapper = "txlib/pc/macos-55173/wrapper.node"
 # qua = "V1_MAC_NQ_7.0.5_55173_GW_B"
-#
-# --- Remote Lagrange V1/V2 HTTP proxy (optional) ---
-# [[instances]]
-# name = "remote-mac"
-# url = "https://mac-signer.example/api/sign/sec-sign"
-# qua = "V1_MAC_NQ_7.0.5_55173_GW_B"
-# token_env = "REQSIGN_MAC_55173_TOKEN"
-# api = "lagrange_v2" # or "lagrange_v1"
 
 # Optional `[pc_sign]` section (backwards-compatible; useful if you want a separate key for `/api/sign/*`).
 # [pc_sign]

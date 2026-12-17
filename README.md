@@ -8,8 +8,7 @@ A standalone **Rust** multi-platform, multi-version signing service for **QQ** w
 |---|---|---|---|
 | **Android** (ARM64 / Watch ARM32) | Official `.apk` or `dump` directory | QSign / Yogurt Android (`/sign`, `/energy`, `/get_tlv553`) & Lagrange V2 | Automatically uses built-in pure-Rust native ARM64 loader on ARM64 Linux and Dynarmic JIT elsewhere — zero external `.so` dependencies |
 | **iPhone / iPad** | Decrypted `.ipa` or `dump --ipa` directory | QSign & Lagrange V2 (`V1_IPH_SQ_*` / `V1_IPD_SQ_*`) | A single `[[instances]]` entry enables both iPhone and iPad by default |
-| **Linux / Windows / macOS** (QQNT) | Extracted official `wrapper.node` | Lagrange V2 (`/api/sign/sec-sign`) & QSign | 100% local signing — no external sign server, Wine, or Darling required |
-| **Remote Proxy** | External Lagrange V1/V2 URL | Lagrange V2 & QSign | Optional forwarding for specific QUAs |
+| **Linux / Windows / macOS** (QQNT) | Official `.deb`, `.exe`, `.dmg`, or extracted `wrapper.node` | Lagrange V2 (`/api/sign/sec-sign`) & QSign | Local signing |
 
 ## Quick Start
 
@@ -35,7 +34,8 @@ cp config.example.toml config.toml
 ./target/release/reqsign dump --ipa com.tencent.mqq_9.3.95.ipa --output txlib/ios-9.3.95
 ./target/release/reqsign --ipa txlib/ios-9.3.95
 
-# PC (Linux / Windows / macOS): point to the extracted wrapper.node
+# PC (Linux / Windows / macOS)
+./target/release/reqsign --pc-installer QQ_7.0.5_261202_01.dmg
 ./target/release/reqsign --pc-wrapper txlib/pc/linux-52892/wrapper.node
 
 # Inspect package metadata or run a local signing smoke test
@@ -73,18 +73,23 @@ ipa = "txlib/ios-9.3.95"
 # Multiple PC platforms and versions
 [[instances]]
 name = "linux-52892"
-wrapper = "txlib/pc/linux-52892/wrapper.node"
-qua = "V1_LNX_NQ_3.2.33_52892_GW_B"
+installer = "packages/QQ_3.2.33_260902_amd64_01.deb"
 
 [[instances]]
 name = "windows-52892"
-wrapper = "txlib/pc/windows-52892/wrapper.node"
-qua = "V1_WIN_NQ_9.9.35_52892_GW_B"
+installer = "packages/QQ_9.9.35_260902_x64_01.exe"
 
 [[instances]]
 name = "mac-55173"
-wrapper = "txlib/pc/macos-55173/wrapper.node"
-qua = "V1_MAC_NQ_7.0.5_55173_GW_B"
+installer = "packages/QQ_7.0.5_261202_01.dmg"
+```
+
+`installer` uses reqsign's built-in extractors to read the QUA from `package.json` and unpack the matching `wrapper.node` into a temporary directory during startup. The Linux and Windows backends use x86_64 builds. The Windows installer must contain the QQ 7z resource. The macOS installer must contain an HFS+ volume and a wrapper with an ARM64 slice. If you set `qua`, it must match the installer. Use `wrapper` as the source if you already have an extracted `wrapper.node`.
+
+Use `inspect` to read the platform, version, and QUA from an installer without starting a backend.
+
+```bash
+./target/release/reqsign inspect QQ_7.0.5_261202_01.dmg
 ```
 
 You can also combine multiple platforms and versions directly via repeatable CLI flags:
@@ -94,9 +99,9 @@ You can also combine multiple platforms and versions directly via repeatable CLI
   --basePath txlib/9.5.0 \
   --basePath txlib/9.3.90 \
   --ipa txlib/ios-9.3.95 \
-  --pc-wrapper txlib/pc/linux-52892/wrapper.node \
-  --pc-wrapper txlib/pc/windows-52892/wrapper.node \
-  --pc-wrapper txlib/pc/macos-55173/wrapper.node
+  --pc-installer packages/QQ_3.2.33_260902_amd64_01.deb \
+  --pc-installer packages/QQ_9.9.35_260902_x64_01.exe \
+  --pc-installer packages/QQ_7.0.5_261202_01.dmg
 ```
 
 > Backwards compatibility: existing `[pc_sign]` and `[mac_sign]` sections remain fully supported.
@@ -127,6 +132,7 @@ Protect all signing endpoints using constant-time key verification (keys must be
 - `--host HOST` / `--port PORT` / `--key SECRET`: override listen host (e.g. `0.0.0.0`), port, and API key.
 - `--backend auto|native|dynarmic`: select Android execution mode (`auto` uses the built-in pure-Rust native ARM64 loader on ARM64 Linux for ARM64 APKs and Dynarmic JIT elsewhere; zero external runtime `.so` files required).
 - `--ios-device both|iphone|ipad`: choose which iOS device families to load for CLI `--ipa` (default: `both`).
+- `--pc-installer PATH` loads a PC `.deb`, `.exe`, or `.dmg`. Repeat it to load multiple instances. `--pc-qua QUA` checks the detected QUA when specifying a single installer.
 
 ## HTTP API Reference
 
