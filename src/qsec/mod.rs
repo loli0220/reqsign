@@ -242,9 +242,17 @@ impl QSecVm {
     pub fn set_qimei36(&mut self, qimei36: &str) {
         if !qimei36.is_empty() {
             let low = qimei36.to_lowercase();
-            let b = &mut self.emu.ctx_mut().bridge;
-            b.qimei36 = low.clone();
-            b.env_data.qimei36 = low;
+            let changed = {
+                let b = &mut self.emu.ctx_mut().bridge;
+                let changed = b.qimei36 != low;
+                b.qimei36 = low.clone();
+                b.env_data.qimei36 = low;
+                changed
+            };
+            if changed && self.initialized {
+                let uin = self.emu.ctx().bridge.env_data.uin.to_string();
+                let _ = api::dtn_init_global_config(self, &uin);
+            }
         }
     }
 

@@ -1029,10 +1029,9 @@ mod tests {
         let packets = vm.drain_packets();
         let report = packets
             .iter()
-            .find(|packet| {
-                packet.cmd == "trpc.o3.report.Report.SsoReport" && packet.callback_id == 0
-            })
+            .find(|packet| packet.cmd == "trpc.o3.report.Report.SsoReport")
             .expect("first sign should collect its report callback");
+        assert_eq!(vm.take_callback(report.callback_id, &report.cmd), Some(0));
         let body = hex::decode(&report.body).unwrap();
         assert!(
             body.windows(b"./libfekit.so".len())
@@ -1041,5 +1040,14 @@ mod tests {
 
         let energy = api::dandelion_energy(&mut vm, "810_9", &[1u8; 32]).unwrap();
         assert!(!energy.is_empty());
+
+        let lite = api::qsec_get_lite_sign(&mut vm, "MessageSvc.PbSendMsg", &[1u8; 16]).unwrap();
+        assert!(!lite.is_empty());
+
+        let attach = api::qsec_get_fekit_attach(&mut vm, "114514", "wtlogin.login", "").unwrap();
+        assert!(!attach.is_empty());
+
+        let bytedata = api::bytedata_get_byte(&mut vm, "114514", "810_9", &[2u8; 16], &cfg.qq.protocol.qua).unwrap();
+        assert!(!bytedata.is_empty());
     }
 }

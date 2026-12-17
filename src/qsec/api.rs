@@ -40,28 +40,31 @@ pub fn fekit_init(vm: &mut QSecVm, uin: &str) -> Result<()> {
     }
 
     init_safe_mode(vm, false)?;
-    dispatch_event(vm, "Kicked", uin)?;
 
     let ctx = vm
         .emu
         .ctx_mut()
         .jni
         .new_instance("android/content/Context", None);
-    dtn_init_context(vm, ctx)?;
 
     let logger = vm.unique_instance("com/tencent/mobileqq/fe/IFEKitLog");
     dtn_init_log(vm, ctx, logger)?;
+    dtn_init_global_config(vm, uin)?;
+    dtn_init_context(vm, ctx)?;
     dtn_init_uin(vm, uin)?;
 
     qsec_do_something(vm, ctx)?;
+    dtn_init_finally(vm)?;
 
-    // Register ChannelProxy if the loaded libfekit.so exports setChannelProxy
+    // Register ChannelProxy and notify channel readiness when supported by libfekit.so
     let proxy = vm.unique_instance("com/tencent/mobileqq/channel/ChannelProxy");
     let _ = channel_set_proxy(vm, proxy);
+    channel_on_channel_ready(vm)?;
 
     let qua = vm.env_data().qua.clone();
     let fe_ver = vm.env_data().fe_version.clone();
     channel_init_report(vm, &qua, &fe_ver)?;
+    channel_on_msf_connected(vm)?;
 
     Ok(())
 }
@@ -79,6 +82,7 @@ pub fn init_safe_mode(vm: &mut QSecVm, safe: bool) -> Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn dispatch_event(vm: &mut QSecVm, cmd: &str, uin: &str) -> Result<()> {
     let this = vm.unique_instance("com/tencent/mobileqq/sign/QQSecuritySign");
     let s_cmd = vm.emu.ctx_mut().jni.new_string(cmd);
@@ -295,6 +299,63 @@ pub fn dtn_init_log(vm: &mut QSecVm, ctx: JniHandle, logger: JniHandle) -> Resul
     Ok(())
 }
 
+pub fn dtn_init_global_config(vm: &mut QSecVm, uin: &str) -> Result<()> {
+    const DTN: &str = "com/tencent/mobileqq/dt/Dtn";
+    const SEVEN_STRINGS: &str = "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V";
+
+    if vm
+        .emu
+        .ctx()
+        .jni
+        .lookup_native(DTN, "initGlobalConfig", SEVEN_STRINGS)
+        .is_none()
+    {
+        return Ok(());
+    }
+    let this = vm.unique_instance(DTN);
+    let env = vm.env_data();
+    let os_brand_model = format!(
+        "{}#{}#{}",
+        env.device.android_os, env.device.brand, env.device.model
+    );
+    let qimei36 = vm.emu.ctx().bridge.qimei36.clone();
+    let guid = vm.emu.ctx().bridge.guid.clone();
+
+    let j_qua = vm.emu.ctx_mut().jni.new_string(env.qua);
+    let j_fe_ver = vm.emu.ctx_mut().jni.new_string(env.fe_version);
+    let j_os = vm.emu.ctx_mut().jni.new_string(env.device.android_os);
+    let j_os_bm = vm.emu.ctx_mut().jni.new_string(os_brand_model);
+    let j_q36 = vm.emu.ctx_mut().jni.new_string(qimei36);
+    let j_guid = vm.emu.ctx_mut().jni.new_string(guid);
+    let j_uin = vm.emu.ctx_mut().jni.new_string(uin);
+
+    call_native(
+        vm,
+        DTN,
+        "initGlobalConfig",
+        SEVEN_STRINGS,
+        this,
+        &[j_qua, j_fe_ver, j_os, j_os_bm, j_q36, j_guid, j_uin],
+    )?;
+    Ok(())
+}
+
+pub fn dtn_init_finally(vm: &mut QSecVm) -> Result<()> {
+    const DTN: &str = "com/tencent/mobileqq/dt/Dtn";
+    if vm
+        .emu
+        .ctx()
+        .jni
+        .lookup_native(DTN, "initfinally", "()V")
+        .is_none()
+    {
+        return Ok(());
+    }
+    let this = vm.unique_instance(DTN);
+    call_native(vm, DTN, "initfinally", "()V", this, &[])?;
+    Ok(())
+}
+
 pub fn dtn_init_uin(vm: &mut QSecVm, uin: &str) -> Result<()> {
     let this = vm.unique_instance("com/tencent/mobileqq/dt/Dtn");
     let j_uin = vm.emu.ctx_mut().jni.new_string(uin);
@@ -346,20 +407,24 @@ pub fn qsec_get_est(vm: &mut QSecVm) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// QQ 9.x QSec.getLiteSign
+/// QQ 9.x QSec.getLiteSign (Java delegates to Dandelion.fly -> Dandelion.energy when not native)
 pub fn qsec_get_lite_sign(vm: &mut QSecVm, cmd: &str, buffer: &[u8]) -> Result<Vec<u8>> {
-    let this = vm.unique_instance("com/tencent/mobileqq/qsec/qsecurity/QSec");
-    let j_cmd = vm.emu.ctx_mut().jni.new_string(cmd);
-    let j_buf = vm.emu.ctx_mut().jni.new_byte_array(buffer.to_vec());
-    let ret_h = call_native(
-        vm,
-        "com/tencent/mobileqq/qsec/qsecurity/QSec",
-        "getLiteSign",
-        "(Ljava/lang/String;[B)[B",
-        this,
-        &[j_cmd, j_buf],
-    )?;
-    Ok(vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec())
+    const QSEC: &str = "com/tencent/mobileqq/qsec/qsecurity/QSec";
+    const SIG: &str = "(Ljava/lang/String;[B)[B";
+    if vm
+        .emu
+        .ctx()
+        .jni
+        .lookup_native(QSEC, "getLiteSign", SIG)
+        .is_some()
+    {
+        let this = vm.unique_instance(QSEC);
+        let j_cmd = vm.emu.ctx_mut().jni.new_string(cmd);
+        let j_buf = vm.emu.ctx_mut().jni.new_byte_array(buffer.to_vec());
+        let ret_h = call_native(vm, QSEC, "getLiteSign", SIG, this, &[j_cmd, j_buf])?;
+        return Ok(vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec());
+    }
+    dandelion_energy(vm, cmd, buffer)
 }
 
 /// QQ 9.x QSec.getXwDebugID (TLV 0x553 / Debug XWID)
@@ -403,7 +468,14 @@ pub fn qsec_get_fekit_attach(
     ) {
         Ok(ret_h) => Ok(vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec()),
         Err(_) => {
-            let data = if sub_cmd.is_empty() { cmd } else { sub_cmd };
+            // In QQ 9.x Java, QSec.getFeKitAttach(ctx, uin, cmd, subCmd) delegates to getXwDebugID(uin).
+            let data = if !uin.is_empty() {
+                uin
+            } else if sub_cmd.is_empty() {
+                cmd
+            } else {
+                sub_cmd
+            };
             qsec_get_xw_debug_id(vm, data)
         }
     }
@@ -419,6 +491,38 @@ pub fn channel_set_proxy(vm: &mut QSecVm, proxy: JniHandle) -> Result<()> {
         this,
         &[proxy],
     )?;
+    Ok(())
+}
+
+pub fn channel_on_channel_ready(vm: &mut QSecVm) -> Result<()> {
+    const CLASS: &str = "com/tencent/mobileqq/channel/ChannelManager";
+    if vm
+        .emu
+        .ctx()
+        .jni
+        .lookup_native(CLASS, "onChannelReady", "()V")
+        .is_none()
+    {
+        return Ok(());
+    }
+    let this = vm.unique_instance(CLASS);
+    call_native(vm, CLASS, "onChannelReady", "()V", this, &[])?;
+    Ok(())
+}
+
+pub fn channel_on_msf_connected(vm: &mut QSecVm) -> Result<()> {
+    const CLASS: &str = "com/tencent/mobileqq/channel/ChannelManager";
+    if vm
+        .emu
+        .ctx()
+        .jni
+        .lookup_native(CLASS, "onMsfConnected", "()V")
+        .is_none()
+    {
+        return Ok(());
+    }
+    let this = vm.unique_instance(CLASS);
+    call_native(vm, CLASS, "onMsfConnected", "()V", this, &[])?;
     Ok(())
 }
 
@@ -570,7 +674,19 @@ pub fn bytedata_get_byte(
     let j_uin = vm.emu.ctx_mut().jni.new_string(uin);
     let j_salt = vm.emu.ctx_mut().jni.new_byte_array(salt.to_vec());
 
-    // Try both QQ package paths (com/tencent/secprotocol/ByteData and com/tencent/mobileqq/qsec/qsecprotocol/ByteData)
+    // Try QQ 9.x 2-arg signature first, then legacy 9-arg signature across both package paths.
+    let sig_v9 = "(Landroid/content/Context;Ljava/lang/Object;)[B";
+    for cls in [
+        "com/tencent/mobileqq/qsec/qsecprotocol/ByteData",
+        "com/tencent/secprotocol/ByteData",
+    ] {
+        if let Ok(ret_h) = call_native(vm, cls, "getByte", sig_v9, this, &[ctx, j_salt])
+            && ret_h != 0
+        {
+            return Ok(vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec());
+        }
+    }
+
     let sig = "(Landroid/content/Context;JJJJLjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)[B";
     for cls in [
         "com/tencent/secprotocol/ByteData",

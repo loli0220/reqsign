@@ -520,6 +520,39 @@ impl Dynarmic {
         }
     }
 
+    /// Emulate AArch64 64-bit unsigned SIMD comparisons (`CMHS`/`CMHI` `.2d` and scalar `d`),
+    /// which translate to `IR::Opcode::VectorMaxU64` (unimplemented in Dynarmic's ARM64 backend).
+    pub fn emulate_a64_cmhs_cmhi_64(&self, insn: u32) -> Result<()> {
+        if self.abi != ArmAbi::Arm64 {
+            bail!("emulate_a64_cmhs_cmhi_64 called on non-ARM64 instance");
+        }
+        let rd = (insn & 0x1f) as usize;
+        let rn = ((insn >> 5) & 0x1f) as usize;
+        let rm = ((insn >> 16) & 0x1f) as usize;
+        let is_hi = (insn & 0x0800) == 0;
+        let is_scalar = (insn & 0x1000_0000) != 0;
+
+        unsafe {
+            let mut ctx = std::mem::zeroed::<RawContext64>();
+            if dynarmic_context_save(self.uc, (&mut ctx as *mut RawContext64).cast()) != 0 {
+                bail!("dynarmic_context_save failed in emulate_a64_cmhs_cmhi_64");
+            }
+            let a = ctx.vectors[rn];
+            let b = ctx.vectors[rm];
+            let cmp = |x: u64, y: u64| {
+                let cond = if is_hi { x > y } else { x >= y };
+                if cond { u64::MAX } else { 0 }
+            };
+            let lo = cmp(a[0], b[0]);
+            let hi = if is_scalar { 0 } else { cmp(a[1], b[1]) };
+            ctx.vectors[rd] = [lo, hi];
+            if dynarmic_context_restore(self.uc, (&mut ctx as *mut RawContext64).cast()) != 0 {
+                bail!("dynarmic_context_restore failed in emulate_a64_cmhs_cmhi_64");
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn reg_write_u64(&self, regid: c_int, val: u64) -> Result<()> {
         unsafe {

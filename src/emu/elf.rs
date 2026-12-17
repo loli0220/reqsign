@@ -95,6 +95,8 @@ pub struct LoadedModule {
     pub exports: HashMap<String, u64>,
     /// Sorted list of (addr, name) for dladdr lookups
     pub sym_by_addr: Vec<(u64, String)>,
+    /// Patched ARM64 instructions replaced by `SVC_EMU_SIMD` (pc -> original insn)
+    pub patched_simd_insns: Vec<(u64, u32)>,
 }
 
 #[derive(Debug)]
@@ -121,6 +123,8 @@ pub struct ParsedElf {
     pub phoff: u64,
     pub phnum: u16,
     pub loads: Vec<ProgramHeader>,
+    /// Virtual address ranges `(start, end)` of `SHF_EXECINSTR` sections (when section headers exist).
+    pub exec_ranges: Vec<(u64, u64)>,
     pub min_vaddr: u64,
     pub max_vaddr: u64,
     pub init_vaddr: Option<u64>,
@@ -380,6 +384,25 @@ pub fn parse_elf(bytes: &[u8], abi: ArmAbi) -> Result<ParsedElf> {
         }
     }
 
+    let mut exec_ranges = Vec::new();
+    if abi == ArmAbi::Arm64 && bytes.len() >= 64 {
+        let shoff = u64_le(bytes, 40) as usize;
+        let shentsize = u16_le(bytes, 58) as usize;
+        let shnum = u16_le(bytes, 60) as usize;
+        if shoff > 0 && shentsize >= 64 && shoff + shnum.saturating_mul(shentsize) <= bytes.len() {
+            const SHF_EXECINSTR: u64 = 0x4;
+            for i in 0..shnum {
+                let off = shoff + i * shentsize;
+                let sh_flags = u64_le(bytes, off + 8);
+                let sh_addr = u64_le(bytes, off + 16);
+                let sh_size = u64_le(bytes, off + 32);
+                if (sh_flags & SHF_EXECINSTR) != 0 && sh_size > 0 {
+                    exec_ranges.push((sh_addr, sh_addr.saturating_add(sh_size)));
+                }
+            }
+        }
+    }
+
     Ok(ParsedElf {
         abi,
         soname,
@@ -387,6 +410,7 @@ pub fn parse_elf(bytes: &[u8], abi: ArmAbi) -> Result<ParsedElf> {
         phoff,
         phnum,
         loads,
+        exec_ranges,
         min_vaddr,
         max_vaddr,
         init_vaddr,
@@ -504,6 +528,7 @@ where
         .with_context(|| format!("Failed to map ELF {}", path.display()))?;
 
     let bias = load_base.wrapping_sub(parsed.min_vaddr);
+    let mut patched_simd_insns = Vec::new();
     for ph in &parsed.loads {
         let dst = bias.wrapping_add(ph.vaddr);
         let foff = ph.offset as usize;
@@ -515,13 +540,31 @@ where
             uc.mem_write(dst, &bytes[foff..foff + fsz])?;
             // Dynarmic's A64 MRS decoder supports CNTPCT_EL0 (0xD53B_E020 | Rt) but not
             // CNTVCT_EL0 (0xD53B_E040 | Rt); in Linux EL0 both read the same monotonic counter.
+            // Also, Dynarmic's ARM64 backend does not implement VectorMaxU64 (emitted by A64
+            // 64-bit CMHS/CMHI `.2d` and scalar `d`), so trap those to SVC_EMU_SIMD.
             if parsed.abi == ArmAbi::Arm64 && (ph.flags & PF_X) != 0 {
                 let seg = &bytes[foff..foff + fsz];
                 for (i, chunk) in seg.as_chunks::<4>().0.iter().enumerate() {
+                    let vaddr = ph.vaddr + (i as u64) * 4;
+                    if !parsed.exec_ranges.is_empty()
+                        && !parsed
+                            .exec_ranges
+                            .iter()
+                            .any(|&(start, end)| vaddr >= start && vaddr < end)
+                    {
+                        continue;
+                    }
                     let insn = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let pc = dst + (i as u64) * 4;
                     if (insn & 0xFFFF_FFE0) == 0xD53B_E040 {
                         let patched = 0xD53B_E020 | (insn & 0x1F);
-                        uc.write_u32(dst + (i as u64) * 4, patched)?;
+                        uc.write_u32(pc, patched)?;
+                    } else if matches!(
+                        insn & 0xFFE0_FC00,
+                        0x6EE0_3C00 | 0x6EE0_3400 | 0x7EE0_3C00 | 0x7EE0_3400
+                    ) {
+                        patched_simd_insns.push((pc, insn));
+                        uc.write_u32(pc, super::arm64_svc(super::SVC_EMU_SIMD))?;
                     }
                 }
             }
@@ -631,6 +674,7 @@ where
         init_array,
         exports,
         sym_by_addr,
+        patched_simd_insns,
     })
 }
 
@@ -813,6 +857,7 @@ where
             init_array,
             exports,
             sym_by_addr,
+            patched_simd_insns: Vec::new(),
         },
         bias,
     ))

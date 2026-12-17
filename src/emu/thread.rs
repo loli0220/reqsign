@@ -12,6 +12,7 @@ const STACK_SIZE: usize = 2 * 1024 * 1024;
 const STACK_BASE: u64 = 0x20_0000_0000;
 const TLS_SIZE: u64 = 0x400;
 const THREAD_SLICE: usize = 24_000_000;
+const EMU_WAIT_GRACE: Duration = Duration::from_secs(5);
 const MAX_WAIT: Duration = Duration::from_secs(60);
 
 const ESRCH: i64 = 3;
@@ -379,17 +380,26 @@ impl<B: JniBridge> AndroidEmulator<B> {
             if now >= limit {
                 return Err(anyhow!("Timed out waiting for guest threads"));
             }
-            if wait.expired(now) {
-                self.uc.reg_write_u64(reg::X0, wait.timeout_ret())?;
-                break;
-            }
-            if self
+            let all_waiting = self
                 .ctx
                 .threads
                 .tasks
                 .iter()
-                .all(|thread| thread.wait.is_some())
-            {
+                .all(|thread| thread.wait.is_some());
+            // Honor real deadlines immediately when all guest threads are blocked; while
+            // runnable emulated threads are still computing, grant a bounded grace window
+            // so short native timeouts do not spuriously expire under JIT overhead.
+            let expired = if all_waiting {
+                wait.expired(now)
+            } else {
+                wait.deadline()
+                    .is_some_and(|deadline| deadline + EMU_WAIT_GRACE <= now)
+            };
+            if expired {
+                self.uc.reg_write_u64(reg::X0, wait.timeout_ret())?;
+                break;
+            }
+            if all_waiting {
                 let deadline = self.ctx.threads.next_deadline().ok_or_else(|| {
                     anyhow!(
                         "Guest thread deadlock at PC {:#x}",
@@ -426,7 +436,11 @@ impl<B: JniBridge> AndroidEmulator<B> {
     }
 
     fn run_thread_slices(&mut self) -> Result<()> {
+        let had_caller_wait = self.ctx.threads.caller_wait.is_some();
         for _ in 0..self.ctx.threads.tasks.len() {
+            if had_caller_wait && self.ctx.threads.caller_wait.is_none() {
+                break;
+            }
             let mut thread = self.ctx.threads.tasks.pop_front().unwrap();
             if thread
                 .wait

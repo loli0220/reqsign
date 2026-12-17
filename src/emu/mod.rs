@@ -62,6 +62,7 @@ const SVC_GETPWUID: u16 = 319;
 const SVC_NOOP_ZERO: u16 = 320;
 const SVC_DL_ITERATE_PHDR_PREP: u16 = 321;
 const SVC_MEMSET: u16 = 322;
+pub(crate) const SVC_EMU_SIMD: u16 = 323;
 const SVC_DYNAMIC_UNIMPL_BASE: u16 = 1000;
 const SVC_CALL_RETURN: u16 = 0x7FFF;
 
@@ -69,7 +70,7 @@ pub(crate) const ARM64_RET: u32 = 0xD65F_03C0;
 pub(crate) const ARM32_RET: u32 = 0xE12F_FF1E; // bx lr
 
 #[inline]
-const fn arm64_svc(imm16: u16) -> u32 {
+pub(crate) const fn arm64_svc(imm16: u16) -> u32 {
     0xD400_0001 | ((imm16 as u32) << 5)
 }
 
@@ -86,6 +87,7 @@ pub struct EmuContext<B: JniBridge> {
     pub(crate) jni_context: JniContext<B>,
     pub modules: Vec<LoadedModule>,
     pub symbol_overrides: HashMap<String, u64>,
+    pub patched_simd_insns: HashMap<u64, u32>,
     pub unimpl_symbols: HashMap<u16, String>,
     pub next_unimpl_svc: u16,
     pub sys_props: HashMap<String, String>,
@@ -259,6 +261,7 @@ impl<B: JniBridge> AndroidEmulator<B> {
             jni_context: JniContext { jni, bridge },
             modules: Vec::new(),
             symbol_overrides,
+            patched_simd_insns: HashMap::new(),
             unimpl_symbols: HashMap::new(),
             next_unimpl_svc: SVC_DYNAMIC_UNIMPL_BASE,
             sys_props,
@@ -383,6 +386,9 @@ impl<B: JniBridge> AndroidEmulator<B> {
         let init_fn = module.init_fn;
         let init_array = module.init_array.clone();
         let mod_name = module.name.clone();
+        for &(pc, insn) in &module.patched_simd_insns {
+            self.ctx.patched_simd_insns.insert(pc, insn);
+        }
         let mod_idx = self.ctx.modules.len();
         self.ctx.modules.push(module);
 
@@ -751,6 +757,19 @@ extern "C" fn svc_callback_trampoline<B: JniBridge>(swi: u32, user_data: *const 
 
     if (SVC_LIBC_BASE..=SVC_LIBC_END).contains(&imm16) && ctx.libc.contains_svc(imm16) {
         dispatch_libc_svc(ctx, uc, imm16);
+        return;
+    }
+
+    if imm16 == SVC_EMU_SIMD {
+        let pc = uc.reg_read_u64(reg::PC).unwrap_or(0);
+        let insn = ctx
+            .patched_simd_insns
+            .get(&pc.wrapping_sub(4))
+            .or_else(|| ctx.patched_simd_insns.get(&pc))
+            .copied();
+        if let Some(insn) = insn {
+            let _ = uc.emulate_a64_cmhs_cmhi_64(insn);
+        }
         return;
     }
 

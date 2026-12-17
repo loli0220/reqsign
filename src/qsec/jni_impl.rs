@@ -132,6 +132,7 @@ pub struct QSecJni {
     pub white_mode: bool,
     pub whitelist_classes: HashSet<String>,
     pub start_instant: Instant,
+    pub install_time_ms: u64,
     pub deep_sleep_stopped: bool,
     pub device_uuid: String,
     pub debug: bool,
@@ -223,6 +224,14 @@ impl QSecJni {
         .map(String::from)
         .collect();
 
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        // Stable past install timestamp (7..37 days ago) instead of drifting `now - 10s`.
+        let install_offset_ms = (7 + fastrand::u64(..30)) * 86_400_000 + fastrand::u64(..86_400_000);
+        let install_time_ms = now_ms.saturating_sub(install_offset_ms);
+
         Self {
             env_data,
             febound,
@@ -240,6 +249,7 @@ impl QSecJni {
             white_mode,
             whitelist_classes,
             start_instant: Instant::now(),
+            install_time_ms,
             deep_sleep_stopped: false,
             device_uuid,
             debug,
@@ -718,6 +728,17 @@ impl JniBridge for QSecJni {
                 };
                 JniValue::Object(jni.new_string(s))
             }
+            "java/io/File->getParent()Ljava/lang/String;" => {
+                let s = match jni.objects.get(&obj) {
+                    Some(DvmObject::Instance { tag: Some(t), .. }) => t.clone(),
+                    _ => format!("/data/user/0/{}/files", self.env_data.package_name),
+                };
+                let parent = std::path::Path::new(&s)
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("/data/user/0/{}", self.env_data.package_name));
+                JniValue::Object(jni.new_string(parent))
+            }
             "java/io/File->canRead()Z" => {
                 let p = match jni.objects.get(&obj) {
                     Some(DvmObject::Instance { tag: Some(t), .. }) => t.as_str(),
@@ -907,12 +928,7 @@ impl JniBridge for QSecJni {
             }
             "com/tencent/mobileqq/dt/app/Dtc->getAppInstallTime(Ljava/lang/String;)Ljava/lang/String;" =>
             {
-                let ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .saturating_sub(10_000);
-                JniValue::Object(jni.new_string(ms.to_string()))
+                JniValue::Object(jni.new_string(self.install_time_ms.to_string()))
             }
             "com/tencent/mobileqq/dt/app/Dtc->getDensity(Ljava/lang/String;)Ljava/lang/String;" => {
                 JniValue::Object(jni.new_string(self.env_data.device.density.clone()))
@@ -929,10 +945,84 @@ impl JniBridge for QSecJni {
             "com/tencent/mobileqq/dt/app/Dtc->getIME(Ljava/lang/String;)Ljava/lang/String;" => {
                 JniValue::Object(jni.new_string("com.sohu.inputmethod.sogou/.SogouIME"))
             }
-            "com/tencent/mobileqq/dt/app/Dtc->getAndroidId(Ljava/lang/String;)Ljava/lang/String;" => {
+            "com/tencent/mobileqq/dt/app/Dtc->getAndroidId(Ljava/lang/String;)Ljava/lang/String;"
+            | "com/tencent/mobileqq/dt/app/Dtc->getAndroidID(Ljava/lang/String;)Ljava/lang/String;" => {
                 JniValue::Object(jni.new_string(self.env_data.android_id.to_lowercase()))
             }
+            "com/tencent/mobileqq/dt/app/Dtc->getQimei36(Ljava/lang/String;)Ljava/lang/String;" => {
+                JniValue::Object(jni.new_string(self.qimei36.clone()))
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->getOaid()Ljava/lang/String;"
+            | "com/tencent/mobileqq/dt/app/Dtc->getMQOaid()Ljava/lang/String;" => {
+                JniValue::Object(jni.new_string(self.env_data.device.oaid.clone()))
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->getCpuCores()Ljava/lang/String;" => {
+                JniValue::Object(jni.new_string("8"))
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->getPackageName()Ljava/lang/String;" => {
+                JniValue::Object(jni.new_string(self.env_data.package_name.clone()))
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->getNativeLibraryDir()Ljava/lang/String;" => {
+                let p = format!(
+                    "/data/app/~~vbcRLwPxS0GyVfqT-nCYrQ==/{}-xJKJPVp9lorkCgR_w5zhyA==/lib/arm64",
+                    self.env_data.package_name
+                );
+                JniValue::Object(jni.new_string(p))
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->getApkPath(Ljava/lang/String;)Ljava/lang/String;" => {
+                let p = format!(
+                    "/data/app/~~vbcRLwPxS0GyVfqT-nCYrQ==/{}-xJKJPVp9lorkCgR_w5zhyA==/base.apk",
+                    self.env_data.package_name
+                );
+                JniValue::Object(jni.new_string(p))
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->getLoginUins(Ljava/lang/String;)Ljava/lang/String;" => {
+                JniValue::Object(jni.new_string(self.uin.clone()))
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->getGlRenderer()Ljava/lang/String;" => {
+                JniValue::Object(jni.new_string("Adreno (TM) 730"))
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->getBatteryCap(Ljava/lang/String;)Ljava/lang/String;" => {
+                JniValue::Object(jni.new_string("5000"))
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->getNetWorkInfo(Ljava/lang/String;)Ljava/lang/String;" => {
+                JniValue::Object(jni.new_string("WiFi"))
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->getNetworkInterfaceNames()Ljava/lang/String;" => {
+                JniValue::Object(jni.new_string("wlan0,lo"))
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->getBluetoothInfo()Ljava/lang/String;" => {
+                JniValue::Object(jni.new_string(""))
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->getUUID(Ljava/lang/String;)Ljava/lang/String;" => {
+                JniValue::Object(jni.new_string(self.guid.clone()))
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->dtcProcessCall()V" => JniValue::Void,
+            "com/tencent/mobileqq/dt/app/Dtc->dtcBL([B)[Ljava/lang/Object;" => JniValue::Null,
+            "com/tencent/mobileqq/dt/app/Dtc->isAbnormalConfig()Z" => JniValue::Bool(false),
+            "com/tencent/mobileqq/dt/app/Dtc->hasNetworkConnection()Z" => JniValue::Bool(true),
+            "com/tencent/mobileqq/dt/app/Dtc->getDisplayInfo(Ljava/lang/String;)Ljava/lang/String;" => {
+                JniValue::Object(jni.new_string(self.env_data.device.screen_size.clone()))
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->getContext()Landroid/content/Context;" => {
+                JniValue::Object(jni.new_instance("android/content/Context", None))
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->checkAppInstalled(Ljava/lang/String;)Z" => {
+                JniValue::Bool(false)
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->getScreenPasswordStatus(Landroid/content/Context;)Z" => {
+                JniValue::Bool(true)
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->getAccessibilityEnabledStatus(Landroid/content/Context;)I" => {
+                JniValue::Int(0)
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->getAccessibilityServiceList(Landroid/content/Context;Z)Ljava/lang/String;"
+            | "com/tencent/mobileqq/dt/app/Dtc->getAccessibilityEnabledServiceList(Landroid/content/Context;Z)Ljava/lang/String;" => {
+                JniValue::Object(jni.new_string(String::new()))
+            }
+            "com/tencent/mobileqq/dt/app/Dtc->networkConnected()V" => JniValue::Void,
             "com/tencent/mobileqq/dt/app/Dtc->getBssid(Ljava/lang/String;)Ljava/lang/String;"
+            | "com/tencent/mobileqq/dt/app/Dtc->getBSSID(Landroid/content/Context;)Ljava/lang/String;"
             | "com/tencent/mobileqq/dt/app/Dtc->getSsid(Ljava/lang/String;)Ljava/lang/String;" => {
                 JniValue::Object(jni.new_string("-1"))
             }
@@ -1129,6 +1219,10 @@ impl JniBridge for QSecJni {
             }
             "com/tencent/mobileqq/qsec/qsecurity/QSecConfig->sign_open:Z"
             | "com/tencent/mobileqq/qsec/qsecurity/QSecConfig->sign_open:I" => JniValue::Int(1),
+            "com/tencent/mobileqq/dt/app/Dtc->mBaseDir:Ljava/lang/String;" => {
+                let p = format!("/data/user/0/{}/files", self.env_data.package_name);
+                JniValue::Object(jni.new_string(p))
+            }
             _ => {
                 if self.debug {
                     log::debug!(target: "qsec::jni", "Unhandled getStaticField {full:?}");
