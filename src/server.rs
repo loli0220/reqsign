@@ -1,12 +1,13 @@
 use anyhow::{Result, bail};
+use mio::{Events, Interest, Poll, Token, Waker};
 use percent_encoding::percent_decode_str;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
 use crate::backend::android::AndroidBackend;
@@ -23,6 +24,10 @@ mod pc_sign;
 
 const MAX_HTTP_HEADER_BYTES: usize = 256 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_IDLE_BUFFER_CAPACITY: usize = 8192;
+const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const LISTENER_TOKEN: Token = Token(0);
+const WORK_COMPLETED_TOKEN: Token = Token(1);
 
 #[derive(Serialize)]
 struct ApiResult<T: Serialize> {
@@ -152,84 +157,206 @@ fn serve(
         auth_mode
     );
 
-    let queue = Arc::new((
-        Mutex::new(std::collections::VecDeque::<TcpStream>::new()),
-        Condvar::new(),
-    ));
+    listener.set_nonblocking(true)?;
+    let mut listener = mio::net::TcpListener::from_std(listener);
+    let mut poll = Poll::new()?;
+    poll.registry()
+        .register(&mut listener, LISTENER_TOKEN, Interest::READABLE)?;
+    let wake = Arc::new(Waker::new(poll.registry(), WORK_COMPLETED_TOKEN)?);
+    let (return_to_poll, completed) = mpsc::channel();
+    let queue = Arc::new(RequestQueue::default());
     let route = Arc::new(route);
 
     for i in 0..num_workers {
-        let q = Arc::clone(&queue);
+        let queue = Arc::clone(&queue);
         let route = Arc::clone(&route);
+        let return_to_poll = return_to_poll.clone();
+        let wake = Arc::clone(&wake);
         std::thread::Builder::new()
             .name(format!("http-worker-{}", i))
             .spawn(move || {
+                let mut tmp = [0; 4096];
                 loop {
-                    let stream = {
-                        let (lock, cv) = &*q;
-                        let mut guard = lock.lock().unwrap();
-                        while guard.is_empty() {
-                            guard = cv.wait(guard).unwrap();
-                        }
-                        guard.pop_front().unwrap()
-                    };
-                    handle_connection(stream, &*route);
+                    let mut connection = queue.next();
+                    if handle_request(&mut connection, &mut tmp, &*route)
+                        && (return_to_poll.send(connection).is_err() || wake.wake().is_err())
+                    {
+                        break;
+                    }
                 }
             })?;
     }
 
-    for incoming in listener.incoming() {
-        match incoming {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-                let (lock, cv) = &*queue;
-                lock.lock().unwrap().push_back(stream);
-                cv.notify_one();
-            }
-            Err(e) => {
-                eprintln!("[server] accept error: {}", e);
+    let mut idle = IdleConnections {
+        sockets: HashMap::new(),
+        next_token: 2,
+    };
+    let mut events = Events::with_capacity(1024);
+    let mut last_expiry = Instant::now();
+    loop {
+        match poll.poll(&mut events, Some(Duration::from_secs(1))) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+        for event in &events {
+            match event.token() {
+                LISTENER_TOKEN => loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let stream = TcpStream::from(stream);
+                            let _ = stream.set_nodelay(true);
+                            let _ = stream.set_read_timeout(Some(HTTP_IDLE_TIMEOUT));
+                            let _ = stream.set_write_timeout(Some(HTTP_IDLE_TIMEOUT));
+                            idle.park(
+                                poll.registry(),
+                                Connection {
+                                    stream,
+                                    buffer: Vec::new(),
+                                },
+                            );
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            eprintln!("[server] accept error: {err}");
+                            break;
+                        }
+                    }
+                },
+                WORK_COMPLETED_TOKEN => {
+                    for connection in completed.try_iter() {
+                        if connection.buffer.is_empty() {
+                            idle.park(poll.registry(), connection);
+                        } else {
+                            queue.push(connection);
+                        }
+                    }
+                }
+                token => {
+                    if let Some(connection) = idle.ready(poll.registry(), token) {
+                        queue.push(connection);
+                    }
+                }
             }
         }
+        if last_expiry.elapsed() >= Duration::from_secs(1) {
+            idle.expire(poll.registry());
+            last_expiry = Instant::now();
+        }
     }
-
-    Ok(())
 }
 
-fn handle_connection(mut stream: TcpStream, route: &impl Fn(&HttpRequest) -> (u16, Vec<u8>)) {
-    let mut read_buf = Vec::with_capacity(8192);
-    let mut tmp = [0u8; 4096];
+struct Connection {
+    stream: TcpStream,
+    buffer: Vec<u8>,
+}
 
-    loop {
-        let req = match read_http_request(&mut stream, &mut read_buf, &mut tmp) {
-            Ok(Some(r)) => r,
-            Ok(None) => break,
-            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-                let _ = write_json_response(
-                    &mut stream,
-                    400,
-                    false,
-                    &ApiResult {
-                        code: 1,
-                        msg: "Bad HTTP request".to_string(),
-                        data: Value::Null,
-                    },
-                );
-                break;
+#[derive(Default)]
+struct RequestQueue {
+    connections: Mutex<VecDeque<Connection>>,
+    available: Condvar,
+}
+
+impl RequestQueue {
+    fn next(&self) -> Connection {
+        let mut pending = self.connections.lock().unwrap();
+        loop {
+            if let Some(connection) = pending.pop_front() {
+                return connection;
             }
-            Err(_) => break,
-        };
-
-        let keep_alive = req.keep_alive;
-        let (status, payload) = route(&req);
-        if write_raw_json_response(&mut stream, status, keep_alive, &payload).is_err() {
-            break;
-        }
-        if !keep_alive {
-            break;
+            pending = self.available.wait(pending).unwrap();
         }
     }
+
+    fn push(&self, connection: Connection) {
+        self.connections.lock().unwrap().push_back(connection);
+        self.available.notify_one();
+    }
+}
+
+struct IdleSocket {
+    stream: mio::net::TcpStream,
+    buffer: Vec<u8>,
+    parked: Instant,
+}
+
+struct IdleConnections {
+    sockets: HashMap<Token, IdleSocket>,
+    next_token: usize,
+}
+
+impl IdleConnections {
+    fn park(&mut self, registry: &mio::Registry, mut connection: Connection) {
+        if connection.stream.set_nonblocking(true).is_err() {
+            return;
+        }
+        connection.buffer.shrink_to(MAX_IDLE_BUFFER_CAPACITY);
+        let mut stream = mio::net::TcpStream::from_std(connection.stream);
+        let token = Token(self.next_token);
+        self.next_token += 1;
+        if registry
+            .register(&mut stream, token, Interest::READABLE)
+            .is_ok()
+        {
+            self.sockets.insert(
+                token,
+                IdleSocket {
+                    stream,
+                    buffer: connection.buffer,
+                    parked: Instant::now(),
+                },
+            );
+        }
+    }
+
+    fn ready(&mut self, registry: &mio::Registry, token: Token) -> Option<Connection> {
+        let mut socket = self.sockets.remove(&token)?;
+        registry.deregister(&mut socket.stream).ok()?;
+        let stream = TcpStream::from(socket.stream);
+        stream.set_nonblocking(false).ok()?;
+        Some(Connection {
+            stream,
+            buffer: socket.buffer,
+        })
+    }
+
+    fn expire(&mut self, registry: &mio::Registry) {
+        self.sockets.retain(|_, socket| {
+            if socket.parked.elapsed() < HTTP_IDLE_TIMEOUT {
+                return true;
+            }
+            let _ = registry.deregister(&mut socket.stream);
+            false
+        });
+    }
+}
+
+fn handle_request(
+    connection: &mut Connection,
+    tmp: &mut [u8; 4096],
+    route: &impl Fn(&HttpRequest) -> (u16, Vec<u8>),
+) -> bool {
+    let stream = &mut connection.stream;
+    let req = match read_http_request(stream, &mut connection.buffer, tmp) {
+        Ok(Some(request)) => request,
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            let _ = write_json_response(
+                stream,
+                400,
+                false,
+                &ApiResult {
+                    code: 1,
+                    msg: "Bad HTTP request".to_string(),
+                    data: Value::Null,
+                },
+            );
+            return false;
+        }
+        _ => return false,
+    };
+    let (status, payload) = route(&req);
+    write_raw_json_response(stream, status, req.keep_alive, &payload).is_ok() && req.keep_alive
 }
 
 fn read_http_request(
@@ -490,6 +617,7 @@ fn write_raw_json_response(
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "Internal Server Error",
     };
