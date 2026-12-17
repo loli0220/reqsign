@@ -3,7 +3,7 @@ use percent_encoding::percent_decode_str;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -20,6 +20,9 @@ use crate::session::SessionManager;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 pub(crate) mod native_worker;
 mod pc_sign;
+
+const MAX_HTTP_HEADER_BYTES: usize = 256 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Serialize)]
 struct ApiResult<T: Serialize> {
@@ -202,7 +205,7 @@ fn handle_connection(mut stream: TcpStream, route: &impl Fn(&HttpRequest) -> (u1
         let req = match read_http_request(&mut stream, &mut read_buf, &mut tmp) {
             Ok(Some(r)) => r,
             Ok(None) => break,
-            Err(_) => {
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
                 let _ = write_json_response(
                     &mut stream,
                     400,
@@ -215,6 +218,7 @@ fn handle_connection(mut stream: TcpStream, route: &impl Fn(&HttpRequest) -> (u1
                 );
                 break;
             }
+            Err(_) => break,
         };
 
         let keep_alive = req.keep_alive;
@@ -229,91 +233,210 @@ fn handle_connection(mut stream: TcpStream, route: &impl Fn(&HttpRequest) -> (u1
 }
 
 fn read_http_request(
-    stream: &mut TcpStream,
+    stream: &mut impl Read,
     buf: &mut Vec<u8>,
     tmp: &mut [u8; 4096],
-) -> Result<Option<HttpRequest>> {
-    let header_end = loop {
-        if let Some(pos) = find_header_end(buf) {
-            break pos;
-        }
-        if buf.len() > 256 * 1024 {
-            bail!("HTTP header too large");
-        }
-        let n = match stream.read(tmp) {
-            Ok(0) => return Ok(None),
-            Ok(n) => n,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut
-                    || e.kind() == std::io::ErrorKind::ConnectionReset =>
-            {
-                return Ok(None);
+) -> io::Result<Option<HttpRequest>> {
+    let mut header_count = 64;
+    let (header_end, mut request) = loop {
+        let mut header_slots = vec![httparse::EMPTY_HEADER; header_count];
+        let mut parsed = httparse::Request::new(&mut header_slots);
+        let header_bytes = &buf[..buf.len().min(MAX_HTTP_HEADER_BYTES)];
+        match parsed.parse(header_bytes) {
+            Ok(httparse::Status::Complete(end)) => break (end, request_head(&parsed)),
+            Ok(httparse::Status::Partial) => {
+                if buf.len() >= MAX_HTTP_HEADER_BYTES {
+                    return Err(invalid_request("HTTP header too large"));
+                }
+                if !read_more(stream, buf, tmp)? {
+                    return Ok(None);
+                }
             }
-            Err(e) => return Err(e.into()),
-        };
-        buf.extend_from_slice(&tmp[..n]);
-    };
-
-    let mut headers_arr = [httparse::EMPTY_HEADER; 64];
-    let mut parsed = httparse::Request::new(&mut headers_arr);
-    let status = parsed.parse(&buf[..header_end])?;
-    if !status.is_complete() {
-        bail!("Incomplete HTTP header");
-    }
-
-    let method = parsed.method.unwrap_or("GET").to_string();
-    let raw_target = parsed.path.unwrap_or("/").to_string();
-    let version = parsed.version.unwrap_or(1);
-
-    let mut headers = HashMap::new();
-    for h in parsed.headers.iter() {
-        headers.insert(
-            h.name.to_ascii_lowercase(),
-            String::from_utf8_lossy(h.value).trim().to_string(),
-        );
-    }
-
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    if content_len > 16 * 1024 * 1024 {
-        bail!("Request body too large");
-    }
-
-    let total_needed = header_end + content_len;
-    while buf.len() < total_needed {
-        let n = stream.read(tmp)?;
-        if n == 0 {
-            break;
+            Err(httparse::Error::TooManyHeaders) => {
+                header_count *= 2;
+            }
+            Err(err) => return Err(invalid_request(err)),
         }
-        buf.extend_from_slice(&tmp[..n]);
-    }
-
-    let body = buf[header_end..total_needed.min(buf.len())].to_vec();
-    buf.drain(..total_needed.min(buf.len()));
-
-    let keep_alive = match headers.get("connection").map(|s| s.to_ascii_lowercase()) {
-        Some(v) if v.contains("close") => false,
-        Some(v) if v.contains("keep-alive") => true,
-        _ => version >= 1,
     };
+    buf.drain(..header_end);
 
-    let (path, query) = split_target(&raw_target);
+    if let Some(encoding) = request.headers.get("transfer-encoding") {
+        if !encoding.eq_ignore_ascii_case("chunked")
+            || request.headers.contains_key("content-length")
+        {
+            return Err(invalid_request("Invalid or unsupported Transfer-Encoding"));
+        }
+        let Some(body) = read_chunked_body(stream, buf, tmp)? else {
+            return Ok(None);
+        };
+        request.body = body;
+    } else if let Some(value) = request.headers.get("content-length") {
+        let size = parse_content_length(value)?;
+        if !read_until_size(stream, buf, tmp, size)? {
+            return Ok(None);
+        }
+        request.body = buf.drain(..size).collect();
+    }
+    Ok(Some(request))
+}
 
-    Ok(Some(HttpRequest {
-        method,
+fn request_head(parsed: &httparse::Request<'_, '_>) -> HttpRequest {
+    let mut headers: HashMap<String, String> = HashMap::with_capacity(parsed.headers.len());
+    for header in parsed.headers.iter() {
+        let name = header.name.to_ascii_lowercase();
+        let value = String::from_utf8_lossy(header.value);
+        let value = value.trim();
+        if matches!(
+            name.as_str(),
+            "content-length" | "transfer-encoding" | "connection"
+        ) && let Some(previous) = headers.get_mut(&name)
+        {
+            previous.push(',');
+            previous.push_str(value);
+        } else {
+            headers.insert(name, value.to_owned());
+        }
+    }
+    let connections = headers.get("connection").map(String::as_str).unwrap_or("");
+    let connection_has = |token| {
+        connections
+            .split(',')
+            .any(|value| value.trim().eq_ignore_ascii_case(token))
+    };
+    let keep_alive =
+        !connection_has("close") && (parsed.version == Some(1) || connection_has("keep-alive"));
+    let (path, query) = split_target(parsed.path.unwrap_or("/"));
+    HttpRequest {
+        method: parsed.method.unwrap_or("GET").to_owned(),
         path,
         query,
         headers,
-        body,
+        body: Vec::new(),
         keep_alive,
-    }))
+    }
 }
 
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+fn parse_content_length(value: &str) -> io::Result<usize> {
+    let mut sizes = value.split(',').map(|length| {
+        let length = length.trim();
+        length
+            .parse::<usize>()
+            .ok()
+            .filter(|_| length.bytes().all(|byte| byte.is_ascii_digit()))
+    });
+    let size = sizes
+        .next()
+        .flatten()
+        .ok_or_else(|| invalid_request("Invalid Content-Length"))?;
+    if sizes.any(|other| other != Some(size)) {
+        return Err(invalid_request("Inconsistent Content-Length"));
+    }
+    if size > MAX_HTTP_BODY_BYTES {
+        return Err(invalid_request("Request body too large"));
+    }
+    Ok(size)
+}
+
+fn read_chunked_body(
+    stream: &mut impl Read,
+    buf: &mut Vec<u8>,
+    tmp: &mut [u8; 4096],
+) -> io::Result<Option<Vec<u8>>> {
+    let mut body = Vec::new();
+    loop {
+        let (line_end, size) = loop {
+            let line_bytes = &buf[..buf.len().min(MAX_HTTP_HEADER_BYTES)];
+            match httparse::parse_chunk_size(line_bytes)
+                .map_err(|_| invalid_request("Invalid HTTP chunk size"))?
+            {
+                httparse::Status::Complete(chunk) => break chunk,
+                httparse::Status::Partial => {
+                    if buf.len() >= MAX_HTTP_HEADER_BYTES {
+                        return Err(invalid_request("HTTP chunk header too large"));
+                    }
+                    if !read_more(stream, buf, tmp)? {
+                        return Ok(None);
+                    }
+                }
+            }
+        };
+        if size == 0 {
+            buf.drain(..line_end);
+            return Ok(consume_chunk_trailers(stream, buf, tmp)?.then_some(body));
+        }
+        if size > (MAX_HTTP_BODY_BYTES - body.len()) as u64 {
+            return Err(invalid_request("Request body too large"));
+        }
+        let end = line_end + size as usize;
+        if !read_until_size(stream, buf, tmp, end + 2)? {
+            return Ok(None);
+        }
+        if &buf[end..end + 2] != b"\r\n" {
+            return Err(invalid_request("Invalid HTTP chunk terminator"));
+        }
+        body.extend_from_slice(&buf[line_end..end]);
+        buf.drain(..end + 2);
+    }
+}
+
+fn consume_chunk_trailers(
+    stream: &mut impl Read,
+    buf: &mut Vec<u8>,
+    tmp: &mut [u8; 4096],
+) -> io::Result<bool> {
+    let mut header_count = 8;
+    loop {
+        let mut slots = vec![httparse::EMPTY_HEADER; header_count];
+        let bytes = &buf[..buf.len().min(MAX_HTTP_HEADER_BYTES)];
+        match httparse::parse_headers(bytes, &mut slots) {
+            Ok(httparse::Status::Complete((end, _))) => {
+                buf.drain(..end);
+                return Ok(true);
+            }
+            Ok(httparse::Status::Partial) => {
+                if buf.len() >= MAX_HTTP_HEADER_BYTES {
+                    return Err(invalid_request("HTTP trailers too large"));
+                }
+                if !read_more(stream, buf, tmp)? {
+                    return Ok(false);
+                }
+            }
+            Err(httparse::Error::TooManyHeaders) => header_count *= 2,
+            Err(err) => return Err(invalid_request(err)),
+        }
+    }
+}
+
+fn read_until_size(
+    stream: &mut impl Read,
+    buf: &mut Vec<u8>,
+    tmp: &mut [u8; 4096],
+    size: usize,
+) -> io::Result<bool> {
+    while buf.len() < size {
+        if !read_more(stream, buf, tmp)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn read_more(stream: &mut impl Read, buf: &mut Vec<u8>, tmp: &mut [u8; 4096]) -> io::Result<bool> {
+    loop {
+        match stream.read(tmp) {
+            Ok(0) => return Ok(false),
+            Ok(size) => {
+                buf.extend_from_slice(&tmp[..size]);
+                return Ok(true);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn invalid_request(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
 fn split_target(target: &str) -> (String, HashMap<String, String>) {
@@ -1396,6 +1519,53 @@ mod tests {
             body: body.to_vec(),
             keep_alive: false,
         }
+    }
+
+    #[test]
+    fn reads_health_probe_with_many_headers() {
+        let mut wire = b"GET /health HTTP/1.1\r\nHost: localhost\r\n".to_vec();
+        let value = "test".repeat(20);
+        for i in 0..80 {
+            write!(wire, "X-Forwarded-Test-{i}: {value}\r\n").unwrap();
+        }
+        wire.extend_from_slice(b"\r\n");
+
+        let request = read_http_request(&mut wire.as_slice(), &mut Vec::new(), &mut [0; 4096])
+            .unwrap()
+            .unwrap();
+        assert_eq!((&*request.method, &*request.path), ("GET", "/health"));
+        assert_eq!(request.headers.len(), 81);
+    }
+
+    #[test]
+    fn preserves_keep_alive_probe_after_chunked_request() {
+        for trailers in ["\r\n", "X-Example-Checksum: sample\r\n\r\n"] {
+            let first_chunk = "a".repeat(4096);
+            let wire = format!(
+                "POST /example HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n1000\r\n{first_chunk}\r\n2\r\nbc\r\n0\r\n{trailers}GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            );
+            let mut stream = wire.as_bytes();
+            let mut buf = Vec::new();
+            let mut tmp = [0; 4096];
+            let post = read_http_request(&mut stream, &mut buf, &mut tmp)
+                .unwrap()
+                .unwrap();
+            assert_eq!(post.body, format!("{first_chunk}bc").into_bytes());
+            assert!(post.keep_alive);
+            let probe = read_http_request(&mut stream, &mut buf, &mut tmp)
+                .unwrap()
+                .unwrap();
+            assert_eq!(probe.path, "/ping");
+            assert!(probe.body.is_empty());
+        }
+    }
+
+    #[test]
+    fn does_not_dispatch_incomplete_request_body() {
+        let mut stream =
+            &b"POST /example HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\n\r\nshort"[..];
+        let request = read_http_request(&mut stream, &mut Vec::new(), &mut [0; 4096]).unwrap();
+        assert!(request.is_none());
     }
 
     #[test]
