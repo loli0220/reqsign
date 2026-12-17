@@ -54,6 +54,8 @@ pub struct LibcHeap {
 }
 
 impl LibcHeap {
+    const DIRECT_MAP_MIN: usize = 512 * 1024;
+
     pub fn alloc(
         &mut self,
         uc: &Dynarmic,
@@ -61,29 +63,34 @@ impl LibcHeap {
         size: usize,
         align: usize,
     ) -> u64 {
-        let align = align.max(16).next_power_of_two();
-        let raw_size = size.max(16);
-        let bucket = if align <= 16 && raw_size <= 64 * 1024 {
-            raw_size.next_power_of_two()
+        let Some(align) = align.max(16).checked_next_power_of_two() else {
+            return 0;
+        };
+        let bucket = if size <= Self::DIRECT_MAP_MIN {
+            size.max(16).next_power_of_two()
         } else {
-            (raw_size + 15) & !15
+            let Some(aligned) = size.checked_add(0xffff) else {
+                return 0;
+            };
+            aligned & !0xffff
         };
 
-        if align <= 16
-            && let Some(list) = self.free_lists.get_mut(&bucket)
-            && let Some(ptr) = list.pop()
+        if let Some(list) = self.free_lists.get_mut(&bucket)
+            && let Some(index) = list
+                .iter()
+                .rposition(|&ptr| ptr.is_multiple_of(align as u64))
         {
+            let ptr = list.swap_remove(index);
             self.alloc_sizes.insert(ptr, bucket);
             return ptr;
         }
 
-        // Large allocations get their own mmap region
-        if bucket >= 512 * 1024 {
-            if let Ok(addr) = syscall.alloc_mmap(uc, bucket, 3) {
-                self.alloc_sizes.insert(addr, bucket);
-                return addr;
-            }
-            return 0;
+        if bucket >= Self::DIRECT_MAP_MIN {
+            let Ok(addr) = syscall.alloc_mmap_aligned(uc, bucket, 3, align as u64) else {
+                return 0;
+            };
+            self.alloc_sizes.insert(addr, bucket);
+            return addr;
         }
 
         let aligned_cur = (self.slab_cur + (align as u64) - 1) & !((align as u64) - 1);
@@ -101,18 +108,13 @@ impl LibcHeap {
         ptr
     }
 
-    pub fn free(&mut self, ptr: u64) {
-        if ptr == 0 {
-            return;
-        }
-        if let Some(size) = self.alloc_sizes.remove(&ptr)
-            && size <= 64 * 1024
-            && size.is_power_of_two()
-        {
-            let list = self.free_lists.entry(size).or_default();
-            if list.len() < 256 {
-                list.push(ptr);
+    pub fn free(&mut self, syscall: &SyscallState, ptr: u64) {
+        if let Some(size) = self.alloc_sizes.remove(&ptr) {
+            if size >= Self::DIRECT_MAP_MIN {
+                // Keep the guest range available for reuse and release its host pages.
+                syscall.host_madvise_dontneed(ptr, size);
             }
+            self.free_lists.entry(size).or_default().push(ptr);
         }
     }
 
@@ -127,7 +129,7 @@ impl LibcHeap {
             return self.alloc(uc, syscall, new_size, 16);
         }
         if new_size == 0 {
-            self.free(ptr);
+            self.free(syscall, ptr);
             return 0;
         }
         let old_size = self.alloc_sizes.get(&ptr).copied().unwrap_or(0);
@@ -143,7 +145,7 @@ impl LibcHeap {
         {
             let _ = uc.mem_write(new_ptr, &bytes);
         }
-        self.free(ptr);
+        self.free(syscall, ptr);
         new_ptr
     }
 }
@@ -1245,7 +1247,7 @@ pub fn dispatch_libc_svc<B: JniBridge>(
             write_ret(uc, ptr);
         }
         "free" | "_ZdlPv" | "_ZdaPv" => {
-            ctx.libc.heap.free(a0);
+            ctx.libc.heap.free(&ctx.syscall, a0);
             write_ret(uc, 0);
         }
         "__cxa_guard_acquire" => {

@@ -83,20 +83,34 @@ impl SyscallState {
     }
 
     pub fn alloc_mmap(&mut self, uc: &Dynarmic, len: usize, prot: u32) -> Result<u64, i64> {
-        let aligned = (len + 0xFFF) & !0xFFF;
+        self.alloc_mmap_aligned(uc, len, prot, 1)
+    }
+
+    pub(super) fn alloc_mmap_aligned(
+        &mut self,
+        uc: &Dynarmic,
+        len: usize,
+        prot: u32,
+        requested_alignment: u64,
+    ) -> Result<u64, i64> {
+        let aligned = len.checked_add(0xFFF).ok_or(12_i64)? & !0xFFF;
         let size = aligned.max(0x1000);
         // Align large allocations (>= 2MB) to 4MB boundary for Android Bionic jemalloc chunks
-        let align: u64 = if size >= 0x20_0000 {
+        let default_alignment: u64 = if size >= 0x20_0000 {
             0x40_0000
         } else {
             0x1_0000
         };
-        let addr = (self.mmap_next + align - 1) & !(align - 1);
-        let end = (addr + size as u64 + 0xFFFF) & !0xFFFF;
+        let align = requested_alignment.max(default_alignment);
+        let addr = self.mmap_next.checked_add(align - 1).ok_or(12_i64)? & !(align - 1);
+        let end = addr
+            .checked_add(size as u64)
+            .and_then(|end| end.checked_add(0xFFFF))
+            .ok_or(12_i64)?
+            & !0xFFFF;
         if uc.abi() == ArmAbi::Arm32 && end > 0x5000_0000 {
             return Err(12); // ENOMEM
         }
-        self.mmap_next = end;
         let uc_prot = linux_prot_to_uc(prot);
         let effective = if uc_prot == PROT_NONE {
             PROT_ALL
@@ -127,6 +141,7 @@ impl SyscallState {
             size,
             host_ptr,
         });
+        self.mmap_next = end;
         Ok(addr)
     }
 
@@ -147,7 +162,7 @@ impl SyscallState {
         false
     }
 
-    fn host_madvise_dontneed(&self, guest_addr: u64, len: usize) {
+    pub(super) fn host_madvise_dontneed(&self, guest_addr: u64, len: usize) {
         let req_start = guest_addr & !0xFFF;
         let req_end = req_start.saturating_add(((len + 0xFFF) & !0xFFF) as u64);
         for r in &self.mapped_regions {

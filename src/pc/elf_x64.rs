@@ -308,6 +308,11 @@ impl LinuxPcSigner {
         uc.write_u64(dummy_vtable_base + 0x28, 0x10)?;
         let login_name_addr = SCRATCH_BASE + 0x800;
         uc.mem_write(login_name_addr, b"user\0")?;
+        // The imported environment pointer refers to an empty, null-terminated vector.
+        let environ_addr = SCRATCH_BASE + 0x810;
+        let empty_envp_addr = environ_addr + 8;
+        uc.write_u64(environ_addr, empty_envp_addr)?;
+        uc.write_u64(empty_envp_addr, 0)?;
 
         let read_sym = |buf: &[u8], sym_idx: usize| -> Result<(String, u16, u64)> {
             let off = symtab_va + sym_idx * 24;
@@ -350,6 +355,8 @@ impl LinuxPcSigner {
                             0
                         } else if matches!(name.as_str(), "stdout" | "stderr" | "stdin") {
                             dummy_file_addr
+                        } else if matches!(name.as_str(), "environ" | "__environ" | "_environ") {
+                            environ_addr
                         } else if name.starts_with("_ZTV")
                             || name.starts_with("_ZTT")
                             || name.starts_with("_ZTI")
