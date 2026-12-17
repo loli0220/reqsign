@@ -3543,6 +3543,19 @@ fn dispatch_objc_msg_send(
                 let q = uc.read_cstr(a[2], 256).unwrap_or_default();
                 u64::from(ctx.lookup_internal_imp(isa, &q, false).is_some())
             }
+            "performSelector:"
+            | "performSelector:withObject:"
+            | "performSelector:withObject:withObject:" => {
+                let q = uc.read_cstr(a[2], 256).unwrap_or_default();
+                if let Some(imp) = ctx.lookup_internal_imp(isa, &q, false) {
+                    let _ = uc.reg_write(reg64::X0, receiver);
+                    let _ = uc.reg_write(reg64::X1, a[2]);
+                    let _ = uc.reg_write(reg64::X2, a[3]);
+                    let _ = uc.reg_write(reg64::X3, a[4]);
+                    *tail_call = Some(imp);
+                }
+                0
+            }
             _ => {
                 if ctx
                     .unimpl_logged

@@ -999,6 +999,9 @@ impl JniBridge for QSecJni {
             }
             "com/tencent/mobileqq/dt/app/Dtc->dtcProcessCall()V" => JniValue::Void,
             "com/tencent/mobileqq/dt/app/Dtc->dtcBL([B)[Ljava/lang/Object;" => JniValue::Null,
+            "com/tencent/mobileqq/dt/app/Dtc->getTeeAttestation()[B" => {
+                JniValue::Object(jni.new_byte_array(Vec::new()))
+            }
             "com/tencent/mobileqq/dt/app/Dtc->isAbnormalConfig()Z" => JniValue::Bool(false),
             "com/tencent/mobileqq/dt/app/Dtc->hasNetworkConnection()Z" => JniValue::Bool(true),
             "com/tencent/mobileqq/dt/app/Dtc->getDisplayInfo(Ljava/lang/String;)Ljava/lang/String;" => {
