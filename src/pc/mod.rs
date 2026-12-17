@@ -9,6 +9,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+use crate::qsec::jni_impl::SsoPacket;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PcPlatform {
     Linux,
@@ -125,6 +127,17 @@ pub fn detect_qua_near_wrapper(wrapper_path: &Path, platform: PcPlatform) -> Opt
     None
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PcSignRequest<'a> {
+    pub cmd: &'a str,
+    pub body: &'a [u8],
+    pub seq: i32,
+    pub qua: &'a str,
+    pub uin: &'a str,
+    pub guid: &'a str,
+    pub q36: &'a str,
+}
+
 #[derive(Debug, Clone)]
 pub struct PcSignOutput {
     pub sec_sign: Vec<u8>,
@@ -168,19 +181,35 @@ impl LocalPcSigner {
         }
     }
 
-    pub fn sign(
-        &mut self,
-        cmd: &str,
-        body: &[u8],
-        seq: i32,
-        qua: &str,
-        uin: &str,
-        guid: &str,
-    ) -> Result<PcSignOutput> {
+    pub fn sign(&mut self, req: &PcSignRequest<'_>) -> Result<PcSignOutput> {
         match self {
-            Self::Linux(s) => s.sign(cmd, body, seq, qua, uin, guid),
-            Self::Windows(s) => s.sign(cmd, body, seq, qua, uin, guid),
-            Self::Mac(s) => s.sign(cmd, body, seq, qua, uin, guid),
+            Self::Linux(s) => s.sign(req),
+            Self::Windows(s) => s.sign(req),
+            Self::Mac(s) => s.sign(req),
+        }
+    }
+
+    pub fn drain_packets(&mut self) -> Vec<SsoPacket> {
+        match self {
+            Self::Linux(s) => s.drain_packets(),
+            Self::Windows(s) => s.drain_packets(),
+            Self::Mac(s) => s.drain_packets(),
+        }
+    }
+
+    pub fn submit(&mut self, cmd: &str, data: &[u8], callback_id: i64) -> Result<()> {
+        match self {
+            Self::Linux(s) => s.submit(cmd, data, callback_id),
+            Self::Windows(s) => s.submit(cmd, data, callback_id),
+            Self::Mac(s) => s.submit(cmd, data, callback_id),
+        }
+    }
+
+    pub fn cmd_whitelist(&mut self) -> Vec<String> {
+        match self {
+            Self::Linux(s) => s.cmd_whitelist(),
+            Self::Windows(s) => s.cmd_whitelist(),
+            Self::Mac(s) => s.cmd_whitelist(),
         }
     }
 }
@@ -207,35 +236,42 @@ mod tests {
 
         let t1 = Instant::now();
         let out1 = signer
-            .sign(
-                "wtlogin.login",
-                &[0x02, 0x03, 0x48, 0x01, 0x02, 0x03],
-                1234,
-                expected_qua,
-                "114514",
-                "0123456789abcdef0123456789abcdef",
-            )
+            .sign(&PcSignRequest {
+                cmd: "wtlogin.login",
+                body: &[0x02, 0x03, 0x48, 0x01, 0x02, 0x03],
+                seq: 1234,
+                qua: expected_qua,
+                uin: "114514",
+                guid: "0123456789abcdef0123456789abcdef",
+                q36: "0123456789abcdef0123456789abcdef0123",
+            })
             .expect("cold sign should succeed");
         let cold_dt = t1.elapsed();
 
         let t2 = Instant::now();
         let out2 = signer
-            .sign(
-                "MessageSvc.PbSendMsg",
-                &[0x0a, 0x04, 0xde, 0xad, 0xbe, 0xef],
-                1235,
-                expected_qua,
-                "114514",
-                "0123456789abcdef0123456789abcdef",
-            )
+            .sign(&PcSignRequest {
+                cmd: "MessageSvc.PbSendMsg",
+                body: &[0x0a, 0x04, 0xde, 0xad, 0xbe, 0xef],
+                seq: 1235,
+                qua: expected_qua,
+                uin: "114514",
+                guid: "0123456789abcdef0123456789abcdef",
+                q36: "0123456789abcdef0123456789abcdef0123",
+            })
             .expect("warm sign #2 should succeed");
         let warm_dt = t2.elapsed();
 
+        let packets = signer.drain_packets();
+        let whitelist = signer.cmd_whitelist();
         eprintln!(
-            "[{label}] load={load_dt:?} cold={cold_dt:?} warm={warm_dt:?} | sign1={}B extra1={}B | sign2={}B",
+            "[{label}] load={load_dt:?} cold={cold_dt:?} warm={warm_dt:?} | sign1={}B extra1={}B tok1={}B | sign2={}B | packets={} whitelist={}",
             out1.sec_sign.len(),
             out1.sec_extra.len(),
+            out1.sec_token.len(),
             out2.sec_sign.len(),
+            packets.len(),
+            whitelist.len(),
         );
         eprintln!("  sign1: {}", hex::encode_lower(&out1.sec_sign));
         eprintln!("  extra1: {}", hex::encode_lower(&out1.sec_extra));
@@ -255,6 +291,10 @@ mod tests {
                 .windows(expected_qua.len())
                 .any(|w| w == expected_qua.as_bytes()),
             "{label}: sec_extra must embed QUA {expected_qua}"
+        );
+        assert!(
+            !whitelist.is_empty(),
+            "{label}: libsecO3 cmd whitelist should be non-empty"
         );
     }
 

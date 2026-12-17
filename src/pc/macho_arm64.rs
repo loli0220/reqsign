@@ -200,6 +200,12 @@ impl UcArm64 {
         Ok(u32::from_le_bytes(b))
     }
 
+    fn read_u16(&self, addr: u64) -> Result<u16> {
+        let mut b = [0u8; 2];
+        self.mem_read(addr, &mut b)?;
+        Ok(u16::from_le_bytes(b))
+    }
+
     fn read_u8(&self, addr: u64) -> Result<u8> {
         let mut b = [0u8; 1];
         self.mem_read(addr, &mut b)?;
@@ -530,7 +536,11 @@ pub struct MacSignTargets {
     pub sign_va: u64,
     pub reg_storage_va: Option<u64>,
     pub fekit_init_va: Option<u64>,
-    pub reg_channel_va: Option<u64>,
+    pub update_cmd_list_va: Option<u64>,
+    pub set_channel_proxy_va: Option<u64>,
+    pub is_login_va: Option<u64>,
+    pub get_cmd_list_va: Option<u64>,
+    pub on_receive_va: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -585,12 +595,16 @@ struct MacEmuCtx {
     delegate_kv_str: HashMap<String, String>,
     delegate_kv_bytes: HashMap<String, Vec<u8>>,
     delegate_kv_dict: HashMap<String, u64>,
+    user_defaults: HashMap<String, u64>,
+    keychain: HashMap<String, Vec<u8>>,
+    cmd_whitelist: Vec<String>,
     pending_callbacks: Vec<SsoPacket>,
     current_guid: String,
-    storage_read_cb: u64,
-    storage_write_cb: u64,
+    storage_set_cb: u64,
+    storage_get_cb: u64,
     storage_free_cb: u64,
     channel_cb: u64,
+    cmd_list_cb: u64,
     tls_keys: HashMap<u64, u64>,
     next_tls_key: u64,
     unimpl_logged: HashSet<String>,
@@ -624,6 +638,9 @@ impl MacEmuCtx {
         }
         if let Some(SyntheticObj::String(s)) = self.synth_objs.get(&handle) {
             return Some(s.clone());
+        }
+        if let Some(name) = self.ext_classes.get(&handle) {
+            return Some(name.clone());
         }
         // Check if it's a Mach-O __cfstring constant NSString literal:
         // struct CFConstantString { void* isa; uint64_t flags; const char* data; uint64_t len; }
@@ -679,7 +696,7 @@ pub struct MacPcSigner {
     uc: Box<UcArm64>,
     ctx: Box<MacEmuCtx>,
     targets: MacSignTargets,
-    initialized_for: Option<(String, String, String)>,
+    initialized_for: Option<(String, String, String, String)>,
 }
 
 unsafe impl Send for MacPcSigner {}
@@ -705,6 +722,7 @@ impl MacPcSigner {
 
         let mut segments: Vec<MachoSegment> = Vec::new();
         let mut dyld_info: Option<[u32; 10]> = None;
+        let mut symtab_cmd: Option<(u32, u32, u32, u32)> = None;
         let mut text_sect: Option<(u64, u64)> = None;
         let mut mod_init_sect: Option<(u64, u64)> = None;
         let mut objc_classlist_sect: Option<(u64, u64)> = None;
@@ -753,6 +771,14 @@ impl MacPcSigner {
                     *v = le_u32(slice, pos + 8 + i * 4)?;
                 }
                 dyld_info = Some(vals);
+            } else if cmd == 0x2 {
+                // LC_SYMTAB
+                symtab_cmd = Some((
+                    le_u32(slice, pos + 8)?,
+                    le_u32(slice, pos + 12)?,
+                    le_u32(slice, pos + 16)?,
+                    le_u32(slice, pos + 20)?,
+                ));
             }
             pos += cmdsize;
         }
@@ -773,13 +799,46 @@ impl MacPcSigner {
         }
 
         let (t_va, t_sz) = text_sect.context("Missing __TEXT.__text in macOS wrapper.node")?;
-        let targets = discover_macos_arm64_targets(img, t_va, t_sz)?;
+        let mut targets = discover_macos_arm64_targets(img, t_va, t_sz)?;
+        if let Some((symoff, nsyms, stroff, strsize)) = symtab_cmd {
+            let sym_map = extract_libseco3_macho_symbols(slice, symoff, nsyms, stroff, strsize);
+            if let Some(&va) = sym_map.get("_libsecO3Sign") {
+                targets.sign_va = va;
+            }
+            if let Some(&va) = sym_map.get("_libsecO3SetPersistentProxy") {
+                targets.reg_storage_va = Some(va);
+            }
+            if let Some(&va) = sym_map.get("_libsecO3Init") {
+                targets.fekit_init_va = Some(va);
+            }
+            if let Some(&va) = sym_map.get("_libsecO3UpdateSecurityCmdList") {
+                targets.update_cmd_list_va = Some(va);
+            }
+            if let Some(&va) = sym_map.get("_libsecO3SetChannelProxy") {
+                targets.set_channel_proxy_va = Some(va);
+            }
+            if let Some(&va) = sym_map.get("_libsecO3IsLogin") {
+                targets.is_login_va = Some(va);
+            }
+            if let Some(&va) = sym_map.get("_libsecO3GetSecurityCmdList") {
+                targets.get_cmd_list_va = Some(va);
+            }
+            if let Some(&va) = sym_map.get("_libsecO3OnReceive") {
+                targets.on_receive_va = Some(va);
+            }
+        }
         if debug {
-            log::debug!(target: "pc::macos", "discovered targets: sign={:#x} init={:?} reg_storage={:?} reg_chan={:?}",
+            log::debug!(
+                target: "pc::macos",
+                "discovered targets: sign={:#x} init={:?} reg_storage={:?} update_cmd={:?} set_chan={:?} is_login={:?} get_cmd={:?} on_recv={:?}",
                 targets.sign_va,
                 targets.fekit_init_va,
                 targets.reg_storage_va,
-                targets.reg_channel_va
+                targets.update_cmd_list_va,
+                targets.set_channel_proxy_va,
+                targets.is_login_va,
+                targets.get_cmd_list_va,
+                targets.on_receive_va
             );
         }
 
@@ -808,10 +867,11 @@ impl MacPcSigner {
         let mut next_dummy_data = dummy_data_base;
 
         let mut stubs = Arm64StubTable::new();
-        let storage_read_cb = stubs.intern(&uc, "__reqsign_storage_read")?;
-        let storage_write_cb = stubs.intern(&uc, "__reqsign_storage_write")?;
+        let storage_set_cb = stubs.intern(&uc, "__reqsign_storage_set")?;
+        let storage_get_cb = stubs.intern(&uc, "__reqsign_storage_get")?;
         let storage_free_cb = stubs.intern(&uc, "__reqsign_storage_free")?;
         let channel_cb = stubs.intern(&uc, "__reqsign_channel_send")?;
+        let cmd_list_cb = stubs.intern(&uc, "__reqsign_cmd_list_notify")?;
         let ffi_ret_stub = stubs.intern(&uc, "__reqsign_ffi_ret")?;
 
         // Populate libffi ffi_type_* structs in SCRATCH_BASE
@@ -1025,18 +1085,22 @@ impl MacPcSigner {
             delegate_kv_str: HashMap::new(),
             delegate_kv_bytes: HashMap::new(),
             delegate_kv_dict: HashMap::new(),
+            user_defaults: HashMap::new(),
+            keychain: HashMap::new(),
+            cmd_whitelist: Vec::new(),
             pending_callbacks: Vec::new(),
             current_guid: String::new(),
-            storage_read_cb,
-            storage_write_cb,
+            storage_set_cb,
+            storage_get_cb,
             storage_free_cb,
             channel_cb,
+            cmd_list_cb,
             tls_keys: HashMap::new(),
             next_tls_key: 1,
             unimpl_logged: HashSet::new(),
             debug,
             last_fault: None,
-            rand_state: 0x9e37_79b9_7f4a_7c15,
+            rand_state: fastrand::u64(1..=u64::MAX),
         });
 
         let ctx_ptr: *mut c_void = (&mut *ctx as *mut MacEmuCtx).cast();
@@ -1058,19 +1122,26 @@ impl MacPcSigner {
         Ok(signer)
     }
 
-    pub fn ensure_init(&mut self, qua: &str, uin: &str, guid: &str) -> Result<()> {
-        let key = (qua.to_string(), uin.to_string(), guid.to_string());
+    pub fn ensure_init(&mut self, qua: &str, uin: &str, guid: &str, q36: &str) -> Result<()> {
+        let key = (
+            qua.to_string(),
+            uin.to_string(),
+            guid.to_string(),
+            q36.to_string(),
+        );
         if self.initialized_for.as_ref() == Some(&key) {
             return Ok(());
         }
+        self.ctx.current_guid = guid.to_string();
         if let Some(reg_storage) = self.targets.reg_storage_va {
-            let r = self.ctx.storage_read_cb;
-            let w = self.ctx.storage_write_cb;
+            let s = self.ctx.storage_set_cb;
+            let g = self.ctx.storage_get_cb;
             let f = self.ctx.storage_free_cb;
-            self.call_arm64(IMAGE_BASE + reg_storage, &[r, w, f])?;
+            self.call_arm64(IMAGE_BASE + reg_storage, &[s, g, f])?;
         }
         if let Some(init_va) = self.targets.fekit_init_va {
-            let s_empty = self.alloc_cstr("")?;
+            let s_turing = self.alloc_cstr("")?;
+            let s_q36 = self.alloc_cstr(q36)?;
             let s_qua = self.alloc_cstr(qua)?;
             let s_uin = self.alloc_cstr(uin)?;
             let s_guid = self.alloc_cstr(guid)?;
@@ -1079,8 +1150,8 @@ impl MacPcSigner {
                 .heap
                 .alloc(40, 8)
                 .context("Out of guest heap for Mac InitArgs")?;
-            self.uc.write_u64(arg_struct, s_empty)?;
-            self.uc.write_u64(arg_struct + 8, s_empty)?;
+            self.uc.write_u64(arg_struct, s_turing)?;
+            self.uc.write_u64(arg_struct + 8, s_q36)?;
             self.uc.write_u64(arg_struct + 16, s_qua)?;
             self.uc.write_u64(arg_struct + 24, s_uin)?;
             self.uc.write_u64(arg_struct + 32, s_guid)?;
@@ -1089,39 +1160,41 @@ impl MacPcSigner {
                 log::debug!(target: "pc::macos", "fekit_init -> {init_res:?}");
             }
             self.ctx.heap.free(arg_struct);
-            self.ctx.heap.free(s_empty);
+            self.ctx.heap.free(s_turing);
+            self.ctx.heap.free(s_q36);
             self.ctx.heap.free(s_qua);
             self.ctx.heap.free(s_uin);
             self.ctx.heap.free(s_guid);
             init_res?;
         }
-        if let Some(reg_chan) = self.targets.reg_channel_va {
+        if let Some(update_cmd) = self.targets.update_cmd_list_va {
+            let cb = self.ctx.cmd_list_cb;
+            let _ = self.call_arm64(IMAGE_BASE + update_cmd, &[cb]);
+        }
+        if let Some(set_chan) = self.targets.set_channel_proxy_va {
             let cb = self.ctx.channel_cb;
-            self.call_arm64(IMAGE_BASE + reg_chan, &[cb])?;
+            let _ = self.call_arm64(IMAGE_BASE + set_chan, &[cb]);
+        }
+        if let Some(is_login) = self.targets.is_login_va {
+            let s_uin = self.alloc_cstr(uin)?;
+            let _ = self.call_arm64(IMAGE_BASE + is_login, &[1, s_uin]);
+            self.ctx.heap.free(s_uin);
         }
         self.initialized_for = Some(key);
         Ok(())
     }
 
-    pub fn sign(
-        &mut self,
-        cmd: &str,
-        body: &[u8],
-        seq: i32,
-        qua: &str,
-        uin: &str,
-        guid: &str,
-    ) -> Result<PcSignOutput> {
-        self.ensure_init(qua, uin, guid)?;
+    pub fn sign(&mut self, req: &super::PcSignRequest<'_>) -> Result<PcSignOutput> {
+        self.ensure_init(req.qua, req.uin, req.guid, req.q36)?;
 
-        let cmd_ptr = self.alloc_cstr(cmd)?;
+        let cmd_ptr = self.alloc_cstr(req.cmd)?;
         let src_ptr = self
             .ctx
             .heap
-            .alloc(body.len().max(16), 16)
+            .alloc(req.body.len().max(16), 16)
             .context("Out of guest heap for Mac sign src")?;
-        if !body.is_empty() {
-            self.uc.mem_write(src_ptr, body)?;
+        if !req.body.is_empty() {
+            self.uc.mem_write(src_ptr, req.body)?;
         }
         let out_ptr = self
             .ctx
@@ -1135,8 +1208,8 @@ impl MacPcSigner {
             &[
                 cmd_ptr,
                 src_ptr,
-                body.len() as u64,
-                seq as u32 as u64,
+                req.body.len() as u64,
+                req.seq as u32 as u64,
                 out_ptr,
             ],
         )?;
@@ -1164,6 +1237,57 @@ impl MacPcSigner {
             sec_extra: raw[0x100..0x100 + extra_len.min(0xff)].to_vec(),
             sec_sign: raw[0x200..0x200 + sign_len.min(0xff)].to_vec(),
         })
+    }
+
+    pub fn drain_packets(&mut self) -> Vec<SsoPacket> {
+        std::mem::take(&mut self.ctx.pending_callbacks)
+    }
+
+    pub fn submit(&mut self, cmd: &str, data: &[u8], callback_id: i64) -> Result<()> {
+        let Some(on_recv) = self.targets.on_receive_va else {
+            bail!("macOS wrapper.node does not expose libsecO3OnReceive");
+        };
+        let cmd_ptr = self.alloc_cstr(cmd)?;
+        let data_ptr = if data.is_empty() {
+            0
+        } else {
+            let p = self
+                .ctx
+                .heap
+                .alloc(data.len(), 16)
+                .context("Out of guest heap for Mac onReceive data")?;
+            self.uc.mem_write(p, data)?;
+            p
+        };
+        let res = self.call_arm64(
+            IMAGE_BASE + on_recv,
+            &[cmd_ptr, data_ptr, data.len() as u64, 1, callback_id as u64],
+        );
+        self.ctx.heap.free(cmd_ptr);
+        if data_ptr != 0 {
+            self.ctx.heap.free(data_ptr);
+        }
+        res?;
+        Ok(())
+    }
+
+    pub fn cmd_whitelist(&mut self) -> Vec<String> {
+        if !self.ctx.cmd_whitelist.is_empty() {
+            return self.ctx.cmd_whitelist.clone();
+        }
+        if let Some(get_cmd) = self.targets.get_cmd_list_va
+            && let Some(buf) = self.ctx.heap.alloc(0xfa8, 16)
+        {
+            let _ = self.uc.mem_write(buf, &[0u8; 0xfa8]);
+            if self.call_arm64(IMAGE_BASE + get_cmd, &[buf]).is_ok() {
+                let list = read_o3_cmd_list_arm64(&self.uc, buf);
+                if !list.is_empty() {
+                    self.ctx.cmd_whitelist = list;
+                }
+            }
+            self.ctx.heap.free(buf);
+        }
+        self.ctx.cmd_whitelist.clone()
     }
 
     fn alloc_cstr(&mut self, s: &str) -> Result<u64> {
@@ -1197,7 +1321,7 @@ impl MacPcSigner {
         self.uc.reg_write(reg64::FP, 0)?;
         self.uc.reg_write(reg64::LR, RET_ADDR)?;
 
-        let res = self.uc.emu_start(target, RET_ADDR, 10_000_000, 0);
+        let res = self.uc.emu_start(target, RET_ADDR, 30_000_000, 0);
         if let Err(e) = res {
             let fault = self.ctx.last_fault.take().unwrap_or_default();
             bail!(
@@ -1652,7 +1776,7 @@ fn discover_macos_arm64_targets(img: &[u8], text_va: u64, text_sz: u64) -> Resul
             }
         }
     }
-    let (reg_storage_va, fekit_init_va, reg_channel_va) = if fekit_bls.len() >= 3 {
+    let (reg_storage_va, fekit_init_va, update_cmd_list_va) = if fekit_bls.len() >= 3 {
         let n = fekit_bls.len();
         (
             Some(fekit_bls[n - 3]),
@@ -1667,8 +1791,112 @@ fn discover_macos_arm64_targets(img: &[u8], text_va: u64, text_sz: u64) -> Resul
         sign_va,
         reg_storage_va,
         fekit_init_va,
-        reg_channel_va,
+        update_cmd_list_va,
+        set_channel_proxy_va: None,
+        is_login_va: None,
+        get_cmd_list_va: None,
+        on_receive_va: None,
     })
+}
+
+fn extract_libseco3_macho_symbols(
+    slice: &[u8],
+    symoff: u32,
+    nsyms: u32,
+    stroff: u32,
+    strsize: u32,
+) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    let sym_base = symoff as usize;
+    let str_base = stroff as usize;
+    let str_end = str_base.saturating_add(strsize as usize).min(slice.len());
+    for i in 0..nsyms as usize {
+        let off = sym_base + i * 16;
+        if off + 16 > slice.len() {
+            break;
+        }
+        let Ok(n_strx) = le_u32(slice, off) else {
+            break;
+        };
+        let n_type = slice[off + 4];
+        let Ok(n_value) = le_u64(slice, off + 8) else {
+            break;
+        };
+        // N_SECT (0x0e) defined symbol with non-zero address
+        if (n_type & 0x0e) != 0x0e || n_value == 0 {
+            continue;
+        }
+        let s_start = str_base.saturating_add(n_strx as usize);
+        if s_start >= str_end {
+            continue;
+        }
+        let tail = &slice[s_start..str_end];
+        if !tail.starts_with(b"_libsecO3") {
+            continue;
+        }
+        let len = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+        if let Ok(name) = std::str::from_utf8(&tail[..len]) {
+            out.insert(name.to_string(), n_value);
+        }
+    }
+    out
+}
+
+fn read_o3_cmd_list_arm64(uc: &UcArm64, ptr: u64) -> Vec<String> {
+    if ptr == 0 {
+        return Vec::new();
+    }
+    let count = uc.read_u16(ptr).unwrap_or(0) as usize;
+    let mut out = Vec::with_capacity(count.min(500));
+    for i in 0..count.min(500) {
+        let s_ptr = uc.read_u64(ptr + 8 + (i as u64) * 8).unwrap_or(0);
+        if s_ptr != 0
+            && let Ok(s) = uc.read_cstr(s_ptr, 256)
+            && !s.is_empty()
+        {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn keychain_query_key(ctx: &MacEmuCtx, uc: &UcArm64, dict_handle: u64) -> String {
+    let Some(SyntheticObj::Dict(map)) = ctx.synth_objs.get(&dict_handle) else {
+        return "default".to_string();
+    };
+    let pick = |names: &[&str]| -> String {
+        for &n in names {
+            if let Some(&vh) = map.get(n)
+                && let Some(s) = ctx.read_objc_string(uc, vh)
+                && !s.is_empty()
+            {
+                return s;
+            }
+        }
+        String::new()
+    };
+    let cls = pick(&["_kSecClass", "class"]);
+    let svc = pick(&["_kSecAttrService", "svce"]);
+    let acct = pick(&["_kSecAttrAccount", "acct"]);
+    let generic = pick(&["_kSecAttrGeneric", "gena"]);
+    format!("{cls}|{svc}|{acct}|{generic}")
+}
+
+fn keychain_extract_data(ctx: &MacEmuCtx, uc: &UcArm64, dict_handle: u64) -> Option<Vec<u8>> {
+    let SyntheticObj::Dict(map) = ctx.synth_objs.get(&dict_handle)? else {
+        return None;
+    };
+    for &k in &["_kSecValueData", "v_Data"] {
+        if let Some(&vh) = map.get(k) {
+            if let Some(bytes) = ctx.read_objc_data(uc, vh) {
+                return Some(bytes);
+            }
+            if let Some(s) = ctx.read_objc_string(uc, vh) {
+                return Some(s.into_bytes());
+            }
+        }
+    }
+    None
 }
 
 extern "C" fn mac_mem_invalid_hook(
@@ -1740,32 +1968,42 @@ fn dispatch_mac_stub(
     tail_call: &mut Option<u64>,
 ) -> u64 {
     match name {
-        // --- Our FEKit bridge callbacks ---
-        "__reqsign_storage_read" => {
+        // --- Our FEKit bridge callbacks (libsecO3 official ABI) ---
+        "__reqsign_storage_set" => {
+            // void SecurityPersistentSetValue(const char* key, const char* value)
+            if a[0] != 0 && a[1] != 0 {
+                let key = uc.read_cstr(a[0], 512).unwrap_or_default();
+                let val = uc.read_cstr(a[1], 1024 * 1024).unwrap_or_default();
+                if ctx.debug {
+                    log::debug!(target: "pc::macos", "storage_set({key:?}, {}B)", val.len());
+                }
+                if !key.is_empty() {
+                    ctx.kv_store.insert(key, val.into_bytes());
+                }
+            }
+            0
+        }
+        "__reqsign_storage_get" => {
+            // char* SecurityPersistentGetValue(const char* key) -> heap C-string or NULL
+            if a[0] == 0 {
+                return 0;
+            }
             let key = uc.read_cstr(a[0], 512).unwrap_or_default();
-            if let Some(val) = ctx.kv_store.get(&key).cloned()
+            let hit = ctx.kv_store.get(&key).cloned();
+            if ctx.debug {
+                log::debug!(
+                    target: "pc::macos",
+                    "storage_get({key:?}) -> {}B",
+                    hit.as_ref().map_or(0, Vec::len)
+                );
+            }
+            if let Some(val) = hit
                 && let Some(buf) = ctx.heap.alloc(val.len() + 1, 8)
             {
                 let _ = uc.mem_write(buf, &val);
                 let _ = uc.mem_write(buf + val.len() as u64, &[0]);
-                if a[1] != 0 {
-                    let _ = uc.write_u64(a[1], buf);
-                }
-                if a[2] != 0 {
-                    let _ = uc.write_u64(a[2], val.len() as u64);
-                }
-                return 0;
+                return buf;
             }
-            1
-        }
-        "__reqsign_storage_write" => {
-            let key = uc.read_cstr(a[0], 512).unwrap_or_default();
-            let val = if a[1] != 0 && a[2] > 0 && a[2] < 1024 * 1024 {
-                uc.mem_read_vec(a[1], a[2] as usize).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            ctx.kv_store.insert(key, val);
             0
         }
         "__reqsign_storage_free" => {
@@ -1774,7 +2012,42 @@ fn dispatch_mac_stub(
             }
             0
         }
-        "__reqsign_channel_send" => 0,
+        "__reqsign_channel_send" => {
+            // void SecurityChannelProxy(const char* cmd, const uint8_t* data, uint32_t len, uint64_t callback_id)
+            let cmd = uc.read_cstr(a[0], 256).unwrap_or_default();
+            let len = (a[2] as u32 as usize).min(1024 * 1024);
+            let data = if a[1] != 0 && len > 0 {
+                uc.mem_read_vec(a[1], len).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let callback_id = a[3] as i64;
+            if ctx.debug {
+                log::debug!(
+                    target: "pc::macos",
+                    "channel_send(cmd={cmd:?}, len={}, cb={callback_id})",
+                    data.len()
+                );
+            }
+            if !cmd.is_empty() {
+                ctx.pending_callbacks.push(SsoPacket {
+                    cmd,
+                    body: crate::crypto::hex::encode_lower(&data),
+                    callback_id,
+                });
+            }
+            0
+        }
+        "__reqsign_cmd_list_notify" => {
+            let list = read_o3_cmd_list_arm64(uc, a[0]);
+            if ctx.debug {
+                log::debug!(target: "pc::macos", "cmd_list_notify(count={})", list.len());
+            }
+            if !list.is_empty() {
+                ctx.cmd_whitelist = list;
+            }
+            0
+        }
 
         // --- libffi ---
         "_ffi_prep_cif" | "_ffi_prep_cif_var" => {
@@ -2296,8 +2569,39 @@ fn dispatch_mac_stub(
             }
             a[2]
         }
-        "_SecItemCopyMatching" => (-25300i64) as u64, // errSecItemNotFound
-        "_SecItemAdd" | "_SecItemDelete" | "_SecItemUpdate" => 0,
+        "_SecItemCopyMatching" => {
+            let key = keychain_query_key(ctx, uc, a[0]);
+            if let Some(bytes) = ctx.keychain.get(&key).cloned() {
+                if a[1] != 0 {
+                    let h = ctx.alloc_synth(SyntheticObj::Data(bytes));
+                    let _ = uc.write_u64(a[1], h);
+                }
+                0
+            } else {
+                (-25300i64) as u64 // errSecItemNotFound
+            }
+        }
+        "_SecItemAdd" => {
+            let key = keychain_query_key(ctx, uc, a[0]);
+            if let Some(bytes) = keychain_extract_data(ctx, uc, a[0]) {
+                ctx.keychain.insert(key, bytes);
+            }
+            0
+        }
+        "_SecItemUpdate" => {
+            let key = keychain_query_key(ctx, uc, a[0]);
+            if let Some(bytes) = keychain_extract_data(ctx, uc, a[1]) {
+                ctx.keychain.insert(key, bytes);
+                0
+            } else {
+                (-25300i64) as u64
+            }
+        }
+        "_SecItemDelete" => {
+            let key = keychain_query_key(ctx, uc, a[0]);
+            ctx.keychain.remove(&key);
+            0
+        }
         "_CFUUIDCreate" => ctx.alloc_synth(SyntheticObj::Singleton("NSUUID".into())),
         "_CFUUIDCreateString" => ctx.alloc_synth(SyntheticObj::String(
             "11223344-5566-4778-899A-AABBCCDDEEFF".into(),
@@ -3731,10 +4035,10 @@ fn dispatch_nsdict_method(
 
 fn dispatch_singleton_method(
     ctx: &mut MacEmuCtx,
-    _uc: &UcArm64,
+    uc: &UcArm64,
     name: &str,
     sel: &str,
-    _a: [u64; 8],
+    a: [u64; 8],
 ) -> u64 {
     match (name, sel) {
         ("NSBundle", "bundleIdentifier") => {
@@ -3786,7 +4090,7 @@ fn dispatch_singleton_method(
             ctx.alloc_synth(SyntheticObj::Singleton("NSUUID".into()))
         }
         ("UIDevice", "batteryLevel") => {
-            let _ = _uc.reg_write(RegisterARM64::S0 as c_int, 0.85f32.to_bits() as u64);
+            let _ = uc.reg_write(RegisterARM64::S0 as c_int, 0.85f32.to_bits() as u64);
             0
         }
         ("UIDevice", "batteryState") => 1,
@@ -3798,10 +4102,10 @@ fn dispatch_singleton_method(
             } else {
                 (393.0f64, 852.0f64)
             };
-            let _ = _uc.reg_write(RegisterARM64::D0 as c_int, 0.0f64.to_bits());
-            let _ = _uc.reg_write(RegisterARM64::D1 as c_int, 0.0f64.to_bits());
-            let _ = _uc.reg_write(RegisterARM64::D2 as c_int, w.to_bits());
-            let _ = _uc.reg_write(RegisterARM64::D3 as c_int, h.to_bits());
+            let _ = uc.reg_write(RegisterARM64::D0 as c_int, 0.0f64.to_bits());
+            let _ = uc.reg_write(RegisterARM64::D1 as c_int, 0.0f64.to_bits());
+            let _ = uc.reg_write(RegisterARM64::D2 as c_int, w.to_bits());
+            let _ = uc.reg_write(RegisterARM64::D3 as c_int, h.to_bits());
             0
         }
         ("UIScreen", "scale") => {
@@ -3810,11 +4114,11 @@ fn dispatch_singleton_method(
             } else {
                 3.0f64
             };
-            let _ = _uc.reg_write(RegisterARM64::D0 as c_int, s.to_bits());
+            let _ = uc.reg_write(RegisterARM64::D0 as c_int, s.to_bits());
             0
         }
         ("UIScreen", "brightness") => {
-            let _ = _uc.reg_write(RegisterARM64::D0 as c_int, 0.5f64.to_bits());
+            let _ = uc.reg_write(RegisterARM64::D0 as c_int, 0.5f64.to_bits());
             0
         }
         ("ASIdentifierManager", "advertisingIdentifier") => {
@@ -3824,7 +4128,7 @@ fn dispatch_singleton_method(
         ("NSProcessInfo", "physicalMemory") => 6u64 * 1024 * 1024 * 1024,
         ("NSLocale", "objectForKey:") => ctx.alloc_synth(SyntheticObj::String("CN".into())),
         ("NSNumberFormatter", "stringFromNumber:") => {
-            if let Some(SyntheticObj::Number(n)) = ctx.synth_objs.get(&_a[2]).cloned() {
+            if let Some(SyntheticObj::Number(n)) = ctx.synth_objs.get(&a[2]).cloned() {
                 ctx.alloc_synth(SyntheticObj::String(n.to_string()))
             } else {
                 ctx.alloc_synth(SyntheticObj::String("0".into()))
@@ -3851,7 +4155,7 @@ fn dispatch_singleton_method(
             ctx.alloc_synth(SyntheticObj::String(h))
         }
         ("NSProcessInfo", "systemUptime") => {
-            let _ = _uc.reg_write(RegisterARM64::D0 as c_int, 86400.0f64.to_bits());
+            let _ = uc.reg_write(RegisterARM64::D0 as c_int, 86400.0f64.to_bits());
             0
         }
         ("NSUUID", "UUIDString") => ctx.alloc_synth(SyntheticObj::String(
@@ -3867,11 +4171,52 @@ fn dispatch_singleton_method(
         (
             "NSUserDefaults",
             "dataForKey:" | "objectForKey:" | "stringForKey:" | "dictionaryForKey:",
-        ) => 0,
+        ) => {
+            let k = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
+            ctx.user_defaults.get(&k).copied().unwrap_or(0)
+        }
+        ("NSUserDefaults", "boolForKey:" | "integerForKey:") => {
+            let k = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
+            match ctx
+                .user_defaults
+                .get(&k)
+                .and_then(|h| ctx.synth_objs.get(h))
+            {
+                Some(SyntheticObj::Number(n)) => *n as u64,
+                Some(SyntheticObj::String(s)) => s.parse::<i64>().unwrap_or(0) as u64,
+                _ => 0,
+            }
+        }
         ("NSUserDefaults", "initWithSuiteName:") => {
             ctx.alloc_synth(SyntheticObj::Singleton("NSUserDefaults".into()))
         }
-        ("NSUserDefaults", "setObject:forKey:" | "synchronize" | "removeObjectForKey:") => 1,
+        ("NSUserDefaults", "setObject:forKey:") => {
+            let val = a[2];
+            let k = ctx.read_objc_string(uc, a[3]).unwrap_or_default();
+            if !k.is_empty() {
+                if val == 0 {
+                    ctx.user_defaults.remove(&k);
+                } else {
+                    ctx.user_defaults.insert(k, val);
+                }
+            }
+            1
+        }
+        ("NSUserDefaults", "setBool:forKey:" | "setInteger:forKey:") => {
+            let val = a[2] as i64;
+            let k = ctx.read_objc_string(uc, a[3]).unwrap_or_default();
+            if !k.is_empty() {
+                let h = ctx.alloc_synth(SyntheticObj::Number(val));
+                ctx.user_defaults.insert(k, h);
+            }
+            1
+        }
+        ("NSUserDefaults", "removeObjectForKey:") => {
+            let k = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
+            ctx.user_defaults.remove(&k);
+            1
+        }
+        ("NSUserDefaults", "synchronize") => 1,
         ("NSError", "description" | "localizedDescription") => {
             ctx.alloc_synth(SyntheticObj::String("Error".into()))
         }
@@ -4780,10 +5125,11 @@ impl IosSigner {
         let mut next_dummy_data = dummy_data_base;
 
         let mut stubs = Arm64StubTable::new();
-        let storage_read_cb = stubs.intern(&uc, "__reqsign_storage_read")?;
-        let storage_write_cb = stubs.intern(&uc, "__reqsign_storage_write")?;
+        let storage_set_cb = stubs.intern(&uc, "__reqsign_storage_set")?;
+        let storage_get_cb = stubs.intern(&uc, "__reqsign_storage_get")?;
         let storage_free_cb = stubs.intern(&uc, "__reqsign_storage_free")?;
         let channel_cb = stubs.intern(&uc, "__reqsign_channel_send")?;
+        let cmd_list_cb = stubs.intern(&uc, "__reqsign_cmd_list_notify")?;
         let ffi_ret_stub = stubs.intern(&uc, "__reqsign_ffi_ret")?;
 
         let mut ext_classes: HashMap<u64, String> = HashMap::new();
@@ -4990,18 +5336,22 @@ impl IosSigner {
             delegate_kv_str: HashMap::new(),
             delegate_kv_bytes: HashMap::new(),
             delegate_kv_dict: HashMap::new(),
+            user_defaults: HashMap::new(),
+            keychain: HashMap::new(),
+            cmd_whitelist: Vec::new(),
             pending_callbacks: Vec::new(),
             current_guid: String::new(),
-            storage_read_cb,
-            storage_write_cb,
+            storage_set_cb,
+            storage_get_cb,
             storage_free_cb,
             channel_cb,
+            cmd_list_cb,
             tls_keys: HashMap::new(),
             next_tls_key: 1,
             unimpl_logged: HashSet::new(),
             debug,
             last_fault: None,
-            rand_state: 0x9e37_79b9_7f4a_7c15,
+            rand_state: fastrand::u64(1..=u64::MAX),
         });
         let delegate_handle = ctx.alloc_synth(SyntheticObj::IosDelegate);
 

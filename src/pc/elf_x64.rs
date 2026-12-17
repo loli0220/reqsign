@@ -5,11 +5,13 @@ use std::os::raw::c_int;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::crypto::hex;
 use crate::pc::PcSignOutput;
 use crate::pc::x86_emu::{
     GuestHeap, HostMmap, StubTable, UC_PROT_ALL, UC_PROT_READ, UC_PROT_WRITE, UcHandle, UcX86,
     align_up, align_up_u64, le_i32, le_i64, le_u16, le_u32, le_u64, reg, write_return_stub,
 };
+use crate::qsec::jni_impl::SsoPacket;
 
 const IMAGE_BASE: u64 = 0x0000_0001_0000_0000;
 const HEAP_BASE: u64 = 0x0000_0002_0000_0000;
@@ -50,7 +52,11 @@ pub struct LinuxSignTargets {
     pub sign_va: u64,
     pub reg_storage_va: Option<u64>,
     pub fekit_init_va: Option<u64>,
-    pub reg_channel_va: Option<u64>,
+    pub update_cmd_list_va: Option<u64>,
+    pub set_channel_proxy_va: Option<u64>,
+    pub is_login_va: Option<u64>,
+    pub get_cmd_list_va: Option<u64>,
+    pub on_receive_va: Option<u64>,
 }
 
 struct Elf64Load {
@@ -78,10 +84,13 @@ struct LinuxEmuCtx {
     tls_keys: HashMap<u32, u64>,
     next_tls_key: u32,
     kv_store: HashMap<String, Vec<u8>>,
-    storage_read_cb: u64,
-    storage_write_cb: u64,
+    packets: Vec<SsoPacket>,
+    cmd_whitelist: Vec<String>,
+    storage_set_cb: u64,
+    storage_get_cb: u64,
     storage_free_cb: u64,
     channel_cb: u64,
+    cmd_list_cb: u64,
     unimpl_logged: HashSet<String>,
     debug: bool,
     last_fault: Option<String>,
@@ -92,7 +101,7 @@ pub struct LinuxPcSigner {
     uc: Box<UcX86>,
     ctx: Box<LinuxEmuCtx>,
     targets: LinuxSignTargets,
-    initialized_for: Option<(String, String, String)>,
+    initialized_for: Option<(String, String, String, String)>,
 }
 
 unsafe impl Send for LinuxPcSigner {}
@@ -165,11 +174,17 @@ impl LinuxPcSigner {
         // Auto-discover sign and fekit_init addresses from the mapped image
         let targets = discover_linux_targets(img, &loads)?;
         if debug {
-            log::debug!(target: "pc::linux", "discovered targets: sign={:#x} init={:?} reg_storage={:?} reg_chan={:?}",
+            log::debug!(
+                target: "pc::linux",
+                "discovered targets: sign={:#x} init={:?} reg_storage={:?} update_cmd={:?} set_chan={:?} is_login={:?} get_cmd={:?} on_recv={:?}",
                 targets.sign_va,
                 targets.fekit_init_va,
                 targets.reg_storage_va,
-                targets.reg_channel_va
+                targets.update_cmd_list_va,
+                targets.set_channel_proxy_va,
+                targets.is_login_va,
+                targets.get_cmd_list_va,
+                targets.on_receive_va
             );
         }
 
@@ -286,10 +301,11 @@ impl LinuxPcSigner {
 
         // Resolve relocations directly in host buffer before uc_mem_map_ptr!
         let mut stubs = StubTable::new(STUB_BASE, STUB_SIZE);
-        let storage_read_cb = stubs.intern(&uc, "__reqsign_storage_read")?;
-        let storage_write_cb = stubs.intern(&uc, "__reqsign_storage_write")?;
+        let storage_set_cb = stubs.intern(&uc, "__reqsign_storage_set")?;
+        let storage_get_cb = stubs.intern(&uc, "__reqsign_storage_get")?;
         let storage_free_cb = stubs.intern(&uc, "__reqsign_storage_free")?;
         let channel_cb = stubs.intern(&uc, "__reqsign_channel_send")?;
+        let cmd_list_cb = stubs.intern(&uc, "__reqsign_cmd_list_notify")?;
 
         // Fake vtable for std::basic_stringstream so `while (std::getline(ss, tok, delim))`
         // can read vbase_offset = *(vptr - 0x18) = 0x10 and check ios_base::_M_streambuf_state at this+0x10+0x20.
@@ -421,14 +437,17 @@ impl LinuxPcSigner {
             tls_keys: HashMap::new(),
             next_tls_key: 1,
             kv_store: HashMap::new(),
-            storage_read_cb,
-            storage_write_cb,
+            packets: Vec::new(),
+            cmd_whitelist: Vec::new(),
+            storage_set_cb,
+            storage_get_cb,
             storage_free_cb,
             channel_cb,
+            cmd_list_cb,
             unimpl_logged: HashSet::new(),
             debug,
             last_fault: None,
-            rand_state: 0x9e37_79b9_7f4a_7c15,
+            rand_state: fastrand::u64(1..=u64::MAX),
         });
 
         let ctx_ptr: *mut c_void = (&mut *ctx as *mut LinuxEmuCtx).cast();
@@ -443,19 +462,25 @@ impl LinuxPcSigner {
         })
     }
 
-    pub fn ensure_init(&mut self, qua: &str, uin: &str, guid: &str) -> Result<()> {
-        let key = (qua.to_string(), uin.to_string(), guid.to_string());
+    pub fn ensure_init(&mut self, qua: &str, uin: &str, guid: &str, q36: &str) -> Result<()> {
+        let key = (
+            qua.to_string(),
+            uin.to_string(),
+            guid.to_string(),
+            q36.to_string(),
+        );
         if self.initialized_for.as_ref() == Some(&key) {
             return Ok(());
         }
         if let Some(reg_storage) = self.targets.reg_storage_va {
-            let r = self.ctx.storage_read_cb;
-            let w = self.ctx.storage_write_cb;
+            let s = self.ctx.storage_set_cb;
+            let g = self.ctx.storage_get_cb;
             let f = self.ctx.storage_free_cb;
-            self.call_sysv(IMAGE_BASE + reg_storage, &[r, w, f])?;
+            self.call_sysv(IMAGE_BASE + reg_storage, &[s, g, f])?;
         }
         if let Some(init_va) = self.targets.fekit_init_va {
-            let s_empty = self.alloc_cstr("")?;
+            let s_turing = self.alloc_cstr("")?;
+            let s_q36 = self.alloc_cstr(q36)?;
             let s_qua = self.alloc_cstr(qua)?;
             let s_uin = self.alloc_cstr(uin)?;
             let s_guid = self.alloc_cstr(guid)?;
@@ -464,45 +489,47 @@ impl LinuxPcSigner {
                 .heap
                 .alloc(40, 8)
                 .context("Out of guest heap for InitArgs")?;
-            self.uc.write_u64(arg_struct, s_empty)?;
-            self.uc.write_u64(arg_struct + 8, s_empty)?;
+            self.uc.write_u64(arg_struct, s_turing)?;
+            self.uc.write_u64(arg_struct + 8, s_q36)?;
             self.uc.write_u64(arg_struct + 16, s_qua)?;
             self.uc.write_u64(arg_struct + 24, s_uin)?;
             self.uc.write_u64(arg_struct + 32, s_guid)?;
             let _ = self.call_sysv(IMAGE_BASE + init_va, &[arg_struct])?;
             self.ctx.heap.free(arg_struct);
-            self.ctx.heap.free(s_empty);
+            self.ctx.heap.free(s_turing);
+            self.ctx.heap.free(s_q36);
             self.ctx.heap.free(s_qua);
             self.ctx.heap.free(s_uin);
             self.ctx.heap.free(s_guid);
         }
-        if let Some(reg_chan) = self.targets.reg_channel_va {
+        if let Some(update_cmd) = self.targets.update_cmd_list_va {
+            let cb = self.ctx.cmd_list_cb;
+            let _ = self.call_sysv(IMAGE_BASE + update_cmd, &[cb]);
+        }
+        if let Some(set_chan) = self.targets.set_channel_proxy_va {
             let cb = self.ctx.channel_cb;
-            self.call_sysv(IMAGE_BASE + reg_chan, &[cb])?;
+            let _ = self.call_sysv(IMAGE_BASE + set_chan, &[cb]);
+        }
+        if let Some(is_login) = self.targets.is_login_va {
+            let s_uin = self.alloc_cstr(uin)?;
+            let _ = self.call_sysv(IMAGE_BASE + is_login, &[1, s_uin]);
+            self.ctx.heap.free(s_uin);
         }
         self.initialized_for = Some(key);
         Ok(())
     }
 
-    pub fn sign(
-        &mut self,
-        cmd: &str,
-        body: &[u8],
-        seq: i32,
-        qua: &str,
-        uin: &str,
-        guid: &str,
-    ) -> Result<PcSignOutput> {
-        self.ensure_init(qua, uin, guid)?;
+    pub fn sign(&mut self, req: &super::PcSignRequest<'_>) -> Result<PcSignOutput> {
+        self.ensure_init(req.qua, req.uin, req.guid, req.q36)?;
 
-        let cmd_ptr = self.alloc_cstr(cmd)?;
+        let cmd_ptr = self.alloc_cstr(req.cmd)?;
         let src_ptr = self
             .ctx
             .heap
-            .alloc(body.len().max(16), 16)
+            .alloc(req.body.len().max(16), 16)
             .context("Out of guest heap for sign src")?;
-        if !body.is_empty() {
-            self.uc.mem_write(src_ptr, body)?;
+        if !req.body.is_empty() {
+            self.uc.mem_write(src_ptr, req.body)?;
         }
         let out_ptr = self
             .ctx
@@ -519,8 +546,8 @@ impl LinuxPcSigner {
             &[
                 cmd_ptr,
                 src_ptr,
-                body.len() as u64,
-                seq as u32 as u64,
+                req.body.len() as u64,
+                req.seq as u32 as u64,
                 out_ptr,
             ],
         )?;
@@ -542,6 +569,57 @@ impl LinuxPcSigner {
             sec_extra: raw[0x100..0x100 + extra_len.min(0xff)].to_vec(),
             sec_sign: raw[0x200..0x200 + sign_len.min(0xff)].to_vec(),
         })
+    }
+
+    pub fn drain_packets(&mut self) -> Vec<SsoPacket> {
+        std::mem::take(&mut self.ctx.packets)
+    }
+
+    pub fn submit(&mut self, cmd: &str, data: &[u8], callback_id: i64) -> Result<()> {
+        let Some(on_recv) = self.targets.on_receive_va else {
+            bail!("Linux wrapper.node does not expose libsecO3OnReceive");
+        };
+        let cmd_ptr = self.alloc_cstr(cmd)?;
+        let data_ptr = if data.is_empty() {
+            0
+        } else {
+            let p = self
+                .ctx
+                .heap
+                .alloc(data.len(), 16)
+                .context("Out of guest heap for onReceive data")?;
+            self.uc.mem_write(p, data)?;
+            p
+        };
+        let res = self.call_sysv(
+            IMAGE_BASE + on_recv,
+            &[cmd_ptr, data_ptr, data.len() as u64, 1, callback_id as u64],
+        );
+        self.ctx.heap.free(cmd_ptr);
+        if data_ptr != 0 {
+            self.ctx.heap.free(data_ptr);
+        }
+        res?;
+        Ok(())
+    }
+
+    pub fn cmd_whitelist(&mut self) -> Vec<String> {
+        if !self.ctx.cmd_whitelist.is_empty() {
+            return self.ctx.cmd_whitelist.clone();
+        }
+        if let Some(get_cmd) = self.targets.get_cmd_list_va
+            && let Some(buf) = self.ctx.heap.alloc(0xfa8, 16)
+        {
+            let _ = self.uc.mem_write(buf, &[0u8; 0xfa8]);
+            if self.call_sysv(IMAGE_BASE + get_cmd, &[buf]).is_ok() {
+                let list = read_o3_cmd_list_x86(&self.uc, buf);
+                if !list.is_empty() {
+                    self.ctx.cmd_whitelist = list;
+                }
+            }
+            self.ctx.heap.free(buf);
+        }
+        self.ctx.cmd_whitelist.clone()
     }
 
     fn alloc_cstr(&mut self, s: &str) -> Result<u64> {
@@ -568,7 +646,7 @@ impl LinuxPcSigner {
         self.uc.reg_write(reg::RSP, sp)?;
         self.uc.reg_write(reg::RBP, 0)?;
 
-        let res = self.uc.emu_start(target, RET_ADDR, 10_000_000, 0);
+        let res = self.uc.emu_start(target, RET_ADDR, 30_000_000, 0);
         if let Err(e) = res {
             let fault = self.ctx.last_fault.take().unwrap_or_default();
             bail!(
@@ -660,7 +738,7 @@ fn discover_linux_targets(img: &[u8], loads: &[Elf64Load]) -> Result<LinuxSignTa
             }
         }
     }
-    let (reg_storage_va, fekit_init_va, reg_channel_va) = if fekit_calls.len() >= 3 {
+    let (reg_storage_va, fekit_init_va, update_cmd_list_va) = if fekit_calls.len() >= 3 {
         let n = fekit_calls.len();
         (
             Some(fekit_calls[n - 3]),
@@ -671,12 +749,116 @@ fn discover_linux_targets(img: &[u8], loads: &[Elf64Load]) -> Result<LinuxSignTa
         (None, None, None)
     };
 
+    // 5. Discover additional libsecO3 endpoints in the same msf_security_sign_callback.cc region.
+    let region_start = sign_call_site.saturating_sub(0x2000).max(t_start as u64) as usize;
+    let region_end = (sign_call_site + 0x1000).min(t_end as u64) as usize;
+
+    // 5a. _libsecO3GetSecurityCmdList: `mov $0xfa8, %edx` (ba a8 0f 00 00) followed by `call rel32` into FEKit.
+    let mut get_cmd_list_va = None;
+    let fa8_pat = [0xbau8, 0xa8, 0x0f, 0x00, 0x00];
+    for rel in img[region_start..region_end]
+        .windows(fa8_pat.len())
+        .enumerate()
+        .filter_map(|(i, w)| (w == fa8_pat).then_some(region_start + i))
+    {
+        for pos in rel + 5..(rel + 40).min(region_end.saturating_sub(5)) {
+            if img[pos] == 0xe8 {
+                let d = le_i32(img, pos + 1)?;
+                let tgt = (pos as u64).wrapping_add(5).wrapping_add(d as i64 as u64);
+                if tgt.abs_diff(sign_va) < 0x40000 && tgt != sign_va {
+                    get_cmd_list_va = Some(tgt);
+                    break;
+                }
+            }
+        }
+        if get_cmd_list_va.is_some() {
+            break;
+        }
+    }
+
+    // 5b. _libsecO3SetChannelProxy & _libsecO3IsLogin:
+    // Find `leaq fn(%rip), %rdi` (48 8d 3d rel32) + `call/jmp rel32` into FEKit (excluding update_cmd_list_va)
+    // where `call` is followed shortly by `mov $1, %edi; call is_login` (bf 01 00 00 00 e8 rel32).
+    let mut set_channel_proxy_va = None;
+    let mut is_login_va = None;
+    for pos in region_start..region_end.saturating_sub(16) {
+        if img[pos] == 0x48 && img[pos + 1] == 0x8d && img[pos + 2] == 0x3d {
+            for k in 7..=16usize {
+                let cpos = pos + k;
+                if cpos + 5 <= region_end && matches!(img[cpos], 0xe8 | 0xe9) {
+                    let d = le_i32(img, cpos + 1)?;
+                    let tgt = (cpos as u64).wrapping_add(5).wrapping_add(d as i64 as u64);
+                    if tgt.abs_diff(sign_va) < 0x40000
+                        && tgt != sign_va
+                        && Some(tgt) != update_cmd_list_va
+                        && Some(tgt) != reg_storage_va
+                        && Some(tgt) != fekit_init_va
+                    {
+                        set_channel_proxy_va = Some(tgt);
+                        // Check for `mov $1, %edi; call is_login` shortly after this call site
+                        for j in cpos + 5..(cpos + 0x60).min(region_end.saturating_sub(10)) {
+                            if img[j..j + 6] == [0xbf, 0x01, 0x00, 0x00, 0x00, 0xe8] {
+                                let ld = le_i32(img, j + 6)?;
+                                let ltgt =
+                                    (j as u64 + 5).wrapping_add(5).wrapping_add(ld as i64 as u64);
+                                if ltgt.abs_diff(sign_va) < 0x40000 && ltgt != sign_va {
+                                    is_login_va = Some(ltgt);
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if set_channel_proxy_va.is_some() && is_login_va.is_some() {
+                break;
+            }
+        }
+    }
+
+    // 5c. _libsecO3OnReceive: `mov $1, %ecx` (b9 01 00 00 00) followed by `call/jmp rel32` into FEKit.
+    let mut on_receive_va = None;
+    let on_recv_pat = [0xb9u8, 0x01, 0x00, 0x00, 0x00];
+    for pos in (sign_call_site as usize)..region_end.saturating_sub(10) {
+        if img[pos..pos + 5] == on_recv_pat && matches!(img[pos + 5], 0xe8 | 0xe9) {
+            let d = le_i32(img, pos + 6)?;
+            let tgt = (pos as u64 + 5).wrapping_add(5).wrapping_add(d as i64 as u64);
+            if tgt.abs_diff(sign_va) < 0x40000 && tgt != sign_va {
+                on_receive_va = Some(tgt);
+                break;
+            }
+        }
+    }
+
     Ok(LinuxSignTargets {
         sign_va,
         reg_storage_va,
         fekit_init_va,
-        reg_channel_va,
+        update_cmd_list_va,
+        set_channel_proxy_va,
+        is_login_va,
+        get_cmd_list_va,
+        on_receive_va,
     })
+}
+
+fn read_o3_cmd_list_x86(uc: &UcX86, ptr: u64) -> Vec<String> {
+    if ptr == 0 {
+        return Vec::new();
+    }
+    let count = uc.read_u16(ptr).unwrap_or(0) as usize;
+    let mut out = Vec::with_capacity(count.min(500));
+    for i in 0..count.min(500) {
+        let s_ptr = uc.read_u64(ptr + 8 + (i as u64) * 8).unwrap_or(0);
+        if s_ptr != 0
+            && let Ok(s) = uc.read_cstr(s_ptr, 256)
+            && !s.is_empty()
+        {
+            out.push(s);
+        }
+    }
+    out
 }
 
 extern "C" fn linux_mem_invalid_hook(
@@ -745,55 +927,106 @@ fn dispatch_linux_stub(
     let base = name.split('@').next().unwrap_or(name);
 
     match base {
-        // --- Our FEKit bridge callbacks ---
-        "__reqsign_storage_read" => {
-            // int read(const char* key, char** out_buf, size_t* out_len) or (key, out_val)
+        // --- Our FEKit bridge callbacks (libsecO3 official ABI) ---
+        "__reqsign_storage_set" => {
+            // void SecurityPersistentSetValue(const char* key, const char* value)
+            if a[0] != 0 && a[1] != 0 {
+                let key = uc.read_cstr(a[0], 512).unwrap_or_default();
+                let val = uc.read_cstr(a[1], 1024 * 1024).unwrap_or_default();
+                if ctx.debug {
+                    log::debug!(target: "pc::linux", "storage_set({key:?}, {}B)", val.len());
+                }
+                if !key.is_empty() {
+                    ctx.kv_store.insert(key, val.into_bytes());
+                }
+            }
+            0
+        }
+        "__reqsign_storage_get" => {
+            // char* SecurityPersistentGetValue(const char* key) -> heap C-string or NULL
+            if a[0] == 0 {
+                return 0;
+            }
             let key = uc.read_cstr(a[0], 512).unwrap_or_default();
+            let hit = ctx.kv_store.get(&key).cloned();
             if ctx.debug {
-                log::debug!(target: "pc::linux", "storage_read({key:?}) a1={:#x} a2={:#x}",
-                    a[1], a[2]
+                log::debug!(
+                    target: "pc::linux",
+                    "storage_get({key:?}) -> {}B",
+                    hit.as_ref().map_or(0, Vec::len)
                 );
             }
-            if let Some(val) = ctx.kv_store.get(&key).cloned()
+            if let Some(val) = hit
                 && let Some(buf) = ctx.heap.alloc(val.len() + 1, 8)
             {
                 let _ = uc.mem_write(buf, &val);
                 let _ = uc.mem_write(buf + val.len() as u64, &[0]);
-                if a[1] != 0 {
-                    let _ = uc.write_u64(a[1], buf);
-                }
-                if a[2] != 0 {
-                    let _ = uc.write_u64(a[2], val.len() as u64);
-                }
-                return 0;
+                return buf;
             }
-            1
-        }
-        "__reqsign_storage_write" => {
-            let key = uc.read_cstr(a[0], 512).unwrap_or_default();
-            let val = if a[1] != 0 && a[2] > 0 && a[2] < 1024 * 1024 {
-                uc.mem_read_vec(a[1], a[2] as usize).unwrap_or_default()
-            } else if a[1] != 0 {
-                uc.read_cstr(a[1], 4096).unwrap_or_default().into_bytes()
-            } else {
-                Vec::new()
-            };
-            if ctx.debug {
-                log::debug!(target: "pc::linux", "storage_write({key:?}, {}B)", val.len());
-            }
-            ctx.kv_store.insert(key, val);
             0
         }
         "__reqsign_storage_free" => {
+            // void SecurityPersistentFreeValue(char* ptr)
             if a[0] != 0 {
                 ctx.heap.free(a[0]);
             }
             0
         }
         "__reqsign_channel_send" => {
+            // void SecurityChannelProxy(const char* cmd, const uint8_t* data, uint32_t len, uint64_t callback_id)
             let cmd = uc.read_cstr(a[0], 256).unwrap_or_default();
+            let len = (a[2] as u32 as usize).min(1024 * 1024);
+            let data = if a[1] != 0 && len > 0 {
+                uc.mem_read_vec(a[1], len).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let callback_id = a[3] as i64;
             if ctx.debug {
-                log::debug!(target: "pc::linux", "channel_send({cmd:?}, len={})", a[2]);
+                log::debug!(
+                    target: "pc::linux",
+                    "channel_send(cmd={cmd:?}, len={}, cb={callback_id})",
+                    data.len()
+                );
+            }
+            if !cmd.is_empty() {
+                ctx.packets.push(SsoPacket {
+                    cmd,
+                    body: hex::encode_lower(&data),
+                    callback_id,
+                });
+            }
+            0
+        }
+        "__reqsign_cmd_list_notify" => {
+            // void O3CmdListNotify(const O3CmdList* list)
+            let list = read_o3_cmd_list_x86(uc, a[0]);
+            if ctx.debug {
+                log::debug!(target: "pc::linux", "cmd_list_notify(count={})", list.len());
+            }
+            if !list.is_empty() {
+                ctx.cmd_whitelist = list;
+            }
+            0
+        }
+
+        // --- C++ std::random_device & hostname ---
+        "_ZNSt13random_device7_M_initERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+        | "_ZNSt13random_device7_M_finiEv" => 0,
+        "_ZNSt13random_device9_M_getvalEv" => {
+            ctx.rand_state = ctx
+                .rand_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (ctx.rand_state >> 32) & 0xffff_ffff
+        }
+        "gethostname" => {
+            let max_len = a[1] as usize;
+            if a[0] != 0 && max_len > 0 {
+                let host = b"ubuntu-desktop";
+                let n = host.len().min(max_len - 1);
+                let _ = uc.mem_write(a[0], &host[..n]);
+                let _ = uc.mem_write(a[0] + n as u64, &[0]);
             }
             0
         }
@@ -1033,9 +1266,7 @@ fn dispatch_linux_stub(
         "madvise" => 0,
         "setmntent" => 0,
         "statfs" | "statfs64" => (-1i64) as u64,
-        "vsnprintf"
-        | "__vsnprintf_chk"
-        | "pthread_create"
+        "pthread_create"
         | "pthread_detach"
         | "pthread_join"
         | "_ZNSt13__future_base12_Result_baseC2Ev"
@@ -1256,10 +1487,52 @@ fn dispatch_linux_stub(
             84 => 4,    // _SC_NPROCESSORS_ONLN
             _ => 0,
         },
-        "fopen" | "fopen64" | "opendir" => 0,
+        "fopen" | "fopen64" | "opendir" | "popen" => 0,
         "open" | "open64" | "stat" | "lstat" | "access" | "__xstat" | "__lxstat" => (-1i64) as u64,
-        "close" | "fclose" => 0,
-        "snprintf" | "__snprintf_chk" | "sprintf" | "printf" | "fprintf" => 0,
+        "close" | "fclose" | "pclose" => 0,
+        "snprintf" | "__snprintf_chk" | "sprintf" | "__sprintf_chk" => {
+            let (buf, max_size, fmt_addr, first_reg_idx) = match base {
+                "__snprintf_chk" => (a[0], a[1] as usize, a[4], 5usize),
+                "snprintf" => (a[0], a[1] as usize, a[2], 3usize),
+                "__sprintf_chk" => (a[0], (a[2] as usize).min(65536), a[3], 4usize),
+                _ => (a[0], 65536usize, a[1], 2usize),
+            };
+            let fmt = uc.read_cstr(fmt_addr, 4096).unwrap_or_default();
+            let rsp = uc.reg_read(reg::RSP).unwrap_or(STACK_TOP);
+            let mut vargs = Vec::with_capacity(16);
+            for &v in &a[first_reg_idx..] {
+                vargs.push(v);
+            }
+            for i in 0..16u64 {
+                vargs.push(uc.read_u64(rsp + 8 + i * 8).unwrap_or(0));
+            }
+            let rendered = format_c_x64(uc, &fmt, &vargs);
+            let bytes = rendered.as_bytes();
+            if buf != 0 && max_size > 0 {
+                let copy_len = bytes.len().min(max_size - 1);
+                let _ = uc.mem_write(buf, &bytes[..copy_len]);
+                let _ = uc.mem_write(buf + copy_len as u64, &[0]);
+            }
+            bytes.len() as u64
+        }
+        "vsnprintf" | "__vsnprintf_chk" => {
+            let (buf, max_size, fmt_addr, va_ptr) = if base == "__vsnprintf_chk" {
+                (a[0], a[1] as usize, a[4], a[5])
+            } else {
+                (a[0], a[1] as usize, a[2], a[3])
+            };
+            let fmt = uc.read_cstr(fmt_addr, 4096).unwrap_or_default();
+            let vargs = read_sysv_va_list(uc, va_ptr, 16);
+            let rendered = format_c_x64(uc, &fmt, &vargs);
+            let bytes = rendered.as_bytes();
+            if buf != 0 && max_size > 0 {
+                let copy_len = bytes.len().min(max_size - 1);
+                let _ = uc.mem_write(buf, &bytes[..copy_len]);
+                let _ = uc.mem_write(buf + copy_len as u64, &[0]);
+            }
+            bytes.len() as u64
+        }
+        "printf" | "fprintf" => 0,
         "__stack_chk_fail" => {
             ctx.last_fault = Some("stack_chk_fail triggered".into());
             uc.emu_stop();
@@ -1325,6 +1598,154 @@ fn rb_tree_increment(uc: &UcX86, mut x: u64) -> u64 {
         }
     }
     x
+}
+
+fn read_sysv_va_list(uc: &UcX86, va_ptr: u64, count: usize) -> Vec<u64> {
+    let mut out = Vec::with_capacity(count);
+    if va_ptr == 0 {
+        return out;
+    }
+    let mut gp_offset = uc.read_u32(va_ptr).unwrap_or(48);
+    let mut overflow = uc.read_u64(va_ptr + 8).unwrap_or(0);
+    let reg_save = uc.read_u64(va_ptr + 16).unwrap_or(0);
+    for _ in 0..count {
+        if gp_offset < 48 && reg_save != 0 {
+            out.push(uc.read_u64(reg_save + gp_offset as u64).unwrap_or(0));
+            gp_offset += 8;
+        } else if overflow != 0 {
+            out.push(uc.read_u64(overflow).unwrap_or(0));
+            overflow += 8;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn format_c_x64(uc: &UcX86, fmt: &str, args: &[u64]) -> String {
+    let mut out = String::new();
+    let bytes = fmt.as_bytes();
+    let mut i = 0;
+    let mut arg_idx = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        let mut zero_pad = false;
+        let mut left_align = false;
+        while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+            if bytes[i] == b'0' {
+                zero_pad = true;
+            } else if bytes[i] == b'-' {
+                left_align = true;
+            }
+            i += 1;
+        }
+        let mut width: usize = 0;
+        if i < bytes.len() && bytes[i] == b'*' {
+            width = args.get(arg_idx).copied().unwrap_or(0) as usize;
+            arg_idx += 1;
+            i += 1;
+        } else {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                width = width.saturating_mul(10) + (bytes[i] - b'0') as usize;
+                i += 1;
+            }
+        }
+        let mut precision: Option<usize> = None;
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'*' {
+                precision = Some(args.get(arg_idx).copied().unwrap_or(0) as usize);
+                arg_idx += 1;
+                i += 1;
+            } else {
+                let mut p = 0usize;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    p = p.saturating_mul(10) + (bytes[i] - b'0') as usize;
+                    i += 1;
+                }
+                precision = Some(p);
+            }
+        }
+        let mut is_long = false;
+        while i < bytes.len() && matches!(bytes[i], b'l' | b'h' | b'z' | b'j' | b't') {
+            if matches!(bytes[i], b'l' | b'z' | b'j' | b't') {
+                is_long = true;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let spec = bytes[i];
+        i += 1;
+        let v = args.get(arg_idx).copied().unwrap_or(0);
+        arg_idx += 1;
+        let mut piece = match spec {
+            b'd' | b'i' => {
+                if is_long {
+                    format!("{}", v as i64)
+                } else {
+                    format!("{}", v as i32)
+                }
+            }
+            b'u' => {
+                if is_long {
+                    format!("{v}")
+                } else {
+                    format!("{}", v as u32)
+                }
+            }
+            b'x' => {
+                if is_long {
+                    format!("{v:x}")
+                } else {
+                    format!("{:x}", v as u32)
+                }
+            }
+            b'X' => {
+                if is_long {
+                    format!("{v:X}")
+                } else {
+                    format!("{:X}", v as u32)
+                }
+            }
+            b'p' => format!("{v:#x}"),
+            b'c' => ((v as u8) as char).to_string(),
+            b's' => {
+                let s = uc.read_cstr(v, 4096).unwrap_or_default();
+                if let Some(p) = precision {
+                    s.chars().take(p).collect()
+                } else {
+                    s
+                }
+            }
+            _ => String::new(),
+        };
+        if width > piece.len() {
+            let pad_ch = if zero_pad && !left_align { '0' } else { ' ' };
+            let pad = std::iter::repeat_n(pad_ch, width - piece.len()).collect::<String>();
+            if left_align {
+                piece.push_str(&pad);
+            } else {
+                piece = format!("{pad}{piece}");
+            }
+        }
+        out.push_str(&piece);
+    }
+    out
 }
 
 fn rb_tree_decrement(uc: &UcX86, mut x: u64) -> u64 {

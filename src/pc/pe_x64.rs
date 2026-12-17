@@ -5,11 +5,13 @@ use std::os::raw::c_int;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::crypto::hex;
 use crate::pc::PcSignOutput;
 use crate::pc::x86_emu::{
     GuestHeap, HostMmap, StubTable, UC_PROT_ALL, UC_PROT_READ, UC_PROT_WRITE, UcHandle, UcX86,
     align_up, le_i32, le_u16, le_u32, le_u64, reg, write_return_stub,
 };
+use crate::qsec::jni_impl::SsoPacket;
 
 const HEAP_BASE: u64 = 0x0000_0002_0000_0000;
 const HEAP_SIZE: usize = 32 * 1024 * 1024;
@@ -29,6 +31,11 @@ pub struct WinSignTargets {
     pub sign_rva: u64,
     pub reg_storage_rva: Option<u64>,
     pub fekit_init_rva: Option<u64>,
+    pub update_cmd_list_rva: Option<u64>,
+    pub set_channel_proxy_rva: Option<u64>,
+    pub is_login_rva: Option<u64>,
+    pub get_cmd_list_rva: Option<u64>,
+    pub on_receive_rva: Option<u64>,
 }
 
 struct PeSection {
@@ -51,9 +58,13 @@ struct WinEmuCtx {
     fls_slots: HashMap<u32, u64>,
     next_fls_slot: u32,
     kv_store: HashMap<String, Vec<u8>>,
-    storage_read_cb: u64,
-    storage_write_cb: u64,
+    packets: Vec<SsoPacket>,
+    cmd_whitelist: Vec<String>,
+    storage_set_cb: u64,
+    storage_get_cb: u64,
     storage_free_cb: u64,
+    channel_cb: u64,
+    cmd_list_cb: u64,
     last_error: u32,
     unimpl_logged: HashSet<String>,
     debug: bool,
@@ -66,7 +77,7 @@ pub struct WindowsPcSigner {
     ctx: Box<WinEmuCtx>,
     image_base: u64,
     targets: WinSignTargets,
-    initialized_for: Option<(String, String, String)>,
+    initialized_for: Option<(String, String, String, String)>,
 }
 
 unsafe impl Send for WindowsPcSigner {}
@@ -142,8 +153,17 @@ impl WindowsPcSigner {
 
         let targets = discover_windows_targets(img, &sections)?;
         if debug {
-            log::debug!(target: "pc::windows", "discovered targets: sign_rva={:#x} init_rva={:?} reg_storage_rva={:?}",
-                targets.sign_rva, targets.fekit_init_rva, targets.reg_storage_rva
+            log::debug!(
+                target: "pc::windows",
+                "discovered targets: sign_rva={:#x} init_rva={:?} reg_storage_rva={:?} update_cmd={:?} set_chan={:?} is_login={:?} get_cmd={:?} on_recv={:?}",
+                targets.sign_rva,
+                targets.fekit_init_rva,
+                targets.reg_storage_rva,
+                targets.update_cmd_list_rva,
+                targets.set_channel_proxy_rva,
+                targets.is_login_rva,
+                targets.get_cmd_list_rva,
+                targets.on_receive_rva
             );
         }
 
@@ -184,9 +204,11 @@ impl WindowsPcSigner {
 
         // Resolve IAT directly in host buffer before mapping into Unicorn!
         let mut stubs = StubTable::new(STUB_BASE, STUB_SIZE);
-        let storage_read_cb = stubs.intern(&uc, "__reqsign_storage_read")?;
-        let storage_write_cb = stubs.intern(&uc, "__reqsign_storage_write")?;
+        let storage_set_cb = stubs.intern(&uc, "__reqsign_storage_set")?;
+        let storage_get_cb = stubs.intern(&uc, "__reqsign_storage_get")?;
         let storage_free_cb = stubs.intern(&uc, "__reqsign_storage_free")?;
+        let channel_cb = stubs.intern(&uc, "__reqsign_channel_send")?;
+        let cmd_list_cb = stubs.intern(&uc, "__reqsign_cmd_list_notify")?;
 
         if imp_rva != 0 && imp_rva < img.len() {
             let mut desc = imp_rva;
@@ -234,14 +256,18 @@ impl WindowsPcSigner {
             fls_slots: HashMap::new(),
             next_fls_slot: 1,
             kv_store: HashMap::new(),
-            storage_read_cb,
-            storage_write_cb,
+            packets: Vec::new(),
+            cmd_whitelist: Vec::new(),
+            storage_set_cb,
+            storage_get_cb,
             storage_free_cb,
+            channel_cb,
+            cmd_list_cb,
             last_error: 0,
             unimpl_logged: HashSet::new(),
             debug,
             last_fault: None,
-            rand_state: 0x9e37_79b9_7f4a_7c15,
+            rand_state: fastrand::u64(1..=u64::MAX),
         });
 
         let ctx_ptr: *mut c_void = (&mut *ctx as *mut WinEmuCtx).cast();
@@ -264,19 +290,25 @@ impl WindowsPcSigner {
         Ok(signer)
     }
 
-    pub fn ensure_init(&mut self, qua: &str, uin: &str, guid: &str) -> Result<()> {
-        let key = (qua.to_string(), uin.to_string(), guid.to_string());
+    pub fn ensure_init(&mut self, qua: &str, uin: &str, guid: &str, q36: &str) -> Result<()> {
+        let key = (
+            qua.to_string(),
+            uin.to_string(),
+            guid.to_string(),
+            q36.to_string(),
+        );
         if self.initialized_for.as_ref() == Some(&key) {
             return Ok(());
         }
         if let Some(reg_storage) = self.targets.reg_storage_rva {
-            let r = self.ctx.storage_read_cb;
-            let w = self.ctx.storage_write_cb;
+            let s = self.ctx.storage_set_cb;
+            let g = self.ctx.storage_get_cb;
             let f = self.ctx.storage_free_cb;
-            let _ = self.call_win64(self.image_base + reg_storage, &[r, w, f])?;
+            let _ = self.call_win64(self.image_base + reg_storage, &[s, g, f])?;
         }
         if let Some(init_rva) = self.targets.fekit_init_rva {
-            let s_empty = self.alloc_cstr("")?;
+            let s_turing = self.alloc_cstr("")?;
+            let s_q36 = self.alloc_cstr(q36)?;
             let s_qua = self.alloc_cstr(qua)?;
             let s_uin = self.alloc_cstr(uin)?;
             let s_guid = self.alloc_cstr(guid)?;
@@ -285,41 +317,47 @@ impl WindowsPcSigner {
                 .heap
                 .alloc(40, 8)
                 .context("Out of guest heap for Win InitArgs")?;
-            self.uc.write_u64(arg_struct, s_empty)?;
-            self.uc.write_u64(arg_struct + 8, s_empty)?;
+            self.uc.write_u64(arg_struct, s_turing)?;
+            self.uc.write_u64(arg_struct + 8, s_q36)?;
             self.uc.write_u64(arg_struct + 16, s_qua)?;
             self.uc.write_u64(arg_struct + 24, s_uin)?;
             self.uc.write_u64(arg_struct + 32, s_guid)?;
             let _ = self.call_win64(self.image_base + init_rva, &[arg_struct])?;
             self.ctx.heap.free(arg_struct);
-            self.ctx.heap.free(s_empty);
+            self.ctx.heap.free(s_turing);
+            self.ctx.heap.free(s_q36);
             self.ctx.heap.free(s_qua);
             self.ctx.heap.free(s_uin);
             self.ctx.heap.free(s_guid);
+        }
+        if let Some(update_cmd) = self.targets.update_cmd_list_rva {
+            let cb = self.ctx.cmd_list_cb;
+            let _ = self.call_win64(self.image_base + update_cmd, &[cb]);
+        }
+        if let Some(set_chan) = self.targets.set_channel_proxy_rva {
+            let cb = self.ctx.channel_cb;
+            let _ = self.call_win64(self.image_base + set_chan, &[cb]);
+        }
+        if let Some(is_login) = self.targets.is_login_rva {
+            let s_uin = self.alloc_cstr(uin)?;
+            let _ = self.call_win64(self.image_base + is_login, &[1, s_uin]);
+            self.ctx.heap.free(s_uin);
         }
         self.initialized_for = Some(key);
         Ok(())
     }
 
-    pub fn sign(
-        &mut self,
-        cmd: &str,
-        body: &[u8],
-        seq: i32,
-        qua: &str,
-        uin: &str,
-        guid: &str,
-    ) -> Result<PcSignOutput> {
-        self.ensure_init(qua, uin, guid)?;
+    pub fn sign(&mut self, req: &super::PcSignRequest<'_>) -> Result<PcSignOutput> {
+        self.ensure_init(req.qua, req.uin, req.guid, req.q36)?;
 
-        let cmd_ptr = self.alloc_cstr(cmd)?;
+        let cmd_ptr = self.alloc_cstr(req.cmd)?;
         let src_ptr = self
             .ctx
             .heap
-            .alloc(body.len().max(16), 16)
+            .alloc(req.body.len().max(16), 16)
             .context("Out of guest heap for sign src")?;
-        if !body.is_empty() {
-            self.uc.mem_write(src_ptr, body)?;
+        if !req.body.is_empty() {
+            self.uc.mem_write(src_ptr, req.body)?;
         }
         let out_ptr = self
             .ctx
@@ -333,8 +371,8 @@ impl WindowsPcSigner {
             &[
                 cmd_ptr,
                 src_ptr,
-                body.len() as u64,
-                seq as u32 as u64,
+                req.body.len() as u64,
+                req.seq as u32 as u64,
                 out_ptr,
             ],
         )?;
@@ -362,6 +400,57 @@ impl WindowsPcSigner {
             sec_extra: raw[0x100..0x100 + extra_len.min(0xff)].to_vec(),
             sec_sign: raw[0x200..0x200 + sign_len.min(0xff)].to_vec(),
         })
+    }
+
+    pub fn drain_packets(&mut self) -> Vec<SsoPacket> {
+        std::mem::take(&mut self.ctx.packets)
+    }
+
+    pub fn submit(&mut self, cmd: &str, data: &[u8], callback_id: i64) -> Result<()> {
+        let Some(on_recv) = self.targets.on_receive_rva else {
+            bail!("Windows wrapper.node does not expose libsecO3OnReceive");
+        };
+        let cmd_ptr = self.alloc_cstr(cmd)?;
+        let data_ptr = if data.is_empty() {
+            0
+        } else {
+            let p = self
+                .ctx
+                .heap
+                .alloc(data.len(), 16)
+                .context("Out of guest heap for Win onReceive data")?;
+            self.uc.mem_write(p, data)?;
+            p
+        };
+        let res = self.call_win64(
+            self.image_base + on_recv,
+            &[cmd_ptr, data_ptr, data.len() as u64, 1, callback_id as u64],
+        );
+        self.ctx.heap.free(cmd_ptr);
+        if data_ptr != 0 {
+            self.ctx.heap.free(data_ptr);
+        }
+        res?;
+        Ok(())
+    }
+
+    pub fn cmd_whitelist(&mut self) -> Vec<String> {
+        if !self.ctx.cmd_whitelist.is_empty() {
+            return self.ctx.cmd_whitelist.clone();
+        }
+        if let Some(get_cmd) = self.targets.get_cmd_list_rva
+            && let Some(buf) = self.ctx.heap.alloc(0xfa8, 16)
+        {
+            let _ = self.uc.mem_write(buf, &[0u8; 0xfa8]);
+            if self.call_win64(self.image_base + get_cmd, &[buf]).is_ok() {
+                let list = read_o3_cmd_list_win(&self.uc, buf);
+                if !list.is_empty() {
+                    self.ctx.cmd_whitelist = list;
+                }
+            }
+            self.ctx.heap.free(buf);
+        }
+        self.ctx.cmd_whitelist.clone()
     }
 
     fn alloc_cstr(&mut self, s: &str) -> Result<u64> {
@@ -393,7 +482,7 @@ impl WindowsPcSigner {
         self.uc.reg_write(reg::RSP, sp)?;
         self.uc.reg_write(reg::RBP, 0)?;
 
-        let res = self.uc.emu_start(target, RET_ADDR, 10_000_000, 0);
+        let res = self.uc.emu_start(target, RET_ADDR, 30_000_000, 0);
         if let Err(e) = res {
             let fault = self.ctx.last_fault.take().unwrap_or_default();
             bail!(
@@ -472,22 +561,152 @@ fn discover_windows_targets(img: &[u8], sections: &[PeSection]) -> Result<WinSig
             let d = le_i32(img, pos + 1)?;
             let tgt = (pos as u64).wrapping_add(5).wrapping_add(d as i64 as u64);
             if tgt.abs_diff(sign_rva) < 0x40000 && tgt != sign_rva {
-                fekit_calls.push(tgt);
+                fekit_calls.push((pos as u64, tgt));
             }
         }
     }
-    let (reg_storage_rva, fekit_init_rva) = if fekit_calls.len() >= 2 {
+    let (reg_storage_rva, fekit_init_rva, init_call_pos) = if fekit_calls.len() >= 2 {
         let n = fekit_calls.len();
-        (Some(fekit_calls[n - 2]), Some(fekit_calls[n - 1]))
+        (
+            Some(fekit_calls[n - 2].1),
+            Some(fekit_calls[n - 1].1),
+            Some(fekit_calls[n - 1].0),
+        )
     } else {
-        (None, None)
+        (None, None, None)
     };
+
+    // Immediately after fekit_init call: `call thunk` where thunk is `leaq O3CmdListNotify(%rip), %rcx; jmp update_cmd_list`
+    let mut update_cmd_list_rva = None;
+    if let Some(init_pos) = init_call_pos {
+        let after = (init_pos + 5) as usize;
+        if after + 5 <= img.len() && img[after] == 0xe8 {
+            let d = le_i32(img, after + 1)?;
+            let thunk = (after as u64).wrapping_add(5).wrapping_add(d as i64 as u64);
+            let t = thunk as usize;
+            if t + 12 <= img.len()
+                && img[t] == 0x48
+                && img[t + 1] == 0x8d
+                && img[t + 2] == 0x0d
+                && img[t + 7] == 0xe9
+            {
+                let jd = le_i32(img, t + 8)?;
+                let tgt = (t as u64 + 7).wrapping_add(5).wrapping_add(jd as i64 as u64);
+                if tgt.abs_diff(sign_rva) < 0x40000 && tgt != sign_rva {
+                    update_cmd_list_rva = Some(tgt);
+                }
+            }
+        }
+    }
+
+    // Discover GetSecurityCmdList, SetChannelProxy, IsLogin, and OnReceive in msf_security_sign_callback region
+    let region_start = call_site.saturating_sub(0x3000).max(t_start as u64) as usize;
+    let region_end = (call_site + 0x1000).min(t_end as u64) as usize;
+
+    let mut get_cmd_list_rva = None;
+    let fa8_pat = [0x41u8, 0xb8, 0xa8, 0x0f, 0x00, 0x00];
+    for rel in img[region_start..(call_site as usize)]
+        .windows(fa8_pat.len())
+        .enumerate()
+        .filter_map(|(i, w)| (w == fa8_pat).then_some(region_start + i))
+    {
+        for pos in (rel + 6)..(rel + 40).min(call_site as usize).saturating_sub(5) {
+            if img[pos] == 0xe8 {
+                let d = le_i32(img, pos + 1)?;
+                let tgt = (pos as u64).wrapping_add(5).wrapping_add(d as i64 as u64);
+                if tgt.abs_diff(sign_rva) < 0x40000 && tgt != sign_rva {
+                    get_cmd_list_rva = Some(tgt);
+                    break;
+                }
+            }
+        }
+        if get_cmd_list_rva.is_some() {
+            break;
+        }
+    }
+
+    let mut set_channel_proxy_rva = None;
+    let mut is_login_rva = None;
+    for pos in region_start..(call_site as usize).saturating_sub(12) {
+        if img[pos] == 0x48 && img[pos + 1] == 0x8d && img[pos + 2] == 0x0d && img[pos + 7] == 0xe8
+        {
+            let d = le_i32(img, pos + 8)?;
+            let tgt = (pos as u64 + 7)
+                .wrapping_add(5)
+                .wrapping_add(d as i64 as u64);
+            if tgt.abs_diff(sign_rva) < 0x40000
+                && tgt != sign_rva
+                && Some(tgt) != reg_storage_rva
+                && Some(tgt) != fekit_init_rva
+                && Some(tgt) != update_cmd_list_rva
+            {
+                // Check for `movb $1, %cl; movq %rax, %rdx; call is_login` shortly after
+                for j in (pos + 12)..(pos + 0x40).min(region_end.saturating_sub(10)) {
+                    if img[j] == 0xb1
+                        && img[j + 1] == 0x01
+                        && img[j + 2] == 0x48
+                        && img[j + 3] == 0x89
+                        && img[j + 4] == 0xc2
+                        && img[j + 5] == 0xe8
+                    {
+                        let ld = le_i32(img, j + 6)?;
+                        let ltgt =
+                            (j as u64 + 5).wrapping_add(5).wrapping_add(ld as i64 as u64);
+                        if ltgt.abs_diff(sign_rva) < 0x40000 && ltgt != sign_rva {
+                            set_channel_proxy_rva = Some(tgt);
+                            is_login_rva = Some(ltgt);
+                            break;
+                        }
+                    }
+                }
+                if set_channel_proxy_rva.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut on_receive_rva = None;
+    for pos in (call_site as usize)..region_end.saturating_sub(8) {
+        if img[pos] == 0x41 && img[pos + 1] == 0xb1 && img[pos + 2] == 0x01 && img[pos + 3] == 0xe8
+        {
+            let d = le_i32(img, pos + 4)?;
+            let tgt = (pos as u64 + 3).wrapping_add(5).wrapping_add(d as i64 as u64);
+            if tgt.abs_diff(sign_rva) < 0x40000 && tgt != sign_rva {
+                on_receive_rva = Some(tgt);
+                break;
+            }
+        }
+    }
 
     Ok(WinSignTargets {
         sign_rva,
         reg_storage_rva,
         fekit_init_rva,
+        update_cmd_list_rva,
+        set_channel_proxy_rva,
+        is_login_rva,
+        get_cmd_list_rva,
+        on_receive_rva,
     })
+}
+
+fn read_o3_cmd_list_win(uc: &UcX86, ptr: u64) -> Vec<String> {
+    if ptr == 0 {
+        return Vec::new();
+    }
+    let count = uc.read_u16(ptr).unwrap_or(0) as usize;
+    let mut out = Vec::with_capacity(count.min(500));
+    for i in 0..count.min(500) {
+        let s_ptr = uc.read_u64(ptr + 8 + (i as u64) * 8).unwrap_or(0);
+        if s_ptr != 0
+            && let Ok(s) = uc.read_cstr(s_ptr, 256)
+            && !s.is_empty()
+        {
+            out.push(s);
+        }
+    }
+    out
 }
 
 extern "C" fn win_mem_invalid_hook(
@@ -556,36 +775,82 @@ extern "C" fn win_intr_hook(_uc: UcHandle, intno: u32, user_data: *mut c_void) {
 
 fn dispatch_win_stub(ctx: &mut WinEmuCtx, uc: &UcX86, name: &str, a: [u64; 6]) -> u64 {
     match name {
-        "__reqsign_storage_read" => {
+        "__reqsign_storage_set" => {
+            // void SecurityPersistentSetValue(const char* key, const char* value)
+            if a[0] != 0 && a[1] != 0 {
+                let key = uc.read_cstr(a[0], 512).unwrap_or_default();
+                let val = uc.read_cstr(a[1], 1024 * 1024).unwrap_or_default();
+                if ctx.debug {
+                    log::debug!(target: "pc::windows", "storage_set({key:?}, {}B)", val.len());
+                }
+                if !key.is_empty() {
+                    ctx.kv_store.insert(key, val.into_bytes());
+                }
+            }
+            0
+        }
+        "__reqsign_storage_get" => {
+            // char* SecurityPersistentGetValue(const char* key) -> heap C-string or NULL
+            if a[0] == 0 {
+                return 0;
+            }
             let key = uc.read_cstr(a[0], 512).unwrap_or_default();
-            if let Some(val) = ctx.kv_store.get(&key).cloned()
+            let hit = ctx.kv_store.get(&key).cloned();
+            if ctx.debug {
+                log::debug!(
+                    target: "pc::windows",
+                    "storage_get({key:?}) -> {}B",
+                    hit.as_ref().map_or(0, Vec::len)
+                );
+            }
+            if let Some(val) = hit
                 && let Some(buf) = ctx.heap.alloc(val.len() + 1, 8)
             {
                 let _ = uc.mem_write(buf, &val);
                 let _ = uc.mem_write(buf + val.len() as u64, &[0]);
-                if a[1] != 0 {
-                    let _ = uc.write_u64(a[1], buf);
-                }
-                if a[2] != 0 {
-                    let _ = uc.write_u64(a[2], val.len() as u64);
-                }
-                return 0;
+                return buf;
             }
-            1
-        }
-        "__reqsign_storage_write" => {
-            let key = uc.read_cstr(a[0], 512).unwrap_or_default();
-            let val = if a[1] != 0 && a[2] > 0 && a[2] < 1024 * 1024 {
-                uc.mem_read_vec(a[1], a[2] as usize).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            ctx.kv_store.insert(key, val);
             0
         }
         "__reqsign_storage_free" => {
             if a[0] != 0 {
                 ctx.heap.free(a[0]);
+            }
+            0
+        }
+        "__reqsign_channel_send" => {
+            // void SecurityChannelProxy(const char* cmd, const uint8_t* data, uint32_t len, uint64_t callback_id)
+            let cmd = uc.read_cstr(a[0], 256).unwrap_or_default();
+            let len = (a[2] as u32 as usize).min(1024 * 1024);
+            let data = if a[1] != 0 && len > 0 {
+                uc.mem_read_vec(a[1], len).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let callback_id = a[3] as i64;
+            if ctx.debug {
+                log::debug!(
+                    target: "pc::windows",
+                    "channel_send(cmd={cmd:?}, len={}, cb={callback_id})",
+                    data.len()
+                );
+            }
+            if !cmd.is_empty() {
+                ctx.packets.push(SsoPacket {
+                    cmd,
+                    body: hex::encode_lower(&data),
+                    callback_id,
+                });
+            }
+            0
+        }
+        "__reqsign_cmd_list_notify" => {
+            let list = read_o3_cmd_list_win(uc, a[0]);
+            if ctx.debug {
+                log::debug!(target: "pc::windows", "cmd_list_notify(count={})", list.len());
+            }
+            if !list.is_empty() {
+                ctx.cmd_whitelist = list;
             }
             0
         }

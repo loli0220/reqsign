@@ -785,14 +785,15 @@ fn run_pc_smoke_test(instances: &[InstanceConfig], debug: bool) -> Result<()> {
         );
 
         let t1 = Instant::now();
-        let cold = signer.sign(
-            "wtlogin.login",
-            &payload,
-            2333,
-            &qua,
-            "114514",
-            "0123456789abcdef0123456789abcdef",
-        )?;
+        let cold = signer.sign(&pc::PcSignRequest {
+            cmd: "wtlogin.login",
+            body: &payload,
+            seq: 2333,
+            qua: &qua,
+            uin: "114514",
+            guid: "0123456789abcdef0123456789abcdef",
+            q36: "0123456789abcdef0123456789abcdef0123",
+        })?;
         println!(
             "[pc-smoke] cold sign: {:?} | sign={}B extra={}B token={}B | sign={}...",
             t1.elapsed(),
@@ -803,14 +804,15 @@ fn run_pc_smoke_test(instances: &[InstanceConfig], debug: bool) -> Result<()> {
         );
 
         let t2 = Instant::now();
-        let warm = signer.sign(
-            "MessageSvc.PbSendMsg",
-            &payload,
-            2334,
-            &qua,
-            "114514",
-            "0123456789abcdef0123456789abcdef",
-        )?;
+        let warm = signer.sign(&pc::PcSignRequest {
+            cmd: "MessageSvc.PbSendMsg",
+            body: &payload,
+            seq: 2334,
+            qua: &qua,
+            uin: "114514",
+            guid: "0123456789abcdef0123456789abcdef",
+            q36: "0123456789abcdef0123456789abcdef0123",
+        })?;
         println!(
             "[pc-smoke] warm sign: {:?} | sign={}B extra={}B token={}B | sign={}...",
             t2.elapsed(),

@@ -158,6 +158,24 @@ impl BackendCapabilities {
         }
     }
 
+    pub const fn pc_desktop() -> Self {
+        Self {
+            sign: true,
+            register: false,
+            submit: true,
+            request_token: false,
+            cmd_whitelist: true,
+            energy: false,
+            tlv553: false,
+            est: false,
+            lite_sign: false,
+            attach: false,
+            get_byte: false,
+            friend_group_sign: false,
+        }
+    }
+
+    #[cfg(test)]
     pub const fn pc_only() -> Self {
         Self {
             sign: true,

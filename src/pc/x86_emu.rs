@@ -238,6 +238,12 @@ impl UcX86 {
         Ok(u32::from_le_bytes(b))
     }
 
+    pub fn read_u16(&self, addr: u64) -> Result<u16> {
+        let mut b = [0u8; 2];
+        self.mem_read(addr, &mut b)?;
+        Ok(u16::from_le_bytes(b))
+    }
+
     pub fn read_u8(&self, addr: u64) -> Result<u8> {
         let mut b = [0u8; 1];
         self.mem_read(addr, &mut b)?;
