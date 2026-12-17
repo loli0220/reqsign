@@ -134,6 +134,8 @@ Protect all signing endpoints using constant-time key verification (keys must be
 - `--ios-device both|iphone|ipad`: choose which iOS device families to load for CLI `--ipa` (default: `both`).
 - `--pc-installer PATH` loads a PC `.deb`, `.exe`, or `.dmg`. Repeat it to load multiple instances. `--pc-qua QUA` checks the detected QUA when specifying a single installer.
 
+PC installers are extracted directly to obtain `package.json` and `wrapper.node`. Debian and solid 7z archives decode both requested files in one pass. Subsequent starts reuse the extracted files from a cache keyed by the SHA-256 of the installer. The cache lives in `reqsign/pc-installers-v1` under `XDG_CACHE_HOME` (default `~/.cache` on Linux, `~/Library/Caches` on macOS, or `LOCALAPPDATA` on Windows). Cache entries are checked when read, and damaged entries are rebuilt automatically.
+
 ## HTTP API Reference
 
 Idle HTTP keep-alive connections release their request worker. Desktop and iOS runtimes are scoped to an instance and UIN. Each account executes requests serially, while different accounts can execute concurrently. Windows, macOS, and iOS can queue one additional request per account. The `count` setting (default 4) bounds retained account runtimes per desktop or iOS instance. Use `/instances/<name>/destroy` to release a finished account. Requests beyond capacity return HTTP 503 on Lagrange V2 or JSON `code = 1` on QSign. Android and Watch sessions each retain a dedicated VM or native worker.

@@ -1,14 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{BufReader, Read};
 use std::path::Path;
 
-pub(super) fn copy_member(
-    path: &Path,
-    name: &str,
-    limit: u64,
-    output: &mut impl Write,
-) -> Result<()> {
+use super::Member;
+
+pub(super) fn copy_members(path: &Path, members: &mut [Member<'_>]) -> Result<()> {
     let mut archive = ar::Archive::new(BufReader::new(File::open(path)?));
     while let Some(member) = archive.next_entry() {
         let member = member?;
@@ -37,7 +34,6 @@ pub(super) fn copy_member(
         };
 
         let mut tar = tar::Archive::new(reader);
-        let mut found = false;
         for entry in tar.entries()? {
             let mut entry = entry?;
             let entry_name = entry.path_bytes();
@@ -48,23 +44,28 @@ pub(super) fn copy_member(
             let Some(qq_dir) = rest.get(..2) else {
                 continue;
             };
-            if !qq_dir.eq_ignore_ascii_case(b"QQ")
-                || rest[2..].strip_prefix(b"/resources/app/") != Some(name.as_bytes())
-            {
+            if !qq_dir.eq_ignore_ascii_case(b"QQ") {
                 continue;
             }
-            ensure!(!found, "More than one QQ {name} in the Debian data archive");
+            let Some(name) = rest[2..].strip_prefix(b"/resources/app/") else {
+                continue;
+            };
+            let Some(member) = members
+                .iter_mut()
+                .find(|member| member.name.as_bytes() == name)
+            else {
+                continue;
+            };
             ensure!(
                 entry.header().entry_type().is_file(),
-                "QQ {name} is not a regular file"
+                "QQ {} is not a regular file",
+                member.name
             );
             let size = entry.size();
-            super::check_size(size, limit)?;
-            let copied = io::copy(&mut entry, output).with_context(|| format!("Read QQ {name}"))?;
-            ensure!(copied == size, "Incomplete QQ {name}");
-            found = true;
+            member
+                .copy_from(&mut entry, size)
+                .with_context(|| format!("Read QQ {}", member.name))?;
         }
-        ensure!(found, "QQ {name} was not found");
         return Ok(());
     }
     bail!("Debian data archive was not found")

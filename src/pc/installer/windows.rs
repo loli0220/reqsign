@@ -1,3 +1,4 @@
+use super::Member;
 use super::region::Region;
 use anyhow::{Context, Result, bail, ensure};
 use object::endian::LittleEndian;
@@ -5,7 +6,7 @@ use object::read::pe::{PeFile32, PeFile64, ResourceDirectory};
 use object::read::{FileKind, ReadCache};
 use sevenz_rust2::{Archive, ArchiveReader, BlockDecoder, Password};
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const MAX_RESOURCE_TABLE: u32 = 1024 * 1024;
@@ -53,48 +54,54 @@ impl WindowsPackage {
         })
     }
 
-    pub(super) fn copy_member(
-        &mut self,
-        name: &str,
-        limit: u64,
-        output: &mut impl Write,
-    ) -> Result<()> {
-        let path = format!("{}/{name}", self.app_dir);
-        let mut files = self
-            .archive
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.name() == path);
-        let (index, file) = files
-            .next()
-            .with_context(|| format!("QQ {name} was not found"))?;
-        ensure!(
-            files.next().is_none(),
-            "Installer contains more than one QQ {name}"
-        );
-        ensure!(!file.is_directory(), "QQ {name} is not a regular file");
-        super::check_size(file.size(), limit)?;
-        let block = self.archive.stream_map.file_block_index[index]
-            .context("QQ file has no 7z data block")?;
+    pub(super) fn copy_members(&mut self, members: &mut [Member<'_>]) -> Result<()> {
+        let mut targets = Vec::with_capacity(members.len());
+        for (member_index, member) in members.iter().enumerate() {
+            let name = member.name;
+            let path = format!("{}/{name}", self.app_dir);
+            let mut files = self
+                .archive
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.name() == path);
+            let (index, file) = files
+                .next()
+                .with_context(|| format!("QQ {name} was not found"))?;
+            ensure!(
+                files.next().is_none(),
+                "Installer contains more than one QQ {name}"
+            );
+            ensure!(!file.is_directory(), "QQ {name} is not a regular file");
+            super::check_size(file.size(), member.limit)?;
+            let block = self.archive.stream_map.file_block_index[index]
+                .context("QQ file has no 7z data block")?;
+            targets.push((block, index, member_index));
+        }
+        targets.sort_by_key(|target| target.0);
+
         let password = Password::empty();
-        let decoder = BlockDecoder::new_with_memory_limit(
-            1,
-            MAX_DECODER_MEMORY_KIB,
-            block,
-            &self.archive,
-            &password,
-            &mut self.source,
-        );
-        let mut copied = None;
-        decoder.for_each_entries(&mut |entry, reader| {
-            if entry.name() == path {
-                copied = Some(io::copy(&mut reader.take(limit + 1), output)?);
-                return Ok(false);
-            }
-            Ok(true)
-        })?;
-        ensure!(copied == Some(file.size()), "Incomplete QQ {name}");
+        for group in targets.chunk_by(|a, b| a.0 == b.0) {
+            let decoder = BlockDecoder::new_with_memory_limit(
+                1,
+                MAX_DECODER_MEMORY_KIB,
+                group[0].0,
+                &self.archive,
+                &password,
+                &mut self.source,
+            );
+            // Solid 7z entries share a decode stream. Visit every requested
+            // file in this block before stopping the decoder.
+            decoder.for_each_entries(&mut |entry, reader| {
+                if let Some(&(_, _, member)) = group
+                    .iter()
+                    .find(|&&(_, index, _)| self.archive.files[index].name() == entry.name())
+                {
+                    members[member].copy_from(reader, entry.size())?;
+                }
+                Ok(group.iter().any(|&(_, _, member)| !members[member].copied))
+            })?;
+        }
         Ok(())
     }
 }

@@ -1,9 +1,11 @@
+use super::Member;
 use super::region::Region;
 use anyhow::{Context, Result, ensure};
 use dmg::DmgReader;
 use hfsplus::{EntryKind, HfsVolume};
+use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 const SECTOR_SIZE: u64 = 512;
@@ -12,8 +14,77 @@ const APPLE_HFS_GUID: [u8; 16] = [
     0, 0x53, 0x46, 0x48, 0, 0, 0xAA, 0x11, 0xAA, 0x11, 0, 0x30, 0x65, 0x43, 0xEC, 0xAC,
 ];
 const APP_DIR: &str = "/QQ.app/Contents/Resources/app";
+const READ_AHEAD: usize = 1024 * 1024;
+const CACHED_CHUNKS: usize = 8;
 
-pub(super) type MacPackage = HfsVolume<BufReader<Region<DmgReader<BufReader<File>>>>>;
+type Partition = Region<DmgReader<BufReader<File>>>;
+
+pub(super) type MacPackage = HfsVolume<VolumeReader>;
+
+pub(super) struct VolumeReader {
+    reader: Partition,
+    position: u64,
+    size: u64,
+    chunks: VecDeque<Chunk>,
+}
+
+struct Chunk {
+    start: u64,
+    bytes: Vec<u8>,
+}
+
+impl Read for VolumeReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        if output.is_empty() || self.position == self.size {
+            return Ok(0);
+        }
+        // The DMG reader returns the remainder of the current compressed run.
+        // Preserve recent ranges because HFS catalog traversal revisits them.
+        if let Some(index) = self.chunks.iter().position(|chunk| {
+            self.position >= chunk.start && self.position - chunk.start < chunk.bytes.len() as u64
+        }) {
+            let chunk = self.chunks.remove(index).unwrap();
+            self.chunks.push_front(chunk);
+        } else {
+            let mut bytes = if self.chunks.len() == CACHED_CHUNKS {
+                self.chunks.pop_back().unwrap().bytes
+            } else {
+                Vec::new()
+            };
+            bytes.resize(READ_AHEAD, 0);
+            self.reader.seek(SeekFrom::Start(self.position))?;
+            let count = self.reader.read(&mut bytes)?;
+            if count == 0 {
+                return Ok(0);
+            }
+            bytes.truncate(count);
+            self.chunks.push_front(Chunk {
+                start: self.position,
+                bytes,
+            });
+        }
+        let chunk = self.chunks.front().unwrap();
+        let offset = (self.position - chunk.start) as usize;
+        let count = output.len().min(chunk.bytes.len() - offset);
+        output[..count].copy_from_slice(&chunk.bytes[offset..offset + count]);
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+impl Seek for VolumeReader {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let position = match from {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+            SeekFrom::End(offset) => self.size.checked_add_signed(offset),
+        }
+        .filter(|&position| position <= self.size)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek outside HFS volume"))?;
+        self.position = position;
+        Ok(position)
+    }
+}
 
 pub(super) fn open(path: &Path) -> Result<MacPackage> {
     let mut disk =
@@ -21,26 +92,30 @@ pub(super) fn open(path: &Path) -> Result<MacPackage> {
     let disk_size = disk.virtual_disk_size();
     let (start, size) = hfs_partition(&mut disk, disk_size)?;
     let partition = Region::new(disk, start, size)?;
-    // Read ahead by a full UDIF chunk so small HFS reads reuse its decompressed data.
-    HfsVolume::open(BufReader::with_capacity(1024 * 1024, partition)).context("Open QQ HFS+ volume")
+    HfsVolume::open(VolumeReader {
+        reader: partition,
+        position: 0,
+        size,
+        chunks: VecDeque::with_capacity(CACHED_CHUNKS),
+    })
+    .context("Open QQ HFS+ volume")
 }
 
-pub(super) fn copy_member(
-    volume: &mut MacPackage,
-    name: &str,
-    limit: u64,
-    output: &mut impl Write,
-) -> Result<()> {
-    let path = format!("{APP_DIR}/{name}");
-    volume.set_max_in_memory(Some(limit));
-    let stat = volume.stat(&path)?;
-    ensure!(
-        matches!(stat.kind, EntryKind::File),
-        "QQ {name} is not a regular file"
-    );
-    super::check_size(stat.size, limit)?;
-    let copied = volume.read_file_to(&path, output)?;
-    ensure!(copied == stat.size, "Incomplete QQ {name}");
+pub(super) fn copy_members(volume: &mut MacPackage, members: &mut [Member<'_>]) -> Result<()> {
+    for member in members {
+        let name = member.name;
+        let path = format!("{APP_DIR}/{name}");
+        volume.set_max_in_memory(Some(member.limit));
+        let stat = volume.stat(&path)?;
+        ensure!(
+            matches!(stat.kind, EntryKind::File),
+            "QQ {name} is not a regular file"
+        );
+        super::check_size(stat.size, member.limit)?;
+        let copied = volume.read_file_to(&path, &mut member.output)?;
+        ensure!(copied == stat.size, "Incomplete QQ {name}");
+        member.copied = true;
+    }
     Ok(())
 }
 
