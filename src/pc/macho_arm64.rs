@@ -458,11 +458,24 @@ pub struct IosSignOutput {
     pub callbacks: Vec<SsoPacket>,
 }
 
+fn random_uuid_v4_upper() -> String {
+    let mut b = fastrand::u128(..).to_le_bytes();
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15]
+    )
+}
+
 #[derive(Debug, Clone)]
 struct DarwinProfile {
     bundle_id: String,
     bundle_path: String,
+    data_path: String,
     exec_path: String,
+    idfv_uuid: String,
     short_version: String,
     bundle_version: String,
     machine: String,
@@ -479,7 +492,9 @@ impl DarwinProfile {
         Self {
             bundle_id: "com.tencent.qq".into(),
             bundle_path: "/Applications/QQ.app".into(),
+            data_path: "/Users/user/Library/Containers/com.tencent.qq/Data".into(),
             exec_path: "./wrapper.node".into(),
+            idfv_uuid: random_uuid_v4_upper(),
             short_version: "7.0.1".into(),
             bundle_version: "52892".into(),
             machine: "arm64".into(),
@@ -497,21 +512,21 @@ impl DarwinProfile {
             IosDeviceFamily::IPhone => ("iPhone15,2", "D73AP", "iPhone", "iOS", 0),
             IosDeviceFamily::IPad => ("iPad14,3", "J617AP", "iPad", "iPadOS", 1),
         };
+        let bundle_uuid = random_uuid_v4_upper();
+        let data_uuid = random_uuid_v4_upper();
         Self {
             bundle_id: bundle.bundle_id.clone(),
-            bundle_path:
-                "/var/containers/Bundle/Application/11223344-5566-4778-899A-AABBCCDDEEFF/QQ.app"
-                    .into(),
-            exec_path:
-                "/var/containers/Bundle/Application/11223344-5566-4778-899A-AABBCCDDEEFF/QQ.app/QQ"
-                    .into(),
+            bundle_path: format!("/var/containers/Bundle/Application/{bundle_uuid}/QQ.app"),
+            data_path: format!("/var/mobile/Containers/Data/Application/{data_uuid}"),
+            exec_path: format!("/var/containers/Bundle/Application/{bundle_uuid}/QQ.app/QQ"),
+            idfv_uuid: random_uuid_v4_upper(),
             short_version: bundle.short_version.clone(),
             bundle_version: bundle.bundle_version.clone(),
             machine: machine.into(),
             hw_model: hw_model.into(),
             model: model.into(),
             system_name: system_name.into(),
-            system_version: "17.5".into(),
+            system_version: "17.6.1".into(),
             idiom,
             is_ios: true,
         }
@@ -526,6 +541,7 @@ enum SyntheticObj {
     Dict(HashMap<String, u64>),
     Number(i64),
     Date(f64),
+    Uuid(String),
     Null,
     Singleton(String), // NSBundle, NSFileManager, NSProcessInfo, NSUserDefaults, UIDevice, etc.
     IosDelegate,       // Implements FGESDKChannelDelegate / PersistentDelegate / NotifyHostDelegate
@@ -599,12 +615,20 @@ struct MacEmuCtx {
     keychain: HashMap<String, Vec<u8>>,
     cmd_whitelist: Vec<String>,
     pending_callbacks: Vec<SsoPacket>,
+    current_uin: String,
     current_guid: String,
+    current_q36: String,
+    guid_cstr_ptr: u64,
+    q36_cstr_ptr: u64,
     storage_set_cb: u64,
     storage_get_cb: u64,
     storage_free_cb: u64,
     channel_cb: u64,
     cmd_list_cb: u64,
+    ios_log_cb: u64,
+    ios_cmd_whitelist_cb: u64,
+    ios_update_guid_cb: u64,
+    ios_update_q36_cb: u64,
     tls_keys: HashMap<u64, u64>,
     next_tls_key: u64,
     unimpl_logged: HashSet<String>,
@@ -1089,12 +1113,20 @@ impl MacPcSigner {
             keychain: HashMap::new(),
             cmd_whitelist: Vec::new(),
             pending_callbacks: Vec::new(),
+            current_uin: String::new(),
             current_guid: String::new(),
+            current_q36: String::new(),
+            guid_cstr_ptr: 0,
+            q36_cstr_ptr: 0,
             storage_set_cb,
             storage_get_cb,
             storage_free_cb,
             channel_cb,
             cmd_list_cb,
+            ios_log_cb: 0,
+            ios_cmd_whitelist_cb: 0,
+            ios_update_guid_cb: 0,
+            ios_update_q36_cb: 0,
             tls_keys: HashMap::new(),
             next_tls_key: 1,
             unimpl_logged: HashSet::new(),
@@ -2048,6 +2080,71 @@ fn dispatch_mac_stub(
             }
             0
         }
+        "__reqsign_ios_log_handler" => {
+            // void logHandler(const char* msg, const char* tag, int level)
+            if ctx.debug {
+                let msg = uc.read_cstr(a[0], 1024).unwrap_or_default();
+                let tag = uc.read_cstr(a[1], 256).unwrap_or_default();
+                let level = a[2] as i32;
+                log::debug!(target: "ios", "{tag}[L{level}] {msg}");
+            }
+            0
+        }
+        "__reqsign_ios_cmd_whitelist_update" => {
+            // void onCMDWhiteListUpdate(const char** cmds, size_t count)
+            let count = (a[1] as usize).min(2048);
+            let mut list = Vec::with_capacity(count);
+            if a[0] != 0 && count > 0 {
+                for i in 0..count {
+                    let s_ptr = uc.read_u64(a[0] + (i as u64) * 8).unwrap_or(0);
+                    if s_ptr != 0
+                        && let Ok(s) = uc.read_cstr(s_ptr, 256)
+                        && !s.is_empty()
+                    {
+                        list.push(s);
+                    }
+                }
+            }
+            if ctx.debug {
+                log::debug!(target: "ios", "onCMDWhiteListUpdate(count={})", list.len());
+            }
+            if !list.is_empty() {
+                ctx.cmd_whitelist = list;
+            }
+            0
+        }
+        "__reqsign_ios_update_guid" => {
+            // const char* updateGuid(void)
+            if ctx.guid_cstr_ptr != 0 {
+                ctx.heap.free(ctx.guid_cstr_ptr);
+                ctx.guid_cstr_ptr = 0;
+            }
+            let bytes = ctx.current_guid.as_bytes();
+            if let Some(p) = ctx.heap.alloc(bytes.len() + 1, 8) {
+                let _ = uc.mem_write(p, bytes);
+                let _ = uc.mem_write(p + bytes.len() as u64, &[0]);
+                ctx.guid_cstr_ptr = p;
+                p
+            } else {
+                0
+            }
+        }
+        "__reqsign_ios_update_q36" => {
+            // const char* updateQ36(void)
+            if ctx.q36_cstr_ptr != 0 {
+                ctx.heap.free(ctx.q36_cstr_ptr);
+                ctx.q36_cstr_ptr = 0;
+            }
+            let bytes = ctx.current_q36.as_bytes();
+            if let Some(p) = ctx.heap.alloc(bytes.len() + 1, 8) {
+                let _ = uc.mem_write(p, bytes);
+                let _ = uc.mem_write(p + bytes.len() as u64, &[0]);
+                ctx.q36_cstr_ptr = p;
+                p
+            } else {
+                0
+            }
+        }
 
         // --- libffi ---
         "_ffi_prep_cif" | "_ffi_prep_cif_var" => {
@@ -2363,6 +2460,9 @@ fn dispatch_mac_stub(
                         | "asyncGetGuid:"
                         | "updateQ36"
                         | "continuousCrashCount"
+                        | "isNetworkReachable"
+                        | "networkStatus"
+                        | "getSelfUin"
                 ));
             }
             if ctx.int_classes.contains_key(&obj) {
@@ -2495,6 +2595,17 @@ fn dispatch_mac_stub(
                 a[0]
             }
         }
+        "_NSSelectorFromString" => {
+            if let Some(s) = ctx.read_objc_string(uc, a[0])
+                && let Some(p) = ctx.heap.alloc(s.len() + 1, 8)
+            {
+                let _ = uc.mem_write(p, s.as_bytes());
+                let _ = uc.mem_write(p + s.len() as u64, &[0]);
+                p
+            } else {
+                0
+            }
+        }
         "_NSSearchPathForDirectoriesInDomains" => {
             let tmp = ctx.alloc_synth(SyntheticObj::String("/tmp".into()));
             ctx.alloc_synth(SyntheticObj::Array(vec![tmp]))
@@ -2602,10 +2713,14 @@ fn dispatch_mac_stub(
             ctx.keychain.remove(&key);
             0
         }
-        "_CFUUIDCreate" => ctx.alloc_synth(SyntheticObj::Singleton("NSUUID".into())),
-        "_CFUUIDCreateString" => ctx.alloc_synth(SyntheticObj::String(
-            "11223344-5566-4778-899A-AABBCCDDEEFF".into(),
-        )),
+        "_CFUUIDCreate" => ctx.alloc_synth(SyntheticObj::Uuid(random_uuid_v4_upper())),
+        "_CFUUIDCreateString" => {
+            let s = match ctx.synth_objs.get(&a[1]) {
+                Some(SyntheticObj::Uuid(u)) => u.clone(),
+                _ => random_uuid_v4_upper(),
+            };
+            ctx.alloc_synth(SyntheticObj::String(s))
+        }
         "_CFStringCreateCopy" => {
             let s = ctx.read_objc_string(uc, a[1]).unwrap_or_default();
             ctx.alloc_synth(SyntheticObj::String(s))
@@ -3192,9 +3307,10 @@ fn dispatch_mac_stub(
             }
         }
         "__NSGetEnviron" => ctx.environ_addr,
-        "_NSHomeDirectory" => ctx.alloc_synth(SyntheticObj::String(
-            "/var/mobile/Containers/Data/Application/11223344-5566-4778-899A-AABBCCDDEEFF".into(),
-        )),
+        "_NSHomeDirectory" => {
+            let p = ctx.profile.data_path.clone();
+            ctx.alloc_synth(SyntheticObj::String(p))
+        }
         "_getpid" | "_getuid" | "_geteuid" => 1000,
         "_getppid" => 1,
         "_times" => {
@@ -3346,6 +3462,7 @@ fn alloc_synthetic_for_class(ctx: &mut MacEmuCtx, cls_name: &str) -> u64 {
                 .unwrap_or(1_700_000_000.0);
             ctx.alloc_synth(SyntheticObj::Date(secs))
         }
+        "NSUUID" => ctx.alloc_synth(SyntheticObj::Uuid(random_uuid_v4_upper())),
         "NSNull" => ctx.alloc_synth(SyntheticObj::Null),
         other => ctx.alloc_synth(SyntheticObj::Singleton(other.to_string())),
     }
@@ -3515,9 +3632,17 @@ fn dispatch_objc_msg_send(
                 }
                 _ => 0,
             },
+            SyntheticObj::Uuid(u) => match sel.as_str() {
+                "UUIDString" => ctx.alloc_synth(SyntheticObj::String(u)),
+                "init" | "copy" | "retain" | "autorelease" | "self" => receiver,
+                "release" => 0,
+                _ => 0,
+            },
             SyntheticObj::Null => 0,
             SyntheticObj::Singleton(name) => dispatch_singleton_method(ctx, uc, &name, &sel, a),
-            SyntheticObj::IosDelegate => dispatch_ios_delegate_method(ctx, uc, &sel, a),
+            SyntheticObj::IosDelegate => {
+                dispatch_ios_delegate_method(ctx, uc, &sel, a, tail_call)
+            }
         };
     }
 
@@ -3541,6 +3666,7 @@ fn dispatch_ext_class_method(
         ("NSString" | "NSMutableString", "string" | "stringWithCapacity:") => {
             ctx.alloc_synth(SyntheticObj::String(String::new()))
         }
+        ("NSString" | "NSMutableString", "defaultCStringEncoding") => 4, // NSUTF8StringEncoding
         (
             "NSString" | "NSMutableString",
             "stringWithUTF8String:" | "stringWithCString:encoding:",
@@ -3679,7 +3805,7 @@ fn dispatch_ext_class_method(
         ("NSTimeZone", "localTimeZone" | "systemTimeZone") => {
             ctx.alloc_synth(SyntheticObj::Singleton("NSTimeZone".into()))
         }
-        ("NSUUID", "UUID") => ctx.alloc_synth(SyntheticObj::Singleton("NSUUID".into())),
+        ("NSUUID", "UUID") => ctx.alloc_synth(SyntheticObj::Uuid(random_uuid_v4_upper())),
         ("NSNotificationCenter", "defaultCenter") => {
             ctx.alloc_synth(SyntheticObj::Singleton("NSNotificationCenter".into()))
         }
@@ -4087,7 +4213,8 @@ fn dispatch_singleton_method(
         }
         ("UIDevice", "userInterfaceIdiom") => ctx.profile.idiom,
         ("UIDevice", "identifierForVendor") => {
-            ctx.alloc_synth(SyntheticObj::Singleton("NSUUID".into()))
+            let idfv = ctx.profile.idfv_uuid.clone();
+            ctx.alloc_synth(SyntheticObj::Uuid(idfv))
         }
         ("UIDevice", "batteryLevel") => {
             let _ = uc.reg_write(RegisterARM64::S0 as c_int, 0.85f32.to_bits() as u64);
@@ -4122,7 +4249,10 @@ fn dispatch_singleton_method(
             0
         }
         ("ASIdentifierManager", "advertisingIdentifier") => {
-            ctx.alloc_synth(SyntheticObj::Singleton("NSUUID".into()))
+            // Official iOS returns all-zero IDFA when tracking is disabled.
+            ctx.alloc_synth(SyntheticObj::Uuid(
+                "00000000-0000-0000-0000-000000000000".into(),
+            ))
         }
         ("ASIdentifierManager", "isAdvertisingTrackingEnabled") => 0,
         ("NSProcessInfo", "physicalMemory") => 6u64 * 1024 * 1024 * 1024,
@@ -4135,11 +4265,20 @@ fn dispatch_singleton_method(
             }
         }
         ("NSFileManager", "attributesOfFileSystemForPath:error:") => {
-            ctx.alloc_synth(SyntheticObj::Dict(HashMap::new()))
+            let total = ctx.alloc_synth(SyntheticObj::Number(256i64 * 1024 * 1024 * 1024));
+            let free = ctx.alloc_synth(SyntheticObj::Number(120i64 * 1024 * 1024 * 1024));
+            let nodes = ctx.alloc_synth(SyntheticObj::Number(4_000_000_000));
+            let free_nodes = ctx.alloc_synth(SyntheticObj::Number(3_990_000_000));
+            let mut map = HashMap::new();
+            map.insert("NSFileSystemSize".into(), total);
+            map.insert("NSFileSystemFreeSize".into(), free);
+            map.insert("NSFileSystemNodes".into(), nodes);
+            map.insert("NSFileSystemFreeNodes".into(), free_nodes);
+            ctx.alloc_synth(SyntheticObj::Dict(map))
         }
         ("NSProcessInfo", "operatingSystemVersionString") => {
             let s = if ctx.profile.is_ios {
-                format!("Version {} (Build 21F79)", ctx.profile.system_version)
+                format!("Version {} (Build 21G93)", ctx.profile.system_version)
             } else {
                 "Version 14.5 (Build 23F79)".into()
             };
@@ -4158,9 +4297,9 @@ fn dispatch_singleton_method(
             let _ = uc.reg_write(RegisterARM64::D0 as c_int, 86400.0f64.to_bits());
             0
         }
-        ("NSUUID", "UUIDString") => ctx.alloc_synth(SyntheticObj::String(
-            "11223344-5566-4778-899A-AABBCCDDEEFF".into(),
-        )),
+        ("NSUUID", "UUIDString") => {
+            ctx.alloc_synth(SyntheticObj::String(random_uuid_v4_upper()))
+        }
         ("NSTimeZone", "name") => ctx.alloc_synth(SyntheticObj::String("Asia/Shanghai".into())),
         ("NSTimeZone", "secondsFromGMT") => 28800,
         ("NSLocale", "localeIdentifier") => ctx.alloc_synth(SyntheticObj::String("zh_CN".into())),
@@ -4231,7 +4370,13 @@ fn dispatch_singleton_method(
     }
 }
 
-fn dispatch_ios_delegate_method(ctx: &mut MacEmuCtx, uc: &UcArm64, sel: &str, a: [u64; 8]) -> u64 {
+fn dispatch_ios_delegate_method(
+    ctx: &mut MacEmuCtx,
+    uc: &UcArm64,
+    sel: &str,
+    a: [u64; 8],
+    tail_call: &mut Option<u64>,
+) -> u64 {
     match sel {
         "sendMessageWithCmd:data:callbackId:" => {
             let cmd = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
@@ -4287,8 +4432,26 @@ fn dispatch_ios_delegate_method(ctx: &mut MacEmuCtx, uc: &UcArm64, sel: &str, a:
             let key = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
             ctx.delegate_kv_dict.get(&key).copied().unwrap_or(0)
         }
-        "logHandler" => 0,
-        "onCMDWhiteListUpdate" | "updateGuid" | "asyncGetGuid:" | "updateQ36" => 0,
+        "logHandler" => ctx.ios_log_cb,
+        "onCMDWhiteListUpdate" => ctx.ios_cmd_whitelist_cb,
+        "updateGuid" => ctx.ios_update_guid_cb,
+        "updateQ36" => ctx.ios_update_q36_cb,
+        "asyncGetGuid:" => {
+            let block = a[2];
+            if block != 0 {
+                let invoke = uc.read_u64(block + 16).unwrap_or(0);
+                if invoke != 0 {
+                    let guid_str = ctx.alloc_synth(SyntheticObj::String(ctx.current_guid.clone()));
+                    let _ = uc.reg_write(reg64::X0, block);
+                    let _ = uc.reg_write(reg64::X1, guid_str);
+                    *tail_call = Some(invoke);
+                }
+            }
+            0
+        }
+        "isNetworkReachable" => 1,
+        "networkStatus" => 1,
+        "getSelfUin" => ctx.alloc_synth(SyntheticObj::String(ctx.current_uin.clone())),
         "continuousCrashCount" => 0,
         "respondsToSelector:" => {
             let q = uc.read_cstr(a[2], 256).unwrap_or_default();
@@ -4308,6 +4471,9 @@ fn dispatch_ios_delegate_method(ctx: &mut MacEmuCtx, uc: &UcArm64, sel: &str, a:
                     | "asyncGetGuid:"
                     | "updateQ36"
                     | "continuousCrashCount"
+                    | "isNetworkReachable"
+                    | "networkStatus"
+                    | "getSelfUin"
             ))
         }
         "retain" | "autorelease" | "self" => a[0],
@@ -5130,6 +5296,10 @@ impl IosSigner {
         let storage_free_cb = stubs.intern(&uc, "__reqsign_storage_free")?;
         let channel_cb = stubs.intern(&uc, "__reqsign_channel_send")?;
         let cmd_list_cb = stubs.intern(&uc, "__reqsign_cmd_list_notify")?;
+        let ios_log_cb = stubs.intern(&uc, "__reqsign_ios_log_handler")?;
+        let ios_cmd_whitelist_cb = stubs.intern(&uc, "__reqsign_ios_cmd_whitelist_update")?;
+        let ios_update_guid_cb = stubs.intern(&uc, "__reqsign_ios_update_guid")?;
+        let ios_update_q36_cb = stubs.intern(&uc, "__reqsign_ios_update_q36")?;
         let ffi_ret_stub = stubs.intern(&uc, "__reqsign_ffi_ret")?;
 
         let mut ext_classes: HashMap<u64, String> = HashMap::new();
@@ -5340,12 +5510,20 @@ impl IosSigner {
             keychain: HashMap::new(),
             cmd_whitelist: Vec::new(),
             pending_callbacks: Vec::new(),
+            current_uin: String::new(),
             current_guid: String::new(),
+            current_q36: String::new(),
+            guid_cstr_ptr: 0,
+            q36_cstr_ptr: 0,
             storage_set_cb,
             storage_get_cb,
             storage_free_cb,
             channel_cb,
             cmd_list_cb,
+            ios_log_cb,
+            ios_cmd_whitelist_cb,
+            ios_update_guid_cb,
+            ios_update_q36_cb,
             tls_keys: HashMap::new(),
             next_tls_key: 1,
             unimpl_logged: HashSet::new(),
@@ -5409,7 +5587,7 @@ impl IosSigner {
         self.uc.reg_write(reg64::FP, 0)?;
         self.uc.reg_write(reg64::LR, RET_ADDR)?;
 
-        let res = self.uc.emu_start(target, RET_ADDR, 60_000_000, 0);
+        let res = self.uc.emu_start(target, RET_ADDR, 120_000_000, 0);
         if let Err(e) = res {
             let fault = self.ctx.last_fault.take().unwrap_or_default();
             bail!(
@@ -5475,7 +5653,9 @@ impl IosSigner {
         if self.initialized && self.last_ctx_key.as_ref() == Some(&key) {
             return Ok(());
         }
+        self.ctx.current_uin = uin.to_string();
         self.ctx.current_guid = guid.to_string();
+        self.ctx.current_q36 = q36.to_string();
         let ctx_obj = self.make_fge_context(qua, uin, guid, q36)?;
 
         if !self.initialized {
@@ -5493,11 +5673,17 @@ impl IosSigner {
             }
             self.call_arm64_stack(
                 init_imp,
-                &[self.fgesdk_cls, 0, ctx_obj, del, 0, del, del, del],
+                &[self.fgesdk_cls, 0, ctx_obj, del, del, del, del, del],
                 &[1], // networkAvailable = YES
             )?;
             if self.ctx.debug {
                 log::debug!(target: "ios", "initSDKWithContext finished!");
+            }
+            if let Some(net_imp) =
+                self.ctx
+                    .lookup_internal_imp(self.fgesdk_cls, "onMSFNetworkChange:", true)
+            {
+                let _ = self.call_arm64_stack(net_imp, &[self.fgesdk_cls, 0, 1], &[]);
             }
             self.initialized = true;
         } else {
@@ -5506,6 +5692,13 @@ impl IosSigner {
                 .lookup_internal_imp(self.fgesdk_cls, "updateInfoWithContext:", true)
                 .context("FGESDK missing updateInfoWithContext:")?;
             self.call_arm64_stack(upd_imp, &[self.fgesdk_cls, 0, ctx_obj], &[])?;
+        }
+        if let Some(login_imp) =
+            self.ctx
+                .lookup_internal_imp(self.fgesdk_cls, "setIsLogin:uin:", true)
+        {
+            let s_uin = self.ctx.alloc_synth(SyntheticObj::String(uin.to_string()));
+            let _ = self.call_arm64_stack(login_imp, &[self.fgesdk_cls, 0, 1, s_uin], &[]);
         }
         self.last_ctx_key = Some(key);
         Ok(())
@@ -5599,15 +5792,25 @@ impl IosSigner {
     }
 
     pub fn request_token(&mut self) -> Result<Vec<SsoPacket>> {
-        let imp = self
-            .ctx
-            .lookup_internal_imp(self.fgesdk_cls, "refreshDeviceToken", true)
-            .context("FGESDK missing refreshDeviceToken")?;
-        self.call_arm64_stack(imp, &[self.fgesdk_cls, 0], &[])?;
+        if let Some(imp) =
+            self.ctx
+                .lookup_internal_imp(self.fgesdk_cls, "refreshDeviceToken:", true)
+        {
+            self.call_arm64_stack(imp, &[self.fgesdk_cls, 0, 1], &[])?;
+        } else {
+            let imp = self
+                .ctx
+                .lookup_internal_imp(self.fgesdk_cls, "refreshDeviceToken", true)
+                .context("FGESDK missing refreshDeviceToken")?;
+            self.call_arm64_stack(imp, &[self.fgesdk_cls, 0], &[])?;
+        }
         Ok(std::mem::take(&mut self.ctx.pending_callbacks))
     }
 
     pub fn cmd_whitelist(&mut self) -> Result<Vec<String>> {
+        if !self.ctx.cmd_whitelist.is_empty() {
+            return Ok(self.ctx.cmd_whitelist.clone());
+        }
         let imp = self
             .ctx
             .lookup_internal_imp(self.fgesdk_cls, "getLogInfos", true)
@@ -5621,17 +5824,21 @@ impl IosSigner {
                 }
             }
         }
+        if !out.is_empty() {
+            self.ctx.cmd_whitelist = out.clone();
+        }
         Ok(out)
     }
 
-    pub fn est(&mut self, uin: &str) -> Result<Vec<u8>> {
+    /// Trigger iOS `+[FGESDK estCollect:(int)scene]` (returns `void`; drains any queued SSO reports).
+    #[allow(dead_code)]
+    pub fn est_collect(&mut self, scene: i32) -> Result<Vec<SsoPacket>> {
         let imp = self
             .ctx
             .lookup_internal_imp(self.fgesdk_cls, "estCollect:", true)
             .context("FGESDK missing estCollect:")?;
-        let s_uin = self.ctx.alloc_synth(SyntheticObj::String(uin.to_string()));
-        let h = self.call_arm64_stack(imp, &[self.fgesdk_cls, 0, s_uin], &[])?;
-        Ok(self.ctx.read_objc_data(&self.uc, h).unwrap_or_default())
+        self.call_arm64_stack(imp, &[self.fgesdk_cls, 0, scene as u32 as u64], &[])?;
+        Ok(std::mem::take(&mut self.ctx.pending_callbacks))
     }
 
     pub fn lite_sign(&mut self, uin: &str, cmd: &str, body: &[u8]) -> Result<Vec<u8>> {
@@ -5658,6 +5865,10 @@ mod ios_tests {
     fn test_ios_iphone_and_ipad_local_sign() {
         let bin = Path::new("target/apple-research/ios-9.3.95/QQ");
         for family in [IosDeviceFamily::IPhone, IosDeviceFamily::IPad] {
+            let qua = match family {
+                IosDeviceFamily::IPhone => "V1_IPH_SQ_9.3.95_1_APP_A",
+                IosDeviceFamily::IPad => "V1_IPD_SQ_9.3.95_1_APP_A",
+            };
             let t0 = Instant::now();
             let mut signer = IosSigner::load(bin, family, IosBundleInfo::default(), true)
                 .expect("load iOS QQ binary");
@@ -5669,7 +5880,7 @@ mod ios_tests {
                     "wtlogin.login",
                     &[0x02, 0x03, 0x48, 0x01, 0x02, 0x03],
                     1234,
-                    "V1_IPH_SQ_9.3.95_1_APP_A",
+                    qua,
                     "114514",
                     "0123456789abcdef0123456789abcdef",
                     "0123456789abcdef0123456789abcdef1234",
@@ -5683,7 +5894,7 @@ mod ios_tests {
                     "MessageSvc.PbSendMsg",
                     &[0x0a, 0x04, 0xde, 0xad, 0xbe, 0xef],
                     1235,
-                    "V1_IPH_SQ_9.3.95_1_APP_A",
+                    qua,
                     "114514",
                     "0123456789abcdef0123456789abcdef",
                     "0123456789abcdef0123456789abcdef1234",
@@ -5693,22 +5904,22 @@ mod ios_tests {
 
             let wl = signer.cmd_whitelist().unwrap_or_default();
             let tok_cbs = signer.request_token().unwrap_or_default();
-            let est = signer.est("114514").unwrap_or_default();
+            let est_cbs = signer.est_collect(0).expect("estCollect:(int) should succeed");
             let lite = signer
                 .lite_sign("114514", "wtlogin.login", &[0x02, 0x03, 0x48])
                 .unwrap_or_default();
 
             eprintln!(
-                "[ios-{}] load={load_dt:?} cold={cold_dt:?} warm={warm_dt:?} | sign1={}B extra1={}B tok1={}B cbs1={} tok_cbs={} | sign2={}B | wl={} est={}B lite={}B",
+                "[ios-{}] load={load_dt:?} cold={cold_dt:?} warm={warm_dt:?} | sign1={}B extra1={}B tok1={}B cbs1={} tok_cbs={} est_cbs={} | sign2={}B | wl={} lite={}B",
                 family.as_str(),
                 out1.sign.len(),
                 out1.extra.len(),
                 out1.token.len(),
                 out1.callbacks.len(),
                 tok_cbs.len(),
+                est_cbs.len(),
                 out2.sign.len(),
                 wl.len(),
-                est.len(),
                 lite.len()
             );
             for cb in &tok_cbs {
@@ -5728,6 +5939,12 @@ mod ios_tests {
             }
             assert!(out1.sign.len() >= 20, "sign1 too short (fallback MD5?)");
             assert!(out2.sign.len() >= 20, "sign2 too short");
+            assert!(wl.len() > 100, "iOS cmd whitelist too short");
+            assert!(lite.len() >= 32, "iOS lite_sign too short");
+            assert!(
+                out1.extra.windows(qua.len()).any(|w| w == qua.as_bytes()),
+                "extra1 should embed {qua}"
+            );
             assert_ne!(
                 out1.sign, out2.sign,
                 "signatures must differ for different inputs"

@@ -150,7 +150,7 @@ impl BackendCapabilities {
             cmd_whitelist: true,
             energy: false,
             tlv553: false,
-            est: true,
+            est: false,
             lite_sign: true,
             attach: false,
             get_byte: false,

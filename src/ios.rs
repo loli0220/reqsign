@@ -738,12 +738,6 @@ impl IosSessionManager {
         })
     }
 
-    pub fn est(&self, uin: i64, guid: &str, q36: &str) -> Result<Vec<u8>, BackendError> {
-        self.with_account(uin, guid, q36, None, false, |account, _| {
-            account.signer.est(&uin.to_string()).map_err(ios_error)
-        })
-    }
-
     pub fn lite_sign(
         &self,
         uin: i64,

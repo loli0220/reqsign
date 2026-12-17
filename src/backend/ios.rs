@@ -141,16 +141,6 @@ impl SignBackend for IosBackend {
         self.manager.cmd_whitelist(uin)
     }
 
-    fn est(
-        &self,
-        uin: i64,
-        _android_id: &str,
-        guid: &str,
-        qimei36: &str,
-    ) -> std::result::Result<Vec<u8>, BackendError> {
-        self.manager.est(uin, guid, qimei36)
-    }
-
     fn lite_sign(
         &self,
         uin: i64,
