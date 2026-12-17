@@ -144,8 +144,7 @@ impl GuestThreads {
         }
         self.next_tid += 1;
         if syscall.debug {
-            eprintln!(
-                "[pthread] pthread_create(start={pc:#x}) -> tid={}",
+            log::debug!(target: "emu::thread", "pthread_create(start={pc:#x}) -> tid={}",
                 thread.tid
             );
         }

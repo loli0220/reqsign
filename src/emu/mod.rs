@@ -362,8 +362,7 @@ impl<B: JniBridge> AndroidEmulator<B> {
             let addr = stub_addr(sid);
             ctx.symbol_overrides.insert(sym_name.to_string(), addr);
             if debug {
-                eprintln!(
-                    "[ELF] Unresolved symbol '{}' -> stub 0x{:x} (svc #{})",
+                log::debug!(target: "emu::elf", "Unresolved symbol '{}' -> stub 0x{:x} (svc #{})",
                     sym_name, addr, sid
                 );
             }
@@ -390,13 +389,13 @@ impl<B: JniBridge> AndroidEmulator<B> {
         if run_init {
             if let Some(f) = init_fn {
                 if self.ctx.debug {
-                    eprintln!("[ELF] Running DT_INIT for {} at 0x{:x}", mod_name, f);
+                    log::debug!(target: "emu::elf", "Running DT_INIT for {} at 0x{:x}", mod_name, f);
                 }
                 self.call_function(f, &[])?;
             }
             for f in init_array {
                 if self.ctx.debug {
-                    eprintln!("[ELF] Running init_array for {} at 0x{:x}", mod_name, f);
+                    log::debug!(target: "emu::elf", "Running init_array for {} at 0x{:x}", mod_name, f);
                 }
                 self.call_function(f, &[])?;
             }
@@ -771,7 +770,7 @@ fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Dynarmic, svc_
                 uc.read_c_string(a0).unwrap_or_default()
             };
             if ctx.debug {
-                eprintln!("[dl] dlopen({:?}, 0x{:x})", name, a1);
+                log::debug!(target: "emu::dl", "dlopen({:?}, 0x{:x})", name, a1);
             }
             let mut handle = 0u64;
             if name.is_empty() {
@@ -810,7 +809,7 @@ fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Dynarmic, svc_
                 }
             }
             if ctx.debug {
-                eprintln!("[dl] dlsym(0x{:x}, {:?}) = 0x{:x}", a0, sym, addr);
+                log::debug!(target: "emu::dl", "dlsym(0x{:x}, {:?}) = 0x{:x}", a0, sym, addr);
             }
             let _ = uc.reg_write_u64(reg::X0, addr);
         }
@@ -874,7 +873,7 @@ fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Dynarmic, svc_
             if ctx.debug {
                 let tag = uc.read_c_string(a1).unwrap_or_default();
                 let msg = uc.read_c_string(a2).unwrap_or_default();
-                eprintln!("[android_log] [{}] {}", tag, msg);
+                log::debug!(target: "guest", "[{}] {}", tag, msg);
             }
             let _ = uc.reg_write_u64(reg::X0, 0);
         }
@@ -886,7 +885,7 @@ fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Dynarmic, svc_
                 let _ = uc.write_c_string(a1, &val);
             }
             if ctx.debug {
-                eprintln!("[prop] __system_property_get({:?}) = {:?}", name, val);
+                log::debug!(target: "emu::property", "__system_property_get({:?}) = {:?}", name, val);
             }
             let _ = uc.reg_write_u64(reg::X0, val.len() as u64);
         }
@@ -949,13 +948,12 @@ fn handle_builtin_svc<B: JniBridge>(ctx: &mut EmuContext<B>, uc: &Dynarmic, svc_
         other => {
             if let Some(name) = ctx.unimpl_symbols.get(&other) {
                 if ctx.debug {
-                    eprintln!(
-                        "[ELF] Called unresolved symbol stub: {} (svc #{})",
+                    log::debug!(target: "emu::elf", "Called unresolved symbol stub: {} (svc #{})",
                         name, other
                     );
                 }
             } else if ctx.debug {
-                eprintln!("[EMU] Unknown SVC #{}", other);
+                log::debug!(target: "emu", "Unknown SVC #{}", other);
             }
             let _ = uc.reg_write_u64(reg::X0, 0);
         }
@@ -978,7 +976,7 @@ extern "C" fn unmapped_mem_callback_trampoline<B: JniBridge>(
         address, size, value, x0, x1, x2
     );
     if ctx.debug {
-        eprintln!("[MEM_FAULT] {}", msg);
+        log::debug!(target: "emu", "{}", msg);
     }
     ctx.last_mem_fault = Some(msg);
     false

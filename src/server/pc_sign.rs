@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+use super::access::Context;
 use crate::backend::{BackendError, BackendRegistry, SignInput};
 use crate::config::{AccountDenial, AccountPolicy};
 use crate::crypto::hex;
@@ -102,6 +103,7 @@ impl V2SignGateway {
         auth: Option<&str>,
         api_key: Option<&str>,
         body: &[u8],
+        access: &mut Context,
     ) -> (u16, Vec<u8>) {
         if !self.authorize(auth, api_key) {
             return error(401, "Missing or invalid API key");
@@ -110,6 +112,7 @@ impl V2SignGateway {
         let Ok(request) = serde_json::from_slice::<SignRequest>(body) else {
             return error(400, "Invalid signing request JSON");
         };
+        access.account(Some(request.uin), Some(&request.command));
         if request.command.is_empty() || !is_hex(&request.body) || !is_hex(&request.guid) {
             return error(400, "Expected a command and hexadecimal body and guid");
         }
@@ -122,6 +125,7 @@ impl V2SignGateway {
         let Some(backend) = self.registry.get_by_qua(&request.qua) else {
             return error(404, "No signer configured for this QUA");
         };
+        access.backend(&backend.meta().name);
         let Ok(body_bytes) = hex::decode(&request.body) else {
             return error(400, "Invalid hexadecimal body");
         };
@@ -163,9 +167,14 @@ impl V2SignGateway {
             }
             Err(err) => {
                 let status = err.v2_status();
-                if status >= 500 && !matches!(err, BackendError::Busy | BackendError::AccountLimit)
-                {
-                    eprintln!("[v2_sign] sign failed for {}: {err}", request.qua);
+                match &err {
+                    BackendError::Internal(_) => {
+                        log::error!(target: "backend", "V2 signing failed for instance={:?}: {err}", meta.name);
+                    }
+                    BackendError::Timeout(_) => {
+                        log::warn!(target: "backend", "V2 signing timed out for instance={:?}: {err}", meta.name);
+                    }
+                    _ => {}
                 }
                 error(status, &err.to_string())
             }
@@ -228,10 +237,28 @@ mod tests {
         assert_eq!(parsed["value"]["backends"][0]["name"], "linux-test");
         assert_eq!(authed.list_backends(None, Some("global-key")).0, 200);
 
-        assert_eq!(authed.sign(None, None, b"{}").0, 401);
+        assert_eq!(
+            authed.sign(None, None, b"{}", &mut Context::default()).0,
+            401
+        );
         // Passes auth and hits JSON validation (400)
-        assert_eq!(authed.sign(Some("Bearer global-key"), None, b"{}").0, 400);
-        assert_eq!(authed.sign(None, Some("global-key"), b"{}").0, 400);
+        assert_eq!(
+            authed
+                .sign(
+                    Some("Bearer global-key"),
+                    None,
+                    b"{}",
+                    &mut Context::default()
+                )
+                .0,
+            400
+        );
+        assert_eq!(
+            authed
+                .sign(None, Some("global-key"), b"{}", &mut Context::default())
+                .0,
+            400
+        );
 
         let open = V2SignGateway::new(reg, AccountPolicy::default(), None);
         assert!(!open.has_key());
@@ -267,7 +294,7 @@ mod tests {
                 "qua": "V1_LNX_NQ_3.2.33_52892_GW_B",
             }))
             .unwrap();
-            let (actual, reply) = gateway.sign(None, None, &body);
+            let (actual, reply) = gateway.sign(None, None, &body, &mut Context::default());
             assert_eq!(actual, status);
             assert_eq!(
                 serde_json::from_slice::<Value>(&reply).unwrap()["message"],

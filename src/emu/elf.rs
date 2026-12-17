@@ -573,8 +573,7 @@ where
             }
             (_, other) => {
                 if debug {
-                    eprintln!(
-                        "[ELF] Unhandled relocation type {other} at {:#x} in {}",
+                    log::debug!(target: "emu::elf", "Unhandled relocation type {other} at {:#x} in {}",
                         relocation.offset,
                         path.display()
                     );
@@ -763,8 +762,7 @@ where
             }
             other => {
                 if debug {
-                    eprintln!(
-                        "[native-elf] Unhandled relocation type {other} at {:#x} in {}",
+                    log::debug!(target: "native::elf", "Unhandled relocation type {other} at {:#x} in {}",
                         relocation.offset,
                         path.display()
                     );

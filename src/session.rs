@@ -204,8 +204,10 @@ impl SessionManager {
         drop(pools);
         if let Some(pool) = previous {
             pool.retire();
+            log::info!(target: "session", "Replaced Android session uin={uin} qua={}", self.config.qq.protocol.qua);
             Ok(true)
         } else {
+            log::info!(target: "session", "Registered Android session uin={uin} qua={}", self.config.qq.protocol.qua);
             Ok(false)
         }
     }
@@ -215,6 +217,7 @@ impl SessionManager {
         let removed = self.pools.lock().unwrap().remove(&uin);
         if let Some(pool) = removed {
             pool.retire();
+            log::info!(target: "session", "Destroyed Android session uin={uin} qua={}", self.config.qq.protocol.qua);
             Ok(true)
         } else {
             Ok(false)
@@ -252,8 +255,12 @@ impl SessionManager {
         }
         drop(state);
 
+        let started = Instant::now();
         match self.create_and_init_vm(pool.env.clone()) {
-            Ok(vm) => Ok(SessionGuard { pool, vm: Some(vm) }),
+            Ok(vm) => {
+                log::info!(target: "session", "Android runtime ready uin={uin} qua={} ready_ms={:.2}", pool.env.qua, started.elapsed().as_secs_f64()*1000.0);
+                Ok(SessionGuard { pool, vm: Some(vm) })
+            }
             Err(error) => {
                 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
                 if self.native_mode {

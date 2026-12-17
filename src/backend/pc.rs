@@ -215,7 +215,13 @@ impl SignBackend for LocalPcBackend {
         self.account_policy.check(uin)?;
         match self
             .accounts
-            .with(uin, false, |account| Ok(account.take().is_some()))
+            .with(uin, false, |account| {
+                let removed = account.take().is_some();
+                if removed {
+                    log::info!(target: "session", "Destroyed desktop session instance={:?} uin={uin}", self.meta.name);
+                }
+                Ok(removed)
+            })
         {
             Err(BackendError::NotRegistered) => Ok(false),
             result => result,
@@ -260,6 +266,8 @@ impl SignBackend for LocalPcBackend {
                 return sign(account);
             }
 
+            let started = Instant::now();
+            let replaced = slot.is_some();
             let mut account = PcAccount {
                 signer: self.new_signer()?,
                 qua,
@@ -267,6 +275,7 @@ impl SignBackend for LocalPcBackend {
             };
             let output = sign(&mut account)?;
             *slot = Some(account);
+            log::info!(target: "session", "Desktop runtime ready instance={:?} uin={} replaced={replaced} ready_ms={:.2}", self.meta.name, req.uin, started.elapsed().as_secs_f64()*1000.0);
             Ok(output)
         })?;
         Ok(SignOutput {

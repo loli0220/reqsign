@@ -800,7 +800,7 @@ impl JniState {
                 let name = uc.read_c_string(a1).unwrap_or_default();
                 let res = bridge.find_class(self, &name).unwrap_or(0);
                 if self.debug {
-                    eprintln!("[JNI] FindClass({:?}) = 0x{:x}", name, res);
+                    log::debug!(target: "jni", "FindClass({:?}) = 0x{:x}", name, res);
                 }
                 res
             }
@@ -832,7 +832,7 @@ impl JniState {
             // 18: FatalError
             18 => {
                 let msg = uc.read_c_string(a1).unwrap_or_default();
-                eprintln!("[JNI] FatalError: {}", msg);
+                log::error!(target: "jni", "Guest FatalError message={msg:?}");
                 let _ = uc.emu_stop();
                 0
             }
@@ -889,7 +889,7 @@ impl JniState {
                 };
                 let args = read_jni_args(uc, &sig, style);
                 if self.debug {
-                    eprintln!("[JNI] NewObject({}->{})", cls, sig);
+                    log::debug!(target: "jni", "NewObject({}->{})", cls, sig);
                 }
                 bridge.new_object(self, &cls, &sig, &args)
             }
@@ -917,8 +917,7 @@ impl JniState {
                 let sig = uc.read_c_string(a3).unwrap_or_default();
                 if !bridge.accept_method(&cls, &name, &sig, is_static) {
                     if self.debug {
-                        eprintln!(
-                            "[JNI] Get{}MethodID REJECTED: {}->{}{}",
+                        log::debug!(target: "jni", "Get{}MethodID REJECTED: {}->{}{}",
                             if is_static { "Static" } else { "" },
                             cls,
                             name,
@@ -949,8 +948,7 @@ impl JniState {
                         id
                     };
                     if self.debug {
-                        eprintln!(
-                            "[JNI] Get{}MethodID({}->{}{}) = 0x{:x}",
+                        log::debug!(target: "jni", "Get{}MethodID({}->{}{}) = 0x{:x}",
                             if is_static { "Static" } else { "" },
                             cls,
                             name,
@@ -1009,8 +1007,7 @@ impl JniState {
                     id
                 };
                 if self.debug {
-                    eprintln!(
-                        "[JNI] Get{}FieldID({}->{}:{}) = 0x{:x}",
+                    log::debug!(target: "jni", "Get{}FieldID({}->{}:{}) = 0x{:x}",
                         if is_static { "Static" } else { "" },
                         cls,
                         name,
@@ -1072,7 +1069,7 @@ impl JniState {
                 };
                 let args = read_jni_args(uc, &m.sig, style);
                 if self.debug {
-                    eprintln!("[JNI] CallStatic {}->{}{}", m.class_name, m.name, m.sig);
+                    log::debug!(target: "jni", "CallStatic {}->{}{}", m.class_name, m.name, m.sig);
                 }
                 let val = bridge.call_static_method(self, &m.class_name, &m.name, &m.sig, &args);
                 if kind == 7 || kind == 8 {
@@ -1283,8 +1280,7 @@ impl JniState {
                     let mname = uc.read_c_string(name_ptr).unwrap_or_default();
                     let msig = uc.read_c_string(sig_ptr).unwrap_or_default();
                     if self.debug {
-                        eprintln!(
-                            "[JNI] RegisterNatives: {}->{}{} => 0x{:x}",
+                        log::debug!(target: "jni", "RegisterNatives: {}->{}{} => 0x{:x}",
                             cls, mname, msig, fn_ptr
                         );
                     }
@@ -1325,8 +1321,7 @@ impl JniState {
             }
             other => {
                 if self.debug {
-                    eprintln!(
-                        "[JNI] UNHANDLED JNIEnv index {} (a1=0x{:x}, a2=0x{:x})",
+                    log::debug!(target: "jni", "UNHANDLED JNIEnv index {} (a1=0x{:x}, a2=0x{:x})",
                         other, a1, a2
                     );
                 }
@@ -1354,8 +1349,7 @@ impl JniState {
         };
         let args = read_jni_args(uc, &m.sig, style);
         if self.debug {
-            eprintln!(
-                "[JNI] CallInstance {}->{}{} (obj=0x{:x})",
+            log::debug!(target: "jni", "CallInstance {}->{}{} (obj=0x{:x})",
                 m.class_name, m.name, m.sig, obj
             );
         }

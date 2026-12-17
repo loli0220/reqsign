@@ -4,6 +4,7 @@ mod config;
 mod crypto;
 mod emu;
 mod ios;
+mod logging;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 mod native;
 mod pc;
@@ -23,7 +24,8 @@ use crate::backend::ios::IosBackend;
 use crate::backend::pc::LocalPcBackend;
 use crate::backend::{BackendRegistry, Platform, SignBackend};
 use crate::config::{
-    EnvData, InstanceConfig, PcSignBackendConfig, QSignConfig, QqConfig, ServiceConfig, ServiceFile,
+    EnvData, InstanceConfig, LogConfig, LogFormat, PcSignBackendConfig, QSignConfig, QqConfig,
+    ServiceConfig, ServiceFile,
 };
 use crate::crypto::hex;
 use crate::ios::{IosAssets, IosSessionManager};
@@ -115,8 +117,20 @@ struct Cli {
     #[arg(long)]
     key: Option<String>,
 
+    /// Optional log level override (off, error, warn, info, debug, trace)
+    #[arg(long, global = true, value_name = "LEVEL")]
+    log_level: Option<log::LevelFilter>,
+
+    /// Optional log output format override (text or json)
+    #[arg(long, global = true, value_enum)]
+    log_format: Option<LogFormat>,
+
+    /// Optional log file path override (overrides config.toml log.file)
+    #[arg(long, global = true, value_name = "PATH")]
+    log_file: Option<PathBuf>,
+
     /// Enable verbose emulator / JNI / syscall debugging logs
-    #[arg(long)]
+    #[arg(long, global = true)]
     debug: bool,
 
     /// Run a local benchmark / self-test instead of starting the HTTP server
@@ -148,10 +162,46 @@ enum Action {
     },
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    let code = match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            if log::log_enabled!(target: "reqsign", log::Level::Error) {
+                log::error!(target: "reqsign", "{error:#}");
+            } else {
+                eprintln!("Error: {error:#}");
+            }
+            std::process::ExitCode::FAILURE
+        }
+    };
+    log::logger().flush();
+    code
+}
+
+fn apply_log_overrides(
+    log_cfg: &mut LogConfig,
+    level: Option<log::LevelFilter>,
+    format: Option<LogFormat>,
+    file: Option<PathBuf>,
+) {
+    if let Some(level) = level {
+        log_cfg.level = level;
+    }
+    if let Some(format) = format {
+        log_cfg.format = format;
+    }
+    if let Some(file) = file {
+        log_cfg.file = Some(file);
+    }
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Some(Action::Inspect { package }) => {
+            let mut log_cfg = LogConfig::default();
+            apply_log_overrides(&mut log_cfg, cli.log_level, cli.log_format, cli.log_file);
+            logging::init(&log_cfg, cli.debug)?;
             if ios::is_ipa_path(&package) {
                 let report = ios::inspect_ipa(&package)?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -170,6 +220,9 @@ fn main() -> Result<()> {
             qq_config,
             dtconfig,
         }) => {
+            let mut log_cfg = LogConfig::default();
+            apply_log_overrides(&mut log_cfg, cli.log_level, cli.log_format, cli.log_file);
+            logging::init(&log_cfg, cli.debug)?;
             if let Some(ipa) = source_ipa {
                 let (bin, bundle) = ios::dump_ipa(&ipa, &output)?;
                 println!(
@@ -210,6 +263,12 @@ fn main() -> Result<()> {
         mut pc_sign,
     } = ServiceFile::load(cli.config.as_deref())?;
     service.debug |= cli.debug;
+    apply_log_overrides(
+        &mut service.log,
+        cli.log_level,
+        cli.log_format,
+        cli.log_file,
+    );
     if let Some(host) = cli.host {
         service.server.host = host;
     }
@@ -218,6 +277,8 @@ fn main() -> Result<()> {
     }
     service.resolve_key(cli.key)?;
     service.validate()?;
+    logging::init(&service.log, service.debug)?;
+    service.debug = logging::runtime_debug_enabled();
 
     let pc_source_count = cli.pc_wrappers.len() + cli.pc_installers.len();
     if cli.pc_qua.is_some() && pc_source_count != 1 {
@@ -348,7 +409,7 @@ fn main() -> Result<()> {
         );
     }
     if service.share_token {
-        println!("Legacy share_token configuration uses per-account signing sessions");
+        log::info!(target: "startup", "Legacy share_token configuration uses per-account signing sessions");
     }
 
     let fallback_key = (!service.key.is_empty()).then_some(service.key.as_str());
@@ -362,8 +423,29 @@ fn main() -> Result<()> {
     let mut extracted_dirs = Vec::new();
     let mut desktop_installers = Vec::new();
     let mut ios_assets_cache: HashMap<PathBuf, IosAssets> = HashMap::new();
+    let startup = Instant::now();
+    log::info!(
+        target: "startup",
+        "Starting reqsign v{} configured_instances={} legacy_backends={} white_list={} black_list={}",
+        env!("CARGO_PKG_VERSION"),
+        instances.len(),
+        pc_sign.as_ref().map_or(0, |pc| pc.backends.len()),
+        service.white_list.len(),
+        service.black_list.len(),
+    );
 
     for instance in instances {
+        let started = Instant::now();
+        if let Some(source) = instance
+            .apk
+            .as_ref()
+            .or(instance.base_path.as_ref())
+            .or(instance.ipa.as_ref())
+            .or(instance.wrapper.as_ref())
+            .or(instance.installer.as_ref())
+        {
+            log::info!(target: "startup", "Loading instance={:?} source={:?}", instance.name, source);
+        }
         if let Some(ipa_path) = &instance.ipa {
             let families: &[IosDeviceFamily] = match instance.device.as_deref() {
                 Some(dev) if dev.eq_ignore_ascii_case("both") => {
@@ -392,6 +474,7 @@ fn main() -> Result<()> {
             }
             let mut registered_names = Vec::with_capacity(families.len());
             for &family in families {
+                let started = Instant::now();
                 let assets = load_cached_ios_assets(&mut ios_assets_cache, ipa_path)?;
                 let mgr =
                     IosSessionManager::new(service.clone(), assets, family, instance.qua.clone())
@@ -406,7 +489,7 @@ fn main() -> Result<()> {
                 };
                 let name = registry.unique_name(&base_name);
                 let backend = IosBackend::new(name.clone(), mgr, ipa_path.display().to_string());
-                print_registered_backend(backend.as_ref());
+                log_registered_backend(backend.as_ref(), started);
                 registry.register(backend)?;
                 registered_names.push(name);
             }
@@ -448,7 +531,7 @@ fn main() -> Result<()> {
                     &service,
                 )?;
             }
-            print_registered_backend(backend_arc.as_ref());
+            log_registered_backend(backend_arc.as_ref(), started);
             registry.register(backend_arc)?;
             desktop_installers.extend(extracted);
             continue;
@@ -477,7 +560,7 @@ fn main() -> Result<()> {
             }
             let backend =
                 AndroidBackend::native(name, SessionManager::new(cfg, assets), source_label)?;
-            print_registered_backend(backend.as_ref());
+            log_registered_backend(backend.as_ref(), started);
             registry.register(backend)?;
             continue;
         }
@@ -489,7 +572,7 @@ fn main() -> Result<()> {
         }
         let backend =
             AndroidBackend::dynarmic(name, SessionManager::new(cfg, assets), source_label);
-        print_registered_backend(backend.as_ref());
+        log_registered_backend(backend.as_ref(), started);
         registry.register(backend)?;
     }
 
@@ -501,6 +584,7 @@ fn main() -> Result<()> {
     }
 
     let _keep_extracted = extracted_dirs;
+    log::info!(target: "startup", "Initialized {} backends in {:.2}s", registry.len(), startup.elapsed().as_secs_f64());
     server::run_server(&service, Arc::new(registry), v2_key)
 }
 
@@ -539,16 +623,17 @@ fn load_cached_ios_assets(
     Ok(shared)
 }
 
-fn print_registered_backend(backend: &dyn SignBackend) {
+fn log_registered_backend(backend: &dyn SignBackend, started: Instant) {
     let meta = backend.meta();
-    println!(
-        "Backend [{}]: platform={} engine={} version={} qua={} source={}",
+    log::info!(target: "startup",
+        "Backend [{}]: platform={} engine={} version={} qua={} source={:?} ready_ms={:.2}",
         meta.name,
         meta.platform.as_str(),
         meta.engine,
         meta.display_version(),
         meta.protocol.qua,
-        meta.source
+        meta.source,
+        started.elapsed().as_secs_f64() * 1000.0,
     );
 }
 
@@ -558,6 +643,7 @@ fn register_legacy_pc_backend(
     ios_cache: &mut HashMap<PathBuf, IosAssets>,
     backend: PcSignBackendConfig,
 ) -> Result<()> {
+    let started = Instant::now();
     if backend.wrapper.is_some() == backend.ipa.is_some() {
         bail!("Each pc_sign.backends entry requires exactly one of `wrapper` or `ipa`");
     }
@@ -576,7 +662,7 @@ fn register_legacy_pc_backend(
                 service,
             )?
         };
-        print_registered_backend(b.as_ref());
+        log_registered_backend(b.as_ref(), started);
         registry.register_unique_qua(b)?;
     } else if let Some(ipa_path) = backend.ipa {
         let family = if let Some(dev) = backend.device.as_deref() {
@@ -600,7 +686,7 @@ fn register_legacy_pc_backend(
             mgr.protocol.version
         ));
         let b = IosBackend::new(name, mgr, ipa_path.display().to_string());
-        print_registered_backend(b.as_ref());
+        log_registered_backend(b.as_ref(), started);
         registry.register_unique_qua(b)?;
     }
     Ok(())

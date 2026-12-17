@@ -142,8 +142,7 @@ impl WindowsPcSigner {
 
         let targets = discover_windows_targets(img, &sections)?;
         if debug {
-            eprintln!(
-                "[pc-win] discovered targets: sign_rva={:#x} init_rva={:?} reg_storage_rva={:?}",
+            log::debug!(target: "pc::windows", "discovered targets: sign_rva={:#x} init_rva={:?} reg_storage_rva={:?}",
                 targets.sign_rva, targets.fekit_init_rva, targets.reg_storage_rva
             );
         }
@@ -259,7 +258,7 @@ impl WindowsPcSigner {
         if entry_point_rva != 0 {
             let dllmain_res = signer.call_win64(image_base + entry_point_rva, &[image_base, 1, 0]);
             if debug {
-                eprintln!("[pc-win] DllMain(DLL_PROCESS_ATTACH) -> {dllmain_res:?}");
+                log::debug!(target: "pc::windows", "DllMain(DLL_PROCESS_ATTACH) -> {dllmain_res:?}");
             }
         }
         Ok(signer)
@@ -521,7 +520,7 @@ extern "C" fn win_mem_invalid_hook(
         frames.join(", "),
     );
     if ctx.debug {
-        eprintln!("[pc-win] {msg}");
+        log::debug!(target: "pc::windows", "{msg}");
     }
     ctx.last_fault = Some(msg);
     false
@@ -830,7 +829,7 @@ fn dispatch_win_stub(ctx: &mut WinEmuCtx, uc: &UcX86, name: &str, a: [u64; 6]) -
                 format!("#{}", a[1])
             };
             if ctx.debug {
-                eprintln!("[pc-win] GetProcAddress({:#x}, {sym:?})", a[0]);
+                log::debug!(target: "pc::windows", "GetProcAddress({:#x}, {sym:?})", a[0]);
             }
             // Return stubs for standard Win32 APIs probed dynamically by MSVC CRT / libc++
             match sym.as_str() {
@@ -1106,8 +1105,7 @@ fn dispatch_win_stub(ctx: &mut WinEmuCtx, uc: &UcX86, name: &str, a: [u64; 6]) -
 
         _ => {
             if ctx.debug && ctx.unimpl_logged.insert(name.to_string()) {
-                eprintln!(
-                    "[pc-win] UNIMPL stub: {name} (rcx={:#x} rdx={:#x} r8={:#x} r9={:#x})",
+                log::debug!(target: "pc::windows", "UNIMPL stub: {name} (rcx={:#x} rdx={:#x} r8={:#x} r9={:#x})",
                     a[0], a[1], a[2], a[3]
                 );
             }

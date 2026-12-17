@@ -292,7 +292,7 @@ impl SyscallState {
                 Ok(path) => {
                     let r = self.vfs.access_path(&path);
                     if self.debug {
-                        eprintln!("[syscall] faccessat({:?}) = {}", path, r);
+                        log::debug!(target: "emu::syscall", "faccessat({:?}) = {}", path, r);
                     }
                     r
                 }
@@ -305,13 +305,13 @@ impl SyscallState {
                 Ok(path) => match self.vfs.open(&path, a2 as u32) {
                     Ok(fd) => {
                         if self.debug {
-                            eprintln!("[syscall] openat({:?}, 0x{:x}) = {}", path, a2, fd);
+                            log::debug!(target: "emu::syscall", "openat({:?}, 0x{:x}) = {}", path, a2, fd);
                         }
                         fd as i64
                     }
                     Err(e) => {
                         if self.debug {
-                            eprintln!("[syscall] openat({:?}, 0x{:x}) = -{}", path, a2, e);
+                            log::debug!(target: "emu::syscall", "openat({:?}, 0x{:x}) = -{}", path, a2, e);
                         }
                         -e
                     }
@@ -373,7 +373,7 @@ impl SyscallState {
             93 | 94 => {
                 self.stop_reason = Some(format!("guest requested exit with status {}", a0 as i32));
                 if self.debug {
-                    eprintln!("[syscall] exit({})", a0);
+                    log::debug!(target: "emu::syscall", "exit({})", a0);
                 }
                 let _ = uc.emu_stop();
                 0
@@ -415,7 +415,7 @@ impl SyscallState {
                 self.stop_reason =
                     Some(format!("guest called {name} with signal {}", signal as i32));
                 if self.debug {
-                    eprintln!("[syscall] {name}({a0}, {a1}, {a2})");
+                    log::debug!(target: "emu::syscall", "{name}({a0}, {a1}, {a2})");
                 }
                 let _ = uc.emu_stop();
                 0
@@ -545,7 +545,7 @@ impl SyscallState {
                             }
                         }
                         if self.debug {
-                            eprintln!("[syscall] mmap(len=0x{:x}, fd={}) = 0x{:x}", len, fd, addr);
+                            log::debug!(target: "emu::syscall", "mmap(len=0x{:x}, fd={}) = 0x{:x}", len, fd, addr);
                         }
                         addr as i64
                     }
@@ -611,8 +611,7 @@ impl SyscallState {
             // clone -> return -EPERM or log (pthread_create is hooked at libc level too if needed)
             220 => {
                 if self.debug {
-                    eprintln!(
-                        "[syscall] clone(flags=0x{:x}, stack=0x{:x}) -> EPERM",
+                    log::debug!(target: "emu::syscall", "clone(flags=0x{:x}, stack=0x{:x}) -> EPERM",
                         a0, a1
                     );
                 }
@@ -620,8 +619,7 @@ impl SyscallState {
             }
             _ => {
                 if self.debug {
-                    eprintln!(
-                        "[syscall] UNHANDLED nr={} (a0=0x{:x}, a1=0x{:x}, a2=0x{:x})",
+                    log::debug!(target: "emu::syscall", "UNHANDLED nr={} (a0=0x{:x}, a1=0x{:x}, a2=0x{:x})",
                         original_nr, a0, a1, a2
                     );
                 }
@@ -726,8 +724,16 @@ impl SyscallState {
                 bytes.len() as i64
             }
             OpenFileKind::DevNull { is_stdio } => {
-                if *is_stdio && self.debug && !bytes.is_empty() {
-                    eprint!("[guest stdout] {}", String::from_utf8_lossy(&bytes));
+                if *is_stdio
+                    && self.debug
+                    && !bytes.is_empty()
+                    && log::log_enabled!(target: "guest::stdout", log::Level::Debug)
+                {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let trimmed = text.trim_end_matches(['\r', '\n']);
+                    if !trimmed.is_empty() {
+                        log::debug!(target: "guest::stdout", "{trimmed:?}");
+                    }
                 }
                 bytes.len() as i64
             }

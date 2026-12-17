@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use tempfile::TempDir;
 
 const MAX_MANIFEST_SIZE: u64 = 64 * 1024;
@@ -41,6 +42,7 @@ impl ExtractedInstaller {
 }
 
 pub(crate) fn extract(path: &Path, configured_qua: Option<&str>) -> Result<ExtractedInstaller> {
+    let started = Instant::now();
     let (platform, manifest_platform) = Installer::kind(path).with_context(|| {
         format!(
             "Unsupported PC installer {} (expected .deb, .exe, or .dmg)",
@@ -59,7 +61,7 @@ pub(crate) fn extract(path: &Path, configured_qua: Option<&str>) -> Result<Extra
     let cache = match cache::Entry::for_source(&path, platform) {
         Ok(cache) => cache,
         Err(error) => {
-            eprintln!("[installer] cache unavailable: {error:#}");
+            log::warn!(target: "installer", "Cache unavailable: {error:#}");
             None
         }
     };
@@ -71,14 +73,15 @@ pub(crate) fn extract(path: &Path, configured_qua: Option<&str>) -> Result<Extra
         }) {
             Ok(Some(qua)) => {
                 check_qua(configured_qua, &qua)?;
-                println!("[installer] cached assets: {}", path.display());
+                log::info!(target: "installer", "Cached assets: {} elapsed_ms={:.2}", path.display(), started.elapsed().as_secs_f64()*1000.0);
                 return Ok(ExtractedInstaller { directory, qua });
             }
             Ok(None) => {}
-            Err(error) => eprintln!("[installer] rebuilding cached assets: {error:#}"),
+            Err(error) => log::warn!(target: "installer", "Rebuilding cached assets: {error:#}"),
         }
     }
 
+    log::info!(target: "installer", "Extracting QQ signing assets from {}", path.display());
     let mut installer = Installer::open_source(path.clone(), platform, manifest_platform)?;
     let mut manifest = File::create(directory.path().join("package.json"))?;
     let mut wrapper = File::create(directory.path().join("wrapper.node"))?;
@@ -93,8 +96,9 @@ pub(crate) fn extract(path: &Path, configured_qua: Option<&str>) -> Result<Extra
     if let Some(cache) = &cache
         && let Err(error) = cache.store(&path, directory.path())
     {
-        eprintln!("[installer] could not cache assets: {error:#}");
+        log::warn!(target: "installer", "Could not cache assets: {error:#}");
     }
+    log::info!(target: "installer", "Extracted QQ signing assets from {} elapsed_ms={:.2}", path.display(), started.elapsed().as_secs_f64()*1000.0);
     Ok(ExtractedInstaller { directory, qua })
 }
 

@@ -1,23 +1,24 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use mio::{Events, Interest, Poll, Token, Waker};
 use percent_encoding::percent_decode_str;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
 use crate::backend::android::AndroidBackend;
 use crate::backend::{BackendError, BackendRegistry, RegisterInput, SignBackend, SignInput};
-use crate::config::{AccountPolicy, ProtocolConfig, ServerConfig, ServiceConfig};
+use crate::config::{AccountPolicy, LogConfig, ProtocolConfig, ServerConfig, ServiceConfig};
 use crate::crypto::{crypt, hex};
 use crate::qsec::jni_impl::SsoPacket;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 use crate::session::SessionManager;
 
+mod access;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 pub(crate) mod native_worker;
 mod pc_sign;
@@ -120,42 +121,54 @@ pub(crate) fn run_server(
         "disabled"
     };
     let server_key = config.key.clone();
-    serve(&config.server, auth_mode, registry.len(), move |request| {
-        if request.method == "POST" && request.path == "/api/sign/sec-sign" {
-            let auth = request.headers.get("authorization").map(String::as_str);
-            let api_key = request.headers.get("x-api-key").map(String::as_str);
-            return gateway.sign(auth, api_key, &request.body);
-        }
-        if request.method == "GET" && request.path == "/api/sign/backends" {
-            let auth = request.headers.get("authorization").map(String::as_str);
-            let api_key = request.headers.get("x-api-key").map(String::as_str);
-            return gateway.list_backends(auth, api_key);
-        }
-        route_request(request, &registry, &server_key, &account_policy)
-    })
+    serve(
+        &config.server,
+        &config.log,
+        auth_mode,
+        registry.len(),
+        move |request, access| {
+            if request.method == "POST" && request.path == "/api/sign/sec-sign" {
+                let auth = request.headers.get("authorization").map(String::as_str);
+                let api_key = request.headers.get("x-api-key").map(String::as_str);
+                return gateway.sign(auth, api_key, &request.body, access);
+            }
+            if request.method == "GET" && request.path == "/api/sign/backends" {
+                let auth = request.headers.get("authorization").map(String::as_str);
+                let api_key = request.headers.get("x-api-key").map(String::as_str);
+                return gateway.list_backends(auth, api_key);
+            }
+            route_request(request, &registry, &server_key, &account_policy, access)
+        },
+    )
 }
 
 fn serve(
     config: &ServerConfig,
+    logging: &LogConfig,
     auth_mode: &str,
     backend_count: usize,
-    route: impl Fn(&HttpRequest) -> (u16, Vec<u8>) + Send + Sync + 'static,
+    route: impl Fn(&HttpRequest, &mut access::Context) -> (u16, Vec<u8>) + Send + Sync + 'static,
 ) -> Result<()> {
     let bind_addr = if config.host.contains(':') && !config.host.starts_with('[') {
         format!("[{}]:{}", config.host, config.port)
     } else {
         format!("{}:{}", config.host, config.port)
     };
-    let listener = TcpListener::bind(&bind_addr)?;
+    let listener = TcpListener::bind(&bind_addr)
+        .with_context(|| format!("Bind HTTP listener to {bind_addr}"))?;
     let num_workers = config.workers.max(4);
 
-    println!(
-        "reqsign v{} listening on http://{} (workers={}, backends={}, auth={})",
+    log::info!(target: "server",
+        "reqsign v{} listening on http://{} (workers={}, backends={}, auth={}, log_format={}, access_log={}, health_log={}, slow_ms={})",
         env!("CARGO_PKG_VERSION"),
-        bind_addr,
+        listener.local_addr()?,
         num_workers,
         backend_count,
-        auth_mode
+        auth_mode,
+        logging.format.as_str(),
+        logging.access,
+        logging.access && logging.health,
+        logging.slow_ms,
     );
 
     listener.set_nonblocking(true)?;
@@ -173,13 +186,14 @@ fn serve(
         let route = Arc::clone(&route);
         let return_to_poll = return_to_poll.clone();
         let wake = Arc::clone(&wake);
+        let logging = logging.clone();
         std::thread::Builder::new()
             .name(format!("http-worker-{}", i))
             .spawn(move || {
                 let mut tmp = [0; 4096];
                 loop {
                     let mut connection = queue.next();
-                    if handle_request(&mut connection, &mut tmp, &*route)
+                    if handle_request(&mut connection, &mut tmp, &logging, &*route)
                         && (return_to_poll.send(connection).is_err() || wake.wake().is_err())
                     {
                         break;
@@ -204,7 +218,7 @@ fn serve(
             match event.token() {
                 LISTENER_TOKEN => loop {
                     match listener.accept() {
-                        Ok((stream, _)) => {
+                        Ok((stream, peer)) => {
                             let stream = TcpStream::from(stream);
                             let _ = stream.set_nodelay(true);
                             let _ = stream.set_read_timeout(Some(HTTP_IDLE_TIMEOUT));
@@ -214,13 +228,15 @@ fn serve(
                                 Connection {
                                     stream,
                                     buffer: Vec::new(),
+                                    peer,
+                                    queued_at: Instant::now(),
                                 },
                             );
                         }
                         Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                         Err(err) => {
-                            eprintln!("[server] accept error: {err}");
+                            log::warn!(target: "server", "Accept failed: {err}");
                             break;
                         }
                     }
@@ -251,6 +267,8 @@ fn serve(
 struct Connection {
     stream: TcpStream,
     buffer: Vec<u8>,
+    peer: SocketAddr,
+    queued_at: Instant,
 }
 
 #[derive(Default)]
@@ -270,7 +288,8 @@ impl RequestQueue {
         }
     }
 
-    fn push(&self, connection: Connection) {
+    fn push(&self, mut connection: Connection) {
+        connection.queued_at = Instant::now();
         self.connections.lock().unwrap().push_back(connection);
         self.available.notify_one();
     }
@@ -280,6 +299,7 @@ struct IdleSocket {
     stream: mio::net::TcpStream,
     buffer: Vec<u8>,
     parked: Instant,
+    peer: SocketAddr,
 }
 
 struct IdleConnections {
@@ -306,6 +326,7 @@ impl IdleConnections {
                     stream,
                     buffer: connection.buffer,
                     parked: Instant::now(),
+                    peer: connection.peer,
                 },
             );
         }
@@ -319,6 +340,8 @@ impl IdleConnections {
         Some(Connection {
             stream,
             buffer: socket.buffer,
+            peer: socket.peer,
+            queued_at: Instant::now(),
         })
     }
 
@@ -336,28 +359,40 @@ impl IdleConnections {
 fn handle_request(
     connection: &mut Connection,
     tmp: &mut [u8; 4096],
-    route: &impl Fn(&HttpRequest) -> (u16, Vec<u8>),
+    logging: &LogConfig,
+    route: &impl Fn(&HttpRequest, &mut access::Context) -> (u16, Vec<u8>),
 ) -> bool {
+    let mut request_log = access::RequestLog::new(logging, connection.peer, connection.queued_at);
     let stream = &mut connection.stream;
     let req = match read_http_request(stream, &mut connection.buffer, tmp) {
         Ok(Some(request)) => request,
         Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-            let _ = write_json_response(
-                stream,
-                400,
-                false,
-                &ApiResult {
-                    code: 1,
-                    msg: "Bad HTTP request".to_string(),
-                    data: Value::Null,
-                },
-            );
+            log::debug!(target: "server", "Invalid HTTP request from {}: {err}", connection.peer);
+            let payload = serde_json::to_vec(&ApiResult {
+                code: 1,
+                msg: "Bad HTTP request".to_string(),
+                data: Value::Null,
+            })
+            .unwrap_or_default();
+            let write_err = write_raw_json_response(stream, 400, false, &payload)
+                .err()
+                .map(|error| format!("write response failed: {error:#}"));
+            request_log.finish(None, 400, &payload, write_err.as_deref());
             return false;
         }
-        _ => return false,
+        Ok(None) => return false,
+        Err(error) => {
+            log::debug!(target: "server", "Read failed from {}: {error}", connection.peer);
+            return false;
+        }
     };
-    let (status, payload) = route(&req);
-    write_raw_json_response(stream, status, req.keep_alive, &payload).is_ok() && req.keep_alive
+    let (status, payload) = route(&req, &mut request_log.context);
+    let write_err = write_raw_json_response(stream, status, req.keep_alive, &payload)
+        .err()
+        .map(|error| format!("write response failed: {error:#}"));
+    let sent = write_err.is_none();
+    request_log.finish(Some(&req), status, &payload, write_err.as_deref());
+    sent && req.keep_alive
 }
 
 fn read_http_request(
@@ -596,16 +631,6 @@ fn parse_form_urlencoded(s: &str, out: &mut HashMap<String, String>) {
     }
 }
 
-fn write_json_response<T: Serialize>(
-    stream: &mut TcpStream,
-    status: u16,
-    keep_alive: bool,
-    body: &T,
-) -> Result<()> {
-    let json_bytes = serde_json::to_vec(body)?;
-    write_raw_json_response(stream, status, keep_alive, &json_bytes)
-}
-
 fn write_raw_json_response(
     stream: &mut TcpStream,
     status: u16,
@@ -661,7 +686,13 @@ fn err_json(code: i32, msg: impl Into<String>, data: Value) -> (u16, Vec<u8>) {
     (200, body)
 }
 
-fn map_backend_err(err: BackendError) -> (u16, Vec<u8>) {
+fn map_backend_err(instance: Option<&str>, err: BackendError) -> (u16, Vec<u8>) {
+    let instance = instance.unwrap_or("-");
+    if matches!(err, BackendError::Internal(_)) {
+        log::error!(target: "backend", "instance={instance:?}: {err}");
+    } else if matches!(err, BackendError::Timeout(_)) {
+        log::warn!(target: "backend", "instance={instance:?}: {err}");
+    }
     err_json(err.qsign_code(), err.to_string(), Value::Null)
 }
 
@@ -737,6 +768,7 @@ fn route_request(
     registry: &BackendRegistry,
     server_key: &str,
     account_policy: &AccountPolicy,
+    access: &mut access::Context,
 ) -> (u16, Vec<u8>) {
     let method = req.method.as_str();
     let mut params = req.merged_params();
@@ -762,6 +794,15 @@ fn route_request(
         return unauthorized_api_json();
     }
 
+    let command = params.get("cmd").map(String::as_str).or_else(|| {
+        matches!(
+            path,
+            "/energy" | "/custom_energy" | "/get_byte" | "/get_tlv553"
+        )
+        .then(|| params.get("data").map(String::as_str))
+        .flatten()
+    });
+    access.account(params.get("uin").and_then(|uin| uin.parse().ok()), command);
     if matches!(
         path,
         "/register"
@@ -786,7 +827,7 @@ fn route_request(
             return err_json(-1, "invalid uin", Value::Null);
         };
         if let Err(denial) = account_policy.check(uin) {
-            return map_backend_err(denial.into());
+            return map_backend_err(None, denial.into());
         }
     }
 
@@ -795,7 +836,7 @@ fn route_request(
             return err_json(1, "Conflicting instance selectors.", Value::Null);
         }
         return match registry.resolve_instance(name, &params) {
-            Some(backend) => dispatch_backend(method, path, &params, backend.as_ref()),
+            Some(backend) => dispatch_backend(method, path, &params, backend.as_ref(), access),
             None => (
                 404,
                 err_json(404, format!("Unknown QQ instance {name:?}."), Value::Null).1,
@@ -857,7 +898,7 @@ fn route_request(
     }
 
     match registry.select_for_request(path, &params) {
-        Ok(backend) => dispatch_backend(method, path, &params, backend.as_ref()),
+        Ok(backend) => dispatch_backend(method, path, &params, backend.as_ref(), access),
         Err(message) => err_json(1, message, Value::Null),
     }
 }
@@ -867,7 +908,9 @@ fn dispatch_backend(
     path: &str,
     params: &HashMap<String, String>,
     backend: &dyn SignBackend,
+    access: &mut access::Context,
 ) -> (u16, Vec<u8>) {
+    access.backend(&backend.meta().name);
     backend.inc_requests();
     if path != "/profile"
         && let Some(reply) = backend.route_native_qsign(method, path, params)
@@ -1011,7 +1054,7 @@ fn handle_register(params: &HashMap<String, String>, backend: &dyn SignBackend) 
             "",
         ),
         Ok(false) => ok_json("Instance loaded successfully.", ""),
-        Err(e) => map_backend_err(e),
+        Err(e) => map_backend_err(Some(&backend.meta().name), e),
     }
 }
 
@@ -1025,7 +1068,7 @@ fn handle_destroy(params: &HashMap<String, String>, backend: &dyn SignBackend) -
     match backend.destroy(uin) {
         Ok(true) => ok_json("Instance destroyed successfully.", ""),
         Ok(false) => err_json(1, "Instance does not exist.", Value::Null),
-        Err(e) => map_backend_err(e),
+        Err(e) => map_backend_err(Some(&backend.meta().name), e),
     }
 }
 
@@ -1084,7 +1127,7 @@ fn handle_sign(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (
                 request_callback: res.callbacks,
             },
         ),
-        Err(e) => map_backend_err(e),
+        Err(e) => map_backend_err(Some(&backend.meta().name), e),
     }
 }
 
@@ -1200,7 +1243,7 @@ fn handle_energy(params: &HashMap<String, String>, backend: &dyn SignBackend) ->
     let guid = params.get("guid").map(String::as_str).unwrap_or("");
     match backend.energy(uin, data, &salt, android_id, guid) {
         Ok(out) => ok_json("success", hex::encode_lower(&out)),
-        Err(e) => map_backend_err(e),
+        Err(e) => map_backend_err(Some(&backend.meta().name), e),
     }
 }
 
@@ -1230,7 +1273,7 @@ fn handle_custom_energy(
     let guid = params.get("guid").map(String::as_str).unwrap_or("");
     match backend.custom_energy(uin, data, &salt, android_id, guid) {
         Ok(out) => ok_json("success", hex::encode_lower(&out)),
-        Err(e) => map_backend_err(e),
+        Err(e) => map_backend_err(Some(&backend.meta().name), e),
     }
 }
 
@@ -1256,7 +1299,7 @@ fn handle_get_byte(params: &HashMap<String, String>, backend: &dyn SignBackend) 
     let android_id = params.get("android_id").map(String::as_str).unwrap_or("");
     match backend.get_byte(uin, data, &salt, android_id, guid) {
         Ok(out) => ok_json("success", hex::encode_lower(&out)),
-        Err(e) => map_backend_err(e),
+        Err(e) => map_backend_err(Some(&backend.meta().name), e),
     }
 }
 
@@ -1287,7 +1330,7 @@ fn handle_submit(params: &HashMap<String, String>, backend: &dyn SignBackend) ->
     let guid = params.get("guid").map(String::as_str).unwrap_or("");
     match backend.submit(uin, cmd, &buffer, callback_id, android_id, guid) {
         Ok(packets) => ok_json("submit success", packets),
-        Err(e) => map_backend_err(e),
+        Err(e) => map_backend_err(Some(&backend.meta().name), e),
     }
 }
 
@@ -1306,7 +1349,7 @@ fn handle_request_token(
     let qimei36 = request_qimei36(params);
     match backend.request_token(uin, android_id, guid, qimei36) {
         Ok(packets) => ok_json("submit success", packets),
-        Err(e) => map_backend_err(e),
+        Err(e) => map_backend_err(Some(&backend.meta().name), e),
     }
 }
 
@@ -1340,7 +1383,7 @@ fn handle_friend_sign(
     let guid = params.get("guid").map(String::as_str).unwrap_or("");
     match backend.friend_sign(uin, add_uin, source, sub_source, android_id, guid) {
         Ok(out) => ok_json("success", hex::encode_lower(&out)),
-        Err(e) => map_backend_err(e),
+        Err(e) => map_backend_err(Some(&backend.meta().name), e),
     }
 }
 
@@ -1374,7 +1417,7 @@ fn handle_group_sign(
     let guid = params.get("guid").map(String::as_str).unwrap_or("");
     match backend.group_sign(uin, group_uin, source, sub_source, android_id, guid) {
         Ok(out) => ok_json("success", hex::encode_lower(&out)),
-        Err(e) => map_backend_err(e),
+        Err(e) => map_backend_err(Some(&backend.meta().name), e),
     }
 }
 
@@ -1385,7 +1428,7 @@ fn handle_cmd_whitelist(
     let uin = params.get("uin").and_then(|s| s.parse::<i64>().ok());
     match backend.cmd_whitelist(uin) {
         Ok(list) => ok_json("success", json!({ "list": list })),
-        Err(e) => map_backend_err(e),
+        Err(e) => map_backend_err(Some(&backend.meta().name), e),
     }
 }
 
@@ -1401,7 +1444,7 @@ fn handle_est(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (u
     let qimei36 = request_qimei36(params);
     match backend.est(uin, android_id, guid, qimei36) {
         Ok(out) => ok_json("success", hex::encode_lower(&out)),
-        Err(e) => map_backend_err(e),
+        Err(e) => map_backend_err(Some(&backend.meta().name), e),
     }
 }
 
@@ -1429,7 +1472,7 @@ fn handle_lite_sign(params: &HashMap<String, String>, backend: &dyn SignBackend)
     let qimei36 = request_qimei36(params);
     match backend.lite_sign(uin, cmd, &buffer, android_id, guid, qimei36) {
         Ok(out) => ok_json("success", hex::encode_lower(&out)),
-        Err(e) => map_backend_err(e),
+        Err(e) => map_backend_err(Some(&backend.meta().name), e),
     }
 }
 
@@ -1449,7 +1492,7 @@ fn handle_attach(params: &HashMap<String, String>, backend: &dyn SignBackend) ->
     let guid = params.get("guid").map(String::as_str).unwrap_or("");
     match backend.attach(uin, cmd, sub_cmd, android_id, guid) {
         Ok(out) => ok_json("success", hex::encode_lower(&out)),
-        Err(e) => map_backend_err(e),
+        Err(e) => map_backend_err(Some(&backend.meta().name), e),
     }
 }
 
@@ -1470,7 +1513,7 @@ fn handle_tlv553(params: &HashMap<String, String>, backend: &dyn SignBackend) ->
     let guid = params.get("guid").map(String::as_str).unwrap_or("");
     match backend.tlv553(uin, data, android_id, guid) {
         Ok(out) => ok_json("success", hex::encode_lower(&out)),
-        Err(e) => map_backend_err(e),
+        Err(e) => map_backend_err(Some(&backend.meta().name), e),
     }
 }
 
@@ -1853,7 +1896,13 @@ mod tests {
 
         for path in ["/health", "/ping"] {
             let req = make_req("GET", path, &[], b"");
-            let (status, _) = route_request(&req, &reg, secret, &AccountPolicy::default());
+            let (status, _) = route_request(
+                &req,
+                &reg,
+                secret,
+                &AccountPolicy::default(),
+                &mut access::Context::default(),
+            );
             assert_eq!(status, 200, "GET {path} should bypass auth");
         }
 
@@ -1868,7 +1917,13 @@ mod tests {
             ("POST", "/destroy"),
         ] {
             let req = make_req(method, target, &[], b"");
-            let (status, body) = route_request(&req, &reg, secret, &AccountPolicy::default());
+            let (status, body) = route_request(
+                &req,
+                &reg,
+                secret,
+                &AccountPolicy::default(),
+                &mut access::Context::default(),
+            );
             assert_eq!(status, 401, "{method} {target} should require auth");
             let parsed: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(parsed["code"], 401);
@@ -1884,7 +1939,13 @@ mod tests {
             make_req("GET", "/instances", &[("X-API-Key", "top-secret")], b""),
             make_req("GET", "/instances?key=top-secret", &[], b""),
         ] {
-            let (status, body) = route_request(&req, &reg, secret, &AccountPolicy::default());
+            let (status, body) = route_request(
+                &req,
+                &reg,
+                secret,
+                &AccountPolicy::default(),
+                &mut access::Context::default(),
+            );
             assert_eq!(status, 200);
             let parsed: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(parsed["code"], 0);
@@ -1935,7 +1996,13 @@ mod tests {
                     format!("{endpoint}?uin={uin}&instance=linux-test"),
                 ] {
                     let req = make_req("GET", &path, &[], b"");
-                    let (status, body) = route_request(&req, &registry, "", &policy);
+                    let (status, body) = route_request(
+                        &req,
+                        &registry,
+                        "",
+                        &policy,
+                        &mut access::Context::default(),
+                    );
                     let reply: Value = serde_json::from_slice(&body).unwrap();
                     assert_eq!(status, 200, "{path}");
                     assert_eq!(reply["code"], 1, "{path}");
@@ -1950,7 +2017,13 @@ mod tests {
             &json_headers,
             br#"{"uin":10,"cmd":"test","seq":1,"buffer":"00"}"#,
         );
-        let (status, body) = route_request(&allowed, &registry, "", &policy);
+        let (status, body) = route_request(
+            &allowed,
+            &registry,
+            "",
+            &policy,
+            &mut access::Context::default(),
+        );
         assert_eq!(status, 200);
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["code"], 0);
 
@@ -1960,15 +2033,36 @@ mod tests {
             &json_headers,
             br#"{"uin":20,"cmd":"test","seq":1,"buffer":"00"}"#,
         );
-        let (_, body) = route_request(&denied, &registry, "", &policy);
+        let (_, body) = route_request(
+            &denied,
+            &registry,
+            "",
+            &policy,
+            &mut access::Context::default(),
+        );
         let reply: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(reply["code"], 1);
         assert_eq!(reply["msg"], "Blacklist uin.");
-        assert_eq!(route_request(&denied, &registry, "secret", &policy).0, 401);
+        assert_eq!(
+            route_request(
+                &denied,
+                &registry,
+                "secret",
+                &policy,
+                &mut access::Context::default()
+            )
+            .0,
+            401
+        );
 
         for path in ["/health", "/ping", "/instances"] {
-            let (status, body) =
-                route_request(&make_req("GET", path, &[], b""), &registry, "", &policy);
+            let (status, body) = route_request(
+                &make_req("GET", path, &[], b""),
+                &registry,
+                "",
+                &policy,
+                &mut access::Context::default(),
+            );
             assert_eq!(status, 200);
             assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["code"], 0);
         }
@@ -2079,7 +2173,13 @@ mod tests {
             &[],
             b"",
         );
-        let (st, body) = route_request(&req, &reg, "", &AccountPolicy::default());
+        let (st, body) = route_request(
+            &req,
+            &reg,
+            "",
+            &AccountPolicy::default(),
+            &mut access::Context::default(),
+        );
         assert_eq!(st, 200);
         let parsed: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["code"], 0);
@@ -2115,7 +2215,13 @@ mod tests {
             &[],
             b"",
         );
-        let (st, body) = route_request(&req_pad, &reg, "", &AccountPolicy::default());
+        let (st, body) = route_request(
+            &req_pad,
+            &reg,
+            "",
+            &AccountPolicy::default(),
+            &mut access::Context::default(),
+        );
         assert_eq!(st, 200);
         let parsed: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["data"]["device"]["os"], "ANDROID");
@@ -2128,7 +2234,13 @@ mod tests {
             &[("Content-Type", "application/json")],
             br#"{"platform":"mac","version":"55173"}"#,
         );
-        let (st, body) = route_request(&req_mac, &reg, "", &AccountPolicy::default());
+        let (st, body) = route_request(
+            &req_mac,
+            &reg,
+            "",
+            &AccountPolicy::default(),
+            &mut access::Context::default(),
+        );
         assert_eq!(st, 200);
         let parsed: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["data"]["device"]["os"], "Mac");
@@ -2140,7 +2252,13 @@ mod tests {
 
         // 4) Non-matching platform returns error cleanly
         let req_miss = make_req("GET", "/profile?platform=windows&version=9.9.35", &[], b"");
-        let (_, body) = route_request(&req_miss, &reg, "", &AccountPolicy::default());
+        let (_, body) = route_request(
+            &req_miss,
+            &reg,
+            "",
+            &AccountPolicy::default(),
+            &mut access::Context::default(),
+        );
         let parsed: Value = serde_json::from_slice(&body).unwrap();
         assert_ne!(parsed["code"], 0);
     }

@@ -141,11 +141,36 @@ The example permits account `123456789`. An empty `white_list` allows all accoun
 
 - `--config PATH`: path to the service config file (default: `./config.toml`).
 - `--host HOST` / `--port PORT` / `--key SECRET`: override listen host (e.g. `0.0.0.0`), port, and API key.
+- `--log-level LEVEL` / `--log-format text|json` / `--log-file PATH`: override log level, output format, and log file path.
 - `--backend auto|native|dynarmic`: select Android execution mode (`auto` uses the built-in pure-Rust native ARM64 loader on ARM64 Linux for ARM64 APKs and Dynarmic JIT elsewhere; zero external runtime `.so` files required).
 - `--ios-device both|iphone|ipad`: choose which iOS device families to load for CLI `--ipa` (default: `both`).
 - `--pc-installer PATH` loads a PC `.deb`, `.exe`, or `.dmg`. Repeat it to load multiple instances. `--pc-qua QUA` checks the detected QUA when specifying a single installer.
 
 PC installers are extracted directly to obtain `package.json` and `wrapper.node`. Debian and solid 7z archives decode both requested files in one pass. Subsequent starts reuse the extracted files from a cache keyed by the SHA-256 of the installer. The cache lives in `reqsign/pc-installers-v1` under `XDG_CACHE_HOME` (default `~/.cache` on Linux, `~/Library/Caches` on macOS, or `LOCALAPPDATA` on Windows). Cache entries are checked when read, and damaged entries are rebuilt automatically.
+
+## Logging
+
+Service logs include a UTC timestamp, severity, component, process ID, and request ID (`req=<id>`) while handling HTTP requests (including across ARM64 native worker processes). Startup logs report instance readiness, installer extraction or cache hits, and the HTTP listener configuration. Runtime logs cover session lifecycle, backend errors/timeouts, native worker exit status/signals, and thread panics.
+
+```toml
+[log]
+level = "info"
+# filter = "access=warn,session=debug"
+format = "text"     # "text" or "json"
+color = "auto"      # "auto", "always", or "never" (stderr only; files never include ANSI escapes)
+stderr = true       # may be set to false when `file` is configured
+access = true
+health = false
+slow_ms = 2000      # warn when total request duration >= slow_ms (0 disables)
+# file = "logs/reqsign.log"
+max_size_mb = 50    # rotate when the file reaches this size in MiB (0 disables)
+max_files = 5       # rotated backups to keep (<file>.1 .. <file>.N)
+```
+
+- `level` accepts `off`, `error`, `warn`, `info`, `debug`, and `trace`. `--debug` and the top-level `debug = true` raise the default level to at least `debug`. Optional `filter` sets per-component rules in `config.toml`; `RUST_LOG` (e.g. `RUST_LOG=info,access=warn`) overrides both. CLI flags `--log-level`, `--log-format`, and `--log-file` override the corresponding settings.
+- Logs go to stderr by default (colored automatically on TTYs unless `NO_COLOR` is set or `color = "never"`). Set `file` to also append to a file with built-in size-based rotation and automatic reopen after external `logrotate` or multi-process rotation. Relative paths resolve against the config file directory.
+- With `format = "json"`, logs are emitted as single-line JSON objects (JSON Lines) with native structured fields on `access` entries. In `text` format, control characters and newlines are escaped to prevent log injection.
+- With `access = true`, entries include the request ID, TCP peer, method, path, HTTP status, application code, selected instance, account UIN and command (or energy `data`) when available, body sizes, queue and total durations, response write status, slow flag, and error summary on failures. Queries, authentication headers, and raw bodies are omitted. Successful `GET /health` and `GET /ping` probes are included when `health = true`.
 
 ## HTTP API Reference
 

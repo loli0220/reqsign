@@ -775,8 +775,7 @@ impl MacPcSigner {
         let (t_va, t_sz) = text_sect.context("Missing __TEXT.__text in macOS wrapper.node")?;
         let targets = discover_macos_arm64_targets(img, t_va, t_sz)?;
         if debug {
-            eprintln!(
-                "[pc-mac] discovered targets: sign={:#x} init={:?} reg_storage={:?} reg_chan={:?}",
+            log::debug!(target: "pc::macos", "discovered targets: sign={:#x} init={:?} reg_storage={:?} reg_chan={:?}",
                 targets.sign_va,
                 targets.fekit_init_va,
                 targets.reg_storage_va,
@@ -968,8 +967,7 @@ impl MacPcSigner {
             )?;
         }
         if debug {
-            eprintln!(
-                "[pc-mac] parsed {} internal ObjC classes",
+            log::debug!(target: "pc::macos", "parsed {} internal ObjC classes",
                 int_classes.len()
             );
         }
@@ -988,8 +986,7 @@ impl MacPcSigner {
             }
         }
         if debug {
-            eprintln!(
-                "[pc-mac] found {} FEKit __mod_init_func initializers",
+            log::debug!(target: "pc::macos", "found {} FEKit __mod_init_func initializers",
                 fekit_inits.len()
             );
         }
@@ -1089,7 +1086,7 @@ impl MacPcSigner {
             self.uc.write_u64(arg_struct + 32, s_guid)?;
             let init_res = self.call_arm64(IMAGE_BASE + init_va, &[arg_struct]);
             if self.ctx.debug {
-                eprintln!("[pc-mac] fekit_init -> {init_res:?}");
+                log::debug!(target: "pc::macos", "fekit_init -> {init_res:?}");
             }
             self.ctx.heap.free(arg_struct);
             self.ctx.heap.free(s_empty);
@@ -1692,7 +1689,7 @@ extern "C" fn mac_mem_invalid_hook(
         lr.saturating_sub(ctx.image_base)
     );
     if ctx.debug {
-        eprintln!("[pc-mac] {msg}");
+        log::debug!(target: "pc::macos", "{msg}");
     }
     ctx.last_fault = Some(msg);
     false
@@ -3018,8 +3015,7 @@ fn dispatch_mac_stub(
 
         _ => {
             if ctx.debug && ctx.unimpl_logged.insert(name.to_string()) {
-                eprintln!(
-                    "[pc-mac] UNIMPL stub: {name} (x0={:#x} x1={:#x} x2={:#x} x3={:#x})",
+                log::debug!(target: "pc::macos", "UNIMPL stub: {name} (x0={:#x} x1={:#x} x2={:#x} x3={:#x})",
                     a[0], a[1], a[2], a[3]
                 );
             }
@@ -3101,7 +3097,7 @@ fn dispatch_objc_msg_send(
                     .unimpl_logged
                     .insert(format!("+[{}.{}]", info.name, sel))
                 {
-                    eprintln!("[pc-mac] UNIMPL class method +[{} {}]", info.name, sel);
+                    log::debug!(target: "pc::macos", "UNIMPL class method +[{} {}]", info.name, sel);
                 }
                 return 0;
             }
@@ -3131,7 +3127,7 @@ fn dispatch_objc_msg_send(
                     .unimpl_logged
                     .insert(format!("-[{}.{}]", info.name, sel))
                 {
-                    eprintln!("[pc-mac] UNIMPL instance method -[{} {}]", info.name, sel);
+                    log::debug!(target: "pc::macos", "UNIMPL instance method -[{} {}]", info.name, sel);
                 }
                 0
             }
@@ -3222,7 +3218,7 @@ fn dispatch_objc_msg_send(
     }
 
     if ctx.unimpl_logged.insert(format!("OBJ:{receiver:#x}:{sel}")) {
-        eprintln!("[pc-mac] UNIMPL objc_msgSend({receiver:#x}, {sel:?})");
+        log::debug!(target: "pc::macos", "UNIMPL objc_msgSend({receiver:#x}, {sel:?})");
     }
     0
 }
@@ -3389,7 +3385,7 @@ fn dispatch_ext_class_method(
         ("NSNull", "null") => ctx.alloc_synth(SyntheticObj::Null),
         _ => {
             if ctx.unimpl_logged.insert(format!("+[{cls} {sel}]")) {
-                eprintln!("[pc-mac] UNIMPL ext class method +[{cls} {sel}]");
+                log::debug!(target: "pc::macos", "UNIMPL ext class method +[{cls} {sel}]");
             }
             0
         }
@@ -3529,7 +3525,7 @@ fn dispatch_nsstring_method(
         }
         _ => {
             if ctx.unimpl_logged.insert(format!("-[NSString {sel}]")) {
-                eprintln!("[pc-mac] UNIMPL -[NSString {sel}]");
+                log::debug!(target: "pc::macos", "UNIMPL -[NSString {sel}]");
             }
             0
         }
@@ -3616,7 +3612,7 @@ fn dispatch_nsdata_method(
         }
         _ => {
             if ctx.unimpl_logged.insert(format!("-[NSData {sel}]")) {
-                eprintln!("[pc-mac] UNIMPL -[NSData {sel}]");
+                log::debug!(target: "pc::macos", "UNIMPL -[NSData {sel}]");
             }
             0
         }
@@ -3667,7 +3663,7 @@ fn dispatch_nsarray_method(
         }
         _ => {
             if ctx.unimpl_logged.insert(format!("-[NSArray {sel}]")) {
-                eprintln!("[pc-mac] UNIMPL -[NSArray {sel}]");
+                log::debug!(target: "pc::macos", "UNIMPL -[NSArray {sel}]");
             }
             0
         }
@@ -3726,7 +3722,7 @@ fn dispatch_nsdict_method(
         }
         _ => {
             if ctx.unimpl_logged.insert(format!("-[NSDictionary {sel}]")) {
-                eprintln!("[pc-mac] UNIMPL -[NSDictionary {sel}]");
+                log::debug!(target: "pc::macos", "UNIMPL -[NSDictionary {sel}]");
             }
             0
         }
@@ -3883,7 +3879,7 @@ fn dispatch_singleton_method(
         ("UIApplication", "applicationState") => 0, // UIApplicationStateActive
         _ => {
             if ctx.unimpl_logged.insert(format!("-[{name} {sel}]")) {
-                eprintln!("[pc-mac] UNIMPL singleton -[{name} {sel}]");
+                log::debug!(target: "pc::macos", "UNIMPL singleton -[{name} {sel}]");
             }
             0
         }
@@ -3897,8 +3893,7 @@ fn dispatch_ios_delegate_method(ctx: &mut MacEmuCtx, uc: &UcArm64, sel: &str, a:
             let body = ctx.read_objc_data(uc, a[3]).unwrap_or_default();
             let callback_id = a[4] as i64;
             if ctx.debug {
-                eprintln!(
-                    "[ios] channel sendMessage cmd={cmd:?} body={}B callback_id={callback_id}",
+                log::debug!(target: "ios", "channel sendMessage cmd={cmd:?} body={}B callback_id={callback_id}",
                     body.len()
                 );
             }
@@ -3974,7 +3969,7 @@ fn dispatch_ios_delegate_method(ctx: &mut MacEmuCtx, uc: &UcArm64, sel: &str, a:
         "release" => 0,
         _ => {
             if ctx.debug && ctx.unimpl_logged.insert(format!("-[IosDelegate {sel}]")) {
-                eprintln!("[ios] UNIMPL delegate method {sel}");
+                log::debug!(target: "ios", "UNIMPL delegate method {sel}");
             }
             0
         }
@@ -4947,8 +4942,9 @@ impl IosSigner {
             }
         }
         if debug {
-            eprintln!(
-                "[ios-{}] loaded {} FGE/O3 ObjC classes, {} __mod_init_func inits, FGESDK={:#x} sign={:#x}",
+            log::debug!(
+                target: "ios",
+                "Loaded device={} FGE/O3 classes={} __mod_init_func entries={} FGESDK={:#x} sign={:#x}",
                 device_family.as_str(),
                 int_classes.len(),
                 fekit_inits.len(),
@@ -5027,7 +5023,7 @@ impl IosSigner {
         for fn_ptr in fekit_inits {
             let r = signer.call_arm64_stack(fn_ptr, &[], &[]);
             if debug && let Err(e) = r {
-                eprintln!("[ios] mod_init {fn_ptr:#x} err: {e}");
+                log::debug!(target: "ios", "mod_init {fn_ptr:#x} err: {e}");
             }
         }
 
@@ -5143,7 +5139,7 @@ impl IosSigner {
                 .context("FGESDK missing initSDKWithContext:...")?;
             let del = self.delegate_handle;
             if self.ctx.debug {
-                eprintln!("[ios] calling initSDKWithContext:...");
+                log::debug!(target: "ios", "calling initSDKWithContext:...");
             }
             self.call_arm64_stack(
                 init_imp,
@@ -5151,7 +5147,7 @@ impl IosSigner {
                 &[1], // networkAvailable = YES
             )?;
             if self.ctx.debug {
-                eprintln!("[ios] initSDKWithContext finished!");
+                log::debug!(target: "ios", "initSDKWithContext finished!");
             }
             self.initialized = true;
         } else {

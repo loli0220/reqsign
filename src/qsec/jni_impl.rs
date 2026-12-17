@@ -299,7 +299,7 @@ impl QSecJni {
             "init.svc.adbd" => "stopped".into(),
             _ => {
                 if self.debug {
-                    eprintln!("[QSecJni] Unknown getPropSafe key: {:?} -> \"\"", key);
+                    log::debug!(target: "qsec::jni", "Unknown getPropSafe key {key:?}");
                 }
                 String::new()
             }
@@ -334,7 +334,7 @@ impl QSecJni {
             | "DeviceToken-wifissid-V001" => "-1".into(),
             _ => {
                 if self.debug {
-                    eprintln!("[QSecJni] Unknown mmKVValue key: {:?} -> \"\"", key);
+                    log::debug!(target: "qsec::jni", "Unknown mmKVValue key {key:?}");
                 }
                 String::new()
             }
@@ -487,7 +487,7 @@ impl JniBridge for QSecJni {
         // Apply the QQ 9.x JNI class whitelist when enabled.
         if self.white_mode && !self.whitelist_classes.contains(&norm) {
             if self.debug {
-                eprintln!("[QSecJni] white_mode blocked FindClass({:?})", norm);
+                log::debug!(target: "qsec::jni", "white_mode blocked FindClass({norm:?})");
             }
             jni.throw_exception("java/lang/ClassNotFoundException", &norm);
             return None;
@@ -618,7 +618,7 @@ impl JniBridge for QSecJni {
                         .get(2)
                         .and_then(|v| jni.get_string(v.as_handle()))
                         .unwrap_or("");
-                    eprintln!("[FEKitLog/{}] {}: {}", name, tag, msg);
+                    log::debug!(target: "qsec::guest", "method={name:?} tag={tag:?} message={msg:?}");
                 }
                 JniValue::Void
             }
@@ -638,8 +638,9 @@ impl JniBridge for QSecJni {
                 if callback_id != -1 {
                     let body = hex::encode_lower(data);
                     if self.debug {
-                        eprintln!(
-                            "[ChannelProxy] uin={} id={} cmd={} len={}",
+                        log::debug!(
+                            target: "qsec::channel",
+                            "uin={} id={} cmd={:?} len={}",
                             self.uin,
                             callback_id,
                             cmd,
@@ -795,7 +796,7 @@ impl JniBridge for QSecJni {
             "com/tencent/mobileqq/fe/EventCallback->onResult(I[B)V" => JniValue::Void,
             _ => {
                 if self.debug {
-                    eprintln!("[QSecJni] Unhandled instance method: {}", full);
+                    log::debug!(target: "qsec::jni", "Unhandled instance method {full:?}");
                 }
                 if sig.ends_with(")Ljava/lang/String;") {
                     JniValue::Object(jni.new_string(String::new()))
@@ -861,8 +862,9 @@ impl JniBridge for QSecJni {
                         .and_then(|bytes| jni.get_bytes(bytes.as_handle()))
                     {
                         if self.debug {
-                            eprintln!(
-                                "[QSecJni] mmKVQsecSaveValue({key:?}, {} bytes)",
+                            log::debug!(
+                                target: "qsec::jni",
+                                "mmKVQsecSaveValue({key:?}, {} bytes)",
                                 bytes.len()
                             );
                         }
@@ -964,7 +966,7 @@ impl JniBridge for QSecJni {
                 };
                 let result = self.febound.transform(mode, data);
                 if self.debug {
-                    eprintln!("[FEBound] transform(mode={mode}, len={})", data.len());
+                    log::debug!(target: "qsec::febound", "transform(mode={mode}, len={})", data.len());
                 }
                 JniValue::Object(jni.new_byte_array(result))
             }
@@ -988,7 +990,7 @@ impl JniBridge for QSecJni {
             }
             _ => {
                 if self.debug {
-                    eprintln!("[QSecJni] Unhandled static method: {}", full);
+                    log::debug!(target: "qsec::jni", "Unhandled static method {full:?}");
                 }
                 if sig.ends_with(")Ljava/lang/String;") {
                     JniValue::Object(jni.new_string(String::new()))
@@ -1032,7 +1034,7 @@ impl JniBridge for QSecJni {
             }
             _ => {
                 if self.debug {
-                    eprintln!("[QSecJni] Unhandled getField: {}", full);
+                    log::debug!(target: "qsec::jni", "Unhandled getField {full:?}");
                 }
                 JniValue::Null
             }
@@ -1129,7 +1131,7 @@ impl JniBridge for QSecJni {
             | "com/tencent/mobileqq/qsec/qsecurity/QSecConfig->sign_open:I" => JniValue::Int(1),
             _ => {
                 if self.debug {
-                    eprintln!("[QSecJni] Unhandled getStaticField: {}", full);
+                    log::debug!(target: "qsec::jni", "Unhandled getStaticField {full:?}");
                 }
                 if sig == "Ljava/lang/String;" {
                     JniValue::Object(jni.new_string(String::new()))

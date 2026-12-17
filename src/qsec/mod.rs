@@ -200,7 +200,7 @@ impl QSecVm {
         let fekit_idx = emu.load_library_bytes(&fekit_path, &assets.fekit_bytes, true)?;
         let jni_ver = emu.call_jni_onload(fekit_idx)?;
         if assets.debug {
-            eprintln!("[QSecVm] libfekit.so JNI_OnLoad returned 0x{:x}", jni_ver);
+            log::debug!(target: "qsec", "libfekit.so JNI_OnLoad returned 0x{:x}", jni_ver);
         }
 
         Ok(Self {

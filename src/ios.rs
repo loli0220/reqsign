@@ -565,7 +565,11 @@ impl IosSessionManager {
         self.account_policy.check(uin)?;
         match self.accounts.with(uin, false, |slot| {
             self.callbacks.clear_account(uin);
-            Ok(slot.take().is_some())
+            let removed = slot.take().is_some();
+            if removed {
+                log::info!(target: "session", "Destroyed iOS session uin={uin} qua={}", self.protocol.qua);
+            }
+            Ok(removed)
         }) {
             Err(BackendError::NotRegistered) => Ok(false),
             result => result,
@@ -636,6 +640,7 @@ impl IosSessionManager {
                     return operation(account, existed);
                 }
 
+                let started = Instant::now();
                 let mut signer = self.load_signer()?;
                 signer
                     .ensure_init(&qua, &uin_str, &guid, &q36)
@@ -647,6 +652,7 @@ impl IosSessionManager {
                     qua,
                     signer,
                 });
+                log::info!(target: "session", "iOS runtime ready uin={uin} qua={} replaced={existed} ready_ms={:.2}", account.qua, started.elapsed().as_secs_f64()*1000.0);
                 operation(account, existed)
             })
     }

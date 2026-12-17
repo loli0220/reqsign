@@ -992,8 +992,7 @@ fn load_native_module(path: &Path, bytes: &[u8], debug: bool) -> Result<usize> {
             return 0;
         }
         if debug {
-            eprintln!(
-                "[native-elf] Unresolved symbol {name} in {}",
+            log::debug!(target: "native::elf", "Unresolved symbol {name} in {}",
                 path.display()
             );
         }
@@ -1033,8 +1032,7 @@ fn load_native_module(path: &Path, bytes: &[u8], debug: bool) -> Result<usize> {
 
     if let Some(init) = init_fn {
         if debug {
-            eprintln!(
-                "[native-elf] Running DT_INIT for {} at {init:#x}",
+            log::debug!(target: "native::elf", "Running DT_INIT for {} at {init:#x}",
                 path.display()
             );
         }
@@ -1096,11 +1094,7 @@ impl NativeRuntime {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        if self.lock().context.jni.debug {
-            eprintln!(
-                "The native FEKit device cache did not finish initializing before the wait expired"
-            );
-        }
+        log::warn!(target: "native", "Timed out waiting for the FEKit device cache to initialize");
     }
 
     pub(crate) fn call_function(&mut self, address: u64, arguments: &[u64]) -> Result<u64> {
@@ -1193,7 +1187,7 @@ impl NativeRuntime {
                 let on_load: JniOnLoad = unsafe { std::mem::transmute(addr as usize) };
                 let version = unsafe { on_load(vm, ptr::null_mut()) };
                 if assets.debug {
-                    eprintln!("Native {} JNI_OnLoad returned {version:#x}", path.display());
+                    log::debug!(target: "native::elf", "JNI_OnLoad module={path:?} returned {version:#x}");
                 }
             }
         }
@@ -1206,7 +1200,7 @@ impl NativeRuntime {
             .copied()
             .with_context(|| format!("JNI_OnLoad was not exported by {}", fekit.display()))?;
 
-        println!("Loaded {} on native ARM64", fekit.display());
+        log::debug!(target: "native::elf", "Loaded {fekit:?} on native ARM64");
         let on_load: JniOnLoad = unsafe { std::mem::transmute(entry as usize) };
         let version = unsafe { on_load(vm, ptr::null_mut()) };
         if version <= 0 {
@@ -1216,7 +1210,7 @@ impl NativeRuntime {
         if methods == 0 {
             bail!("Native JNI_OnLoad returned {version:#x} without registering methods");
         }
-        println!("Native JNI_OnLoad returned {version:#x} and registered {methods} methods");
+        log::debug!(target: "native::elf", "JNI_OnLoad returned {version:#x} and registered {methods} methods");
         Ok(Self {
             state,
             wait_for_device_cache,

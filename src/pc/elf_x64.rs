@@ -165,8 +165,7 @@ impl LinuxPcSigner {
         // Auto-discover sign and fekit_init addresses from the mapped image
         let targets = discover_linux_targets(img, &loads)?;
         if debug {
-            eprintln!(
-                "[pc-linux] discovered targets: sign={:#x} init={:?} reg_storage={:?} reg_chan={:?}",
+            log::debug!(target: "pc::linux", "discovered targets: sign={:#x} init={:?} reg_storage={:?} reg_chan={:?}",
                 targets.sign_va,
                 targets.fekit_init_va,
                 targets.reg_storage_va,
@@ -696,7 +695,7 @@ extern "C" fn linux_mem_invalid_hook(
         rip.saturating_sub(ctx.image_base)
     );
     if ctx.debug {
-        eprintln!("[pc-linux] {msg}");
+        log::debug!(target: "pc::linux", "{msg}");
     }
     ctx.last_fault = Some(msg);
     false
@@ -751,8 +750,7 @@ fn dispatch_linux_stub(
             // int read(const char* key, char** out_buf, size_t* out_len) or (key, out_val)
             let key = uc.read_cstr(a[0], 512).unwrap_or_default();
             if ctx.debug {
-                eprintln!(
-                    "[pc-linux] storage_read({key:?}) a1={:#x} a2={:#x}",
+                log::debug!(target: "pc::linux", "storage_read({key:?}) a1={:#x} a2={:#x}",
                     a[1], a[2]
                 );
             }
@@ -781,7 +779,7 @@ fn dispatch_linux_stub(
                 Vec::new()
             };
             if ctx.debug {
-                eprintln!("[pc-linux] storage_write({key:?}, {}B)", val.len());
+                log::debug!(target: "pc::linux", "storage_write({key:?}, {}B)", val.len());
             }
             ctx.kv_store.insert(key, val);
             0
@@ -795,7 +793,7 @@ fn dispatch_linux_stub(
         "__reqsign_channel_send" => {
             let cmd = uc.read_cstr(a[0], 256).unwrap_or_default();
             if ctx.debug {
-                eprintln!("[pc-linux] channel_send({cmd:?}, len={})", a[2]);
+                log::debug!(target: "pc::linux", "channel_send({cmd:?}, len={})", a[2]);
             }
             0
         }
@@ -1270,8 +1268,7 @@ fn dispatch_linux_stub(
 
         _ => {
             if ctx.debug && ctx.unimpl_logged.insert(base.to_string()) {
-                eprintln!(
-                    "[pc-linux] UNIMPL stub: {base} (a0={:#x} a1={:#x} a2={:#x} a3={:#x})",
+                log::debug!(target: "pc::linux", "UNIMPL stub: {base} (a0={:#x} a1={:#x} a2={:#x} a3={:#x})",
                     a[0], a[1], a[2], a[3]
                 );
             }

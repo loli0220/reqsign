@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,6 +26,8 @@ struct Request {
     method: String,
     path: String,
     params: HashMap<String, String>,
+    #[serde(default)]
+    req_id: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -55,11 +58,15 @@ fn write_frame(stream: &mut UnixStream, frame: &impl Serialize) -> Result<()> {
 pub(crate) fn run_worker(base_path: PathBuf, apk_path: Option<PathBuf>, uin: i64) -> Result<()> {
     // The parent passes one end of a full-duplex Unix socket as stdin.
     let mut stream = BufReader::new(unsafe { UnixStream::from_raw_fd(libc::STDIN_FILENO) });
-    let cfg: QSignConfig =
+    let mut cfg: QSignConfig =
         read_frame(&mut stream)?.context("Missing native worker configuration")?;
+    crate::logging::init(&cfg.service.log, cfg.service.debug)?;
+    cfg.service.debug = crate::logging::runtime_debug_enabled();
+    log::debug!(target: "native_worker", "Starting worker uin={uin}");
     let assets = SharedVmAssets::load(base_path, apk_path, &cfg)?;
     let mgr = Arc::new(SessionManager::new_native_worker(cfg, assets));
     while let Some(request) = read_frame::<Request>(&mut stream)? {
+        let _req_scope = request.req_id.map(crate::logging::RequestScope::enter);
         let request_uin = request
             .params
             .get("uin")
@@ -118,19 +125,63 @@ impl Worker {
             stream: BufReader::new(local),
         };
         write_frame(worker.stream.get_mut(), &mgr.config)?;
+        log::info!(target: "native_worker", "Started worker uin={uin} pid={} qua={}", worker.child.id(), mgr.config.qq.protocol.qua);
         Ok(worker)
     }
 
     fn request(&mut self, request: &Request) -> Result<Reply> {
-        write_frame(self.stream.get_mut(), request)?;
-        read_frame(&mut self.stream)?.context("Native worker closed its socket")
+        let send_err = write_frame(self.stream.get_mut(), request).err();
+        if let Some(error) = send_err {
+            return Err(self.annotate_exit(error));
+        }
+        match read_frame(&mut self.stream) {
+            Ok(Some(reply)) => Ok(reply),
+            Ok(None) => Err(self.annotate_exit(anyhow::anyhow!("Native worker closed its socket"))),
+            Err(error) => Err(self.annotate_exit(error)),
+        }
+    }
+
+    fn annotate_exit(&mut self, error: anyhow::Error) -> anyhow::Error {
+        if let Ok(Some(status)) = self.child.try_wait() {
+            return anyhow::anyhow!(
+                "{error:#} (pid={} exited: {})",
+                self.child.id(),
+                format_exit_status(status)
+            );
+        }
+        error
+    }
+}
+
+fn format_exit_status(status: ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        format!("exit={code}")
+    } else if let Some(signal) = status.signal() {
+        format!("signal={signal}")
+    } else {
+        status.to_string()
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let status = match self.child.try_wait() {
+            Ok(Some(status)) => Some(status),
+            _ => {
+                let _ = self.child.kill();
+                self.child.wait().ok()
+            }
+        };
+        if let Some(status) = status {
+            log::debug!(
+                target: "native_worker",
+                "Stopped worker pid={} ({})",
+                self.child.id(),
+                format_exit_status(status)
+            );
+        } else {
+            log::debug!(target: "native_worker", "Stopped worker pid={}", self.child.id());
+        }
     }
 }
 
@@ -222,6 +273,7 @@ impl Router {
             method: method.to_owned(),
             path: path.to_owned(),
             params,
+            req_id: crate::logging::current_request_id(),
         };
         let mut worker = account.worker.lock().unwrap();
         let result = if request.path == "/register" && worker.is_some() {
@@ -255,7 +307,10 @@ impl Router {
         }
         match result {
             Ok(reply) => (reply.status, reply.body),
-            Err(error) => err_json(-1, format!("Native worker failed: {error:#}"), Value::Null),
+            Err(error) => {
+                log::error!(target: "native_worker", "Account {uin} worker failed: {error:#}");
+                err_json(-1, format!("Native worker failed: {error:#}"), Value::Null)
+            }
         }
     }
 
