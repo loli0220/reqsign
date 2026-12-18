@@ -306,6 +306,10 @@ impl WindowsPcSigner {
             let f = self.ctx.storage_free_cb;
             let _ = self.call_win64(self.image_base + reg_storage, &[s, g, f])?;
         }
+        if let Some(set_chan) = self.targets.set_channel_proxy_rva {
+            let cb = self.ctx.channel_cb;
+            let _ = self.call_win64(self.image_base + set_chan, &[cb]);
+        }
         if let Some(init_rva) = self.targets.fekit_init_rva {
             let s_turing = self.alloc_cstr("")?;
             let s_q36 = self.alloc_cstr(q36)?;
@@ -334,13 +338,10 @@ impl WindowsPcSigner {
             let cb = self.ctx.cmd_list_cb;
             let _ = self.call_win64(self.image_base + update_cmd, &[cb]);
         }
-        if let Some(set_chan) = self.targets.set_channel_proxy_rva {
-            let cb = self.ctx.channel_cb;
-            let _ = self.call_win64(self.image_base + set_chan, &[cb]);
-        }
         if let Some(is_login) = self.targets.is_login_rva {
-            let s_uin = self.alloc_cstr(uin)?;
-            let _ = self.call_win64(self.image_base + is_login, &[1, s_uin]);
+            let logged_in = !uin.is_empty() && uin != "0";
+            let s_uin = self.alloc_cstr(if logged_in { uin } else { "" })?;
+            let _ = self.call_win64(self.image_base + is_login, &[u64::from(logged_in), s_uin]);
             self.ctx.heap.free(s_uin);
         }
         self.initialized_for = Some(key);
@@ -1218,6 +1219,8 @@ fn dispatch_win_stub(ctx: &mut WinEmuCtx, uc: &UcX86, name: &str, a: [u64; 6]) -
         | "RtlLookupFunctionEntry"
         | "RtlPcToFileHeader"
         | "IsDebuggerPresent"
+        | "FindWindowA"
+        | "FindWindowW"
         | "CreateThread"
         | "GetThreadId"
         | "VerSetConditionMask"

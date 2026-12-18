@@ -704,6 +704,9 @@ impl JniBridge for QSecJni {
             "android/content/Context->getContentResolver()Landroid/content/ContentResolver;" => {
                 JniValue::Object(jni.new_instance("android/content/ContentResolver", None))
             }
+            "android/content/ContentResolver->acquireContentProviderClient(Ljava/lang/String;)Landroid/content/ContentProviderClient;" => {
+                JniValue::Null
+            }
             "android/content/Context->getPackageManager()Landroid/content/pm/PackageManager;" => {
                 JniValue::Object(jni.new_instance("android/content/pm/PackageManager", None))
             }

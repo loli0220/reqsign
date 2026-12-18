@@ -444,6 +444,23 @@ impl SyscallState {
             178 => i64::from(self.current_tid),
             // getppid
             173 => 1180,
+            // getresuid(ruid, euid, suid) / getresgid(rgid, egid, sgid)
+            148 => {
+                for ptr in [a0, a1, a2] {
+                    if ptr != 0 {
+                        let _ = uc.write_u32(ptr, self.uid);
+                    }
+                }
+                0
+            }
+            150 => {
+                for ptr in [a0, a1, a2] {
+                    if ptr != 0 {
+                        let _ = uc.write_u32(ptr, self.gid);
+                    }
+                }
+                0
+            }
             // getuid / geteuid
             174 | 175 => self.uid as i64,
             // getgid / getegid

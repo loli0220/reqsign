@@ -2890,6 +2890,30 @@ fn dispatch_mac_stub(
             libcpp_darwin_string_write(ctx, uc, a[0], &cur);
             a[0]
         }
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendERKS5_mm" => {
+            let mut cur = libcpp_darwin_string_read(uc, a[0]);
+            let other = libcpp_darwin_string_read(uc, a[1]);
+            let pos = (a[2] as usize).min(other.len());
+            let n = (a[3] as usize).min(other.len() - pos);
+            cur.extend_from_slice(&other[pos..pos + n]);
+            libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+            a[0]
+        }
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendERKS5_" => {
+            let mut cur = libcpp_darwin_string_read(uc, a[0]);
+            let other = libcpp_darwin_string_read(uc, a[1]);
+            cur.extend_from_slice(&other);
+            libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+            a[0]
+        }
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEmc" => {
+            let mut cur = libcpp_darwin_string_read(uc, a[0]);
+            let n = (a[1] as usize).min(1024 * 1024);
+            let ch = a[2] as u8;
+            cur.resize(cur.len() + n, ch);
+            libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+            a[0]
+        }
         "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKcm" => {
             let mut cur = libcpp_darwin_string_read(uc, a[0]);
             let pos = (a[1] as usize).min(cur.len());

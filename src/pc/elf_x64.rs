@@ -29,6 +29,7 @@ const SCRATCH_SIZE: usize = 256 * 1024;
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PT_TLS: u32 = 7;
 
 const DT_NULL: u64 = 0;
 const DT_PLTRELSZ: u64 = 2;
@@ -80,6 +81,8 @@ struct LinuxEmuCtx {
     sstreams: HashMap<u64, (String, usize)>,
     tls_slots: HashMap<u64, u64>,
     next_tls_slot: u64,
+    pt_tls_base: u64,
+    pt_tls_size: u64,
     once_call_got_addr: u64,
     tls_keys: HashMap<u32, u64>,
     next_tls_key: u32,
@@ -125,6 +128,7 @@ impl LinuxPcSigner {
         let mut loads = Vec::new();
         let mut dyn_off = 0usize;
         let mut dyn_sz = 0usize;
+        let mut pt_tls: Option<(u64, u64, u64)> = None;
         let mut min_va = u64::MAX;
         let mut max_va = 0u64;
 
@@ -148,6 +152,8 @@ impl LinuxPcSigner {
             } else if p_type == PT_DYNAMIC {
                 dyn_off = p_offset as usize;
                 dyn_sz = p_filesz as usize;
+            } else if p_type == PT_TLS && p_memsz > 0 {
+                pt_tls = Some((p_vaddr, p_filesz, p_memsz));
             }
         }
         ensure!(
@@ -392,7 +398,8 @@ impl LinuxPcSigner {
                         if name.contains("__once_call") && !name.contains("__once_callable") {
                             once_call_got_addr = IMAGE_BASE + r_offset as u64;
                         }
-                        Some(1)
+                        // Module 1 = image's own PT_TLS; module 2 = external TLS symbols
+                        Some(if r_sym == 0 { 1 } else { 2 })
                     }
                     R_X86_64_DTPOFF64 => {
                         let (_, _, st_val) = read_sym(img, r_sym)?;
@@ -418,10 +425,26 @@ impl LinuxPcSigner {
 
         uc.mem_map_host(IMAGE_BASE, image_mem, UC_PROT_ALL)?;
 
+        let mut heap = GuestHeap::new(HEAP_BASE, HEAP_SIZE as u64);
+        let (pt_tls_base, pt_tls_size) = if let Some((tls_va, tls_filesz, tls_memsz)) = pt_tls {
+            let memsz = tls_memsz as usize;
+            let base = heap
+                .alloc(memsz.max(64), 16)
+                .context("Out of guest heap for Linux PT_TLS block")?;
+            uc.mem_write(base, &vec![0u8; memsz])?;
+            if tls_filesz > 0 {
+                let init_bytes = uc.mem_read_vec(IMAGE_BASE + tls_va, tls_filesz as usize)?;
+                uc.mem_write(base, &init_bytes)?;
+            }
+            (base, tls_memsz)
+        } else {
+            (0, 0)
+        };
+
         let uc_ptr: *const UcX86 = &*uc;
         let mut ctx = Box::new(LinuxEmuCtx {
             uc: uc_ptr,
-            heap: GuestHeap::new(HEAP_BASE, HEAP_SIZE as u64),
+            heap,
             stubs,
             image_base: IMAGE_BASE,
             wrapper_name_addr,
@@ -433,6 +456,8 @@ impl LinuxPcSigner {
             sstreams: HashMap::new(),
             tls_slots: HashMap::new(),
             next_tls_slot: TLS_BASE + 0x4000,
+            pt_tls_base,
+            pt_tls_size,
             once_call_got_addr,
             tls_keys: HashMap::new(),
             next_tls_key: 1,
@@ -478,6 +503,10 @@ impl LinuxPcSigner {
             let f = self.ctx.storage_free_cb;
             self.call_sysv(IMAGE_BASE + reg_storage, &[s, g, f])?;
         }
+        if let Some(set_chan) = self.targets.set_channel_proxy_va {
+            let cb = self.ctx.channel_cb;
+            let _ = self.call_sysv(IMAGE_BASE + set_chan, &[cb]);
+        }
         if let Some(init_va) = self.targets.fekit_init_va {
             let s_turing = self.alloc_cstr("")?;
             let s_q36 = self.alloc_cstr(q36)?;
@@ -506,13 +535,10 @@ impl LinuxPcSigner {
             let cb = self.ctx.cmd_list_cb;
             let _ = self.call_sysv(IMAGE_BASE + update_cmd, &[cb]);
         }
-        if let Some(set_chan) = self.targets.set_channel_proxy_va {
-            let cb = self.ctx.channel_cb;
-            let _ = self.call_sysv(IMAGE_BASE + set_chan, &[cb]);
-        }
         if let Some(is_login) = self.targets.is_login_va {
-            let s_uin = self.alloc_cstr(uin)?;
-            let _ = self.call_sysv(IMAGE_BASE + is_login, &[1, s_uin]);
+            let logged_in = !uin.is_empty() && uin != "0";
+            let s_uin = self.alloc_cstr(if logged_in { uin } else { "" })?;
+            let _ = self.call_sysv(IMAGE_BASE + is_login, &[u64::from(logged_in), s_uin]);
             self.ctx.heap.free(s_uin);
         }
         self.initialized_for = Some(key);
@@ -1211,11 +1237,55 @@ fn dispatch_linux_stub(
         }
 
         // --- Dynamic linker / Anti-tamper / TLS ---
-        "__tls_get_addr" => *ctx.tls_slots.entry(a[0]).or_insert_with(|| {
-            let s = ctx.next_tls_slot;
-            ctx.next_tls_slot += 64;
-            s
-        }),
+        "__tls_get_addr" => {
+            let ti_mod = uc.read_u64(a[0]).unwrap_or(0);
+            let ti_off = uc.read_u64(a[0] + 8).unwrap_or(0);
+            if ti_mod == 1 && ctx.pt_tls_base != 0 && ti_off < ctx.pt_tls_size {
+                ctx.pt_tls_base + ti_off
+            } else {
+                *ctx.tls_slots.entry(a[0]).or_insert_with(|| {
+                    let s = ctx.next_tls_slot;
+                    ctx.next_tls_slot += 64;
+                    s
+                })
+            }
+        }
+        // --- libstdc++ unordered_map / unordered_set hash & rehash policy ---
+        "_ZSt11_Hash_bytesPKvmm" => {
+            let bytes = uc
+                .mem_read_vec(a[0], (a[1] as usize).min(1024 * 1024))
+                .unwrap_or_default();
+            libstdcpp_murmur_hash2_64(&bytes, a[2])
+        }
+        "_ZNKSt8__detail20_Prime_rehash_policy11_M_next_bktEm" => {
+            let max_load = f32::from_bits(uc.read_u32(a[0]).unwrap_or(1.0f32.to_bits())).max(0.1);
+            let bkt = libstdcpp_next_prime(a[1].max(11));
+            let next_resize = ((bkt as f64) * (max_load as f64)).floor().max(1.0) as u64;
+            let _ = uc.write_u64(a[0] + 8, next_resize);
+            bkt
+        }
+        "_ZNKSt8__detail20_Prime_rehash_policy14_M_need_rehashEmmm" => {
+            // std::pair<bool, size_t> _M_need_rehash(size_t n_bkt, size_t n_elt, size_t n_ins)
+            // Returned in (RAX = bool, RDX = size_t) per x86-64 SysV ABI.
+            let max_load = f32::from_bits(uc.read_u32(a[0]).unwrap_or(1.0f32.to_bits())).max(0.1);
+            let next_resize = uc.read_u64(a[0] + 8).unwrap_or(0);
+            let (n_bkt, n_elt, n_ins) = (a[1], a[2], a[3]);
+            let total = n_elt.saturating_add(n_ins);
+            if total >= next_resize || n_bkt == 0 {
+                let min_bkts = ((total as f64) / (max_load as f64))
+                    .ceil()
+                    .max((n_bkt.saturating_mul(2)) as f64)
+                    .max(11.0) as u64;
+                let new_bkt = libstdcpp_next_prime(min_bkts);
+                let new_resize = ((new_bkt as f64) * (max_load as f64)).floor().max(1.0) as u64;
+                let _ = uc.write_u64(a[0] + 8, new_resize);
+                let _ = uc.reg_write(reg::RDX, new_bkt);
+                1
+            } else {
+                let _ = uc.reg_write(reg::RDX, 0);
+                0
+            }
+        }
         "__once_proxy" => {
             if let Some(&slot) = ctx.tls_slots.get(&ctx.once_call_got_addr) {
                 let func = uc.read_u64(slot).unwrap_or(0);
@@ -1772,4 +1842,63 @@ fn rb_tree_decrement(uc: &UcX86, mut x: u64) -> u64 {
         }
         y
     }
+}
+
+/// 64-bit MurmurHash2 matching GCC libstdc++ `std::_Hash_bytes(ptr, len, seed)`.
+fn libstdcpp_murmur_hash2_64(bytes: &[u8], seed: u64) -> u64 {
+    const MUL: u64 = 0xc6a4_a793_5bd1_e995;
+    const R: u32 = 47;
+    let mut hash = seed ^ ((bytes.len() as u64).wrapping_mul(MUL));
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let mut k = u64::from_le_bytes(chunk);
+        k = k.wrapping_mul(MUL);
+        k ^= k >> R;
+        k = k.wrapping_mul(MUL);
+        hash ^= k;
+        hash = hash.wrapping_mul(MUL);
+    }
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= (b as u64) << (i * 8);
+        }
+        hash ^= tail;
+        hash = hash.wrapping_mul(MUL);
+    }
+    hash ^= hash >> R;
+    hash = hash.wrapping_mul(MUL);
+    hash ^= hash >> R;
+    hash
+}
+
+fn libstdcpp_next_prime(n: u64) -> u64 {
+    let mut cand = n.max(2);
+    if cand > 2 && cand.is_multiple_of(2) {
+        cand += 1;
+    }
+    while !is_prime_u64(cand) {
+        cand += 2;
+    }
+    cand
+}
+
+fn is_prime_u64(n: u64) -> bool {
+    if n < 2 {
+        return false;
+    }
+    if n == 2 || n == 3 {
+        return true;
+    }
+    if n.is_multiple_of(2) || n.is_multiple_of(3) {
+        return false;
+    }
+    let mut i = 5u64;
+    while i.saturating_mul(i) <= n {
+        if n.is_multiple_of(i) || n.is_multiple_of(i + 2) {
+            return false;
+        }
+        i += 6;
+    }
+    true
 }
