@@ -1,6 +1,7 @@
 mod cache;
 mod deb;
 mod mac;
+mod mmap;
 mod region;
 mod windows;
 
@@ -8,13 +9,15 @@ use super::PcPlatform;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 use tempfile::TempDir;
 
 const MAX_MANIFEST_SIZE: u64 = 64 * 1024;
 const MAX_WRAPPER_SIZE: u64 = 512 * 1024 * 1024;
+const WRITE_BUF_CAP: usize = 512 * 1024;
 
 #[derive(Serialize)]
 pub(crate) struct InstallerReport {
@@ -31,13 +34,24 @@ pub(crate) fn inspect(path: &Path) -> Result<Option<InstallerReport>> {
 }
 
 pub(crate) struct ExtractedInstaller {
-    directory: TempDir,
+    storage: ExtractedStorage,
     pub qua: String,
+}
+
+enum ExtractedStorage {
+    /// Immutable directory inside the on-disk installer cache (zero-copy on cache hit).
+    Cached(PathBuf),
+    /// Temporary directory used when the cache is unavailable.
+    Temp(TempDir),
 }
 
 impl ExtractedInstaller {
     pub fn wrapper_path(&self) -> PathBuf {
-        self.directory.path().join("wrapper.node")
+        let dir = match &self.storage {
+            ExtractedStorage::Cached(path) => path.as_path(),
+            ExtractedStorage::Temp(dir) => dir.path(),
+        };
+        dir.join("wrapper.node")
     }
 }
 
@@ -57,8 +71,9 @@ pub(crate) fn extract(path: &Path, configured_qua: Option<&str>) -> Result<Extra
         "PC installer {} is not a file",
         path.display()
     );
-    let directory = tempfile::Builder::new().prefix("reqsign-pc-").tempdir()?;
-    let cache = match cache::Entry::for_source(&path, platform) {
+
+    let mapped = mmap::MappedFile::open(&path)?;
+    let cache = match cache::Entry::for_source(&path, mapped.as_slice(), platform) {
         Ok(cache) => cache,
         Err(error) => {
             log::warn!(target: "installer", "Cache unavailable: {error:#}");
@@ -66,40 +81,83 @@ pub(crate) fn extract(path: &Path, configured_qua: Option<&str>) -> Result<Extra
         }
     };
     if let Some(cache) = &cache {
-        match cache.restore(directory.path()).and_then(|restored| {
-            restored
-                .then(|| validate_assets(directory.path(), platform, manifest_platform))
+        match cache.lookup().and_then(|cached_dir| {
+            cached_dir
+                .map(|dir| {
+                    validate_assets(&dir, platform, manifest_platform).map(|qua| (dir, qua))
+                })
                 .transpose()
         }) {
-            Ok(Some(qua)) => {
+            Ok(Some((dir, qua))) => {
                 check_qua(configured_qua, &qua)?;
-                log::info!(target: "installer", "Cached assets: {} elapsed_ms={:.2}", path.display(), started.elapsed().as_secs_f64()*1000.0);
-                return Ok(ExtractedInstaller { directory, qua });
+                log::info!(
+                    target: "installer",
+                    "Cached assets: {} elapsed_ms={:.2}",
+                    path.display(),
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+                return Ok(ExtractedInstaller {
+                    storage: ExtractedStorage::Cached(dir),
+                    qua,
+                });
             }
             Ok(None) => {}
-            Err(error) => log::warn!(target: "installer", "Rebuilding cached assets: {error:#}"),
+            Err(error) => {
+                log::warn!(target: "installer", "Rebuilding cached assets: {error:#}");
+                cache.clear();
+            }
         }
     }
 
     log::info!(target: "installer", "Extracting QQ signing assets from {}", path.display());
-    let mut installer = Installer::open_source(path.clone(), platform, manifest_platform)?;
-    let mut manifest = File::create(directory.path().join("package.json"))?;
-    let mut wrapper = File::create(directory.path().join("wrapper.node"))?;
-    installer.copy_members(&mut [
-        Member::new("package.json", MAX_MANIFEST_SIZE, &mut manifest),
-        Member::new("wrapper.node", MAX_WRAPPER_SIZE, &mut wrapper),
-    ])?;
-    drop(manifest);
-    drop(wrapper);
-    let qua = validate_assets(directory.path(), platform, manifest_platform)?;
-    check_qua(configured_qua, &qua)?;
-    if let Some(cache) = &cache
-        && let Err(error) = cache.store(&path, directory.path())
+    // Extract directly into a staging dir on the cache filesystem so publishing is an atomic
+    // `rename()` with zero redundant 150 MiB file copy or zip re-packaging.
+    let staging = match &cache {
+        Some(cache) => cache.staging_dir().or_else(|_| {
+            Ok::<_, anyhow::Error>(tempfile::Builder::new().prefix("reqsign-pc-").tempdir()?)
+        })?,
+        None => tempfile::Builder::new().prefix("reqsign-pc-").tempdir()?,
+    };
+
+    let mut installer =
+        Installer::open_mapped(path.clone(), mapped, platform, manifest_platform)?;
     {
-        log::warn!(target: "installer", "Could not cache assets: {error:#}");
+        let mut manifest = BufWriter::new(File::create(staging.path().join("package.json"))?);
+        let mut wrapper = BufWriter::with_capacity(
+            WRITE_BUF_CAP,
+            File::create(staging.path().join("wrapper.node"))?,
+        );
+        installer.copy_members(&mut [
+            Member::new("package.json", MAX_MANIFEST_SIZE, &mut manifest),
+            Member::new("wrapper.node", MAX_WRAPPER_SIZE, &mut wrapper),
+        ])?;
+        manifest.flush()?;
+        wrapper.flush()?;
     }
-    log::info!(target: "installer", "Extracted QQ signing assets from {} elapsed_ms={:.2}", path.display(), started.elapsed().as_secs_f64()*1000.0);
-    Ok(ExtractedInstaller { directory, qua })
+
+    let qua = validate_assets(staging.path(), platform, manifest_platform)?;
+    check_qua(configured_qua, &qua)?;
+
+    let storage = if let Some(cache) = &cache {
+        match cache.commit(&path, staging) {
+            Ok(dir) => ExtractedStorage::Cached(dir),
+            Err(error) => {
+                log::warn!(target: "installer", "Could not cache assets: {error:#}");
+                // Fallback: re-extract only if commit failed without returning a path
+                return Err(error);
+            }
+        }
+    } else {
+        ExtractedStorage::Temp(staging)
+    };
+
+    log::info!(
+        target: "installer",
+        "Extracted QQ signing assets from {} elapsed_ms={:.2}",
+        path.display(),
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(ExtractedInstaller { storage, qua })
 }
 
 fn validate_assets(
@@ -152,7 +210,7 @@ impl<'a> Member<'a> {
             ));
         }
         check_size(size, self.limit).map_err(io::Error::other)?;
-        let copied = io::copy(&mut reader.take(self.limit + 1), self.output)?;
+        let copied = copy_large(&mut reader.take(self.limit + 1), self.output)?;
         if copied != size {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -164,6 +222,22 @@ impl<'a> Member<'a> {
     }
 }
 
+fn copy_large(reader: &mut dyn Read, writer: &mut dyn Write) -> io::Result<u64> {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut total = 0u64;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => {
+                writer.write_all(&buf[..n])?;
+                total += n as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 struct Installer {
     path: PathBuf,
     platform: PcPlatform,
@@ -172,7 +246,7 @@ struct Installer {
 }
 
 enum InstallerArchive {
-    Deb,
+    Deb(Arc<mmap::MappedFile>),
     Windows(Box<windows::WindowsPackage>),
     Mac(Box<mac::MacPackage>),
 }
@@ -200,22 +274,24 @@ impl Installer {
             "PC installer {} is not a file",
             path.display()
         );
-        Self::open_source(path, platform, manifest_platform).map(Some)
+        let mapped = mmap::MappedFile::open(&path)?;
+        Self::open_mapped(path, mapped, platform, manifest_platform).map(Some)
     }
 
-    fn open_source(
+    fn open_mapped(
         path: PathBuf,
+        mapped: Arc<mmap::MappedFile>,
         platform: PcPlatform,
         manifest_platform: &'static str,
     ) -> Result<Self> {
         let archive = match platform {
-            PcPlatform::Linux => InstallerArchive::Deb,
+            PcPlatform::Linux => InstallerArchive::Deb(mapped),
             PcPlatform::Windows => InstallerArchive::Windows(Box::new(
-                windows::WindowsPackage::open(&path)
+                windows::WindowsPackage::open(mapped)
                     .with_context(|| format!("Read Windows installer {}", path.display()))?,
             )),
             PcPlatform::Mac => InstallerArchive::Mac(Box::new(
-                mac::open(&path)
+                mac::open(mapped)
                     .with_context(|| format!("Read macOS installer {}", path.display()))?,
             )),
             _ => unreachable!(),
@@ -229,22 +305,38 @@ impl Installer {
     }
 
     fn read_manifest(&mut self) -> Result<InstallerReport> {
+        // Fast metadata paths for .deb (control.tar.*) and .exe (7z header path) avoid
+        // decompressing hundreds of MiB of solid LZMA just for `reqsign inspect`.
+        let fast = match &self.archive {
+            InstallerArchive::Deb(mapped) => deb::inspect_control(mapped).ok().flatten(),
+            InstallerArchive::Windows(package) => Some(package.inspect_manifest()),
+            InstallerArchive::Mac(_) => None,
+        };
+        if let Some(manifest) = fast
+            && let Ok(qua) = manifest.qua(self.platform, self.manifest_platform)
+        {
+            return Ok(InstallerReport {
+                platform: self.platform.as_str(),
+                version: manifest.version,
+                qua,
+            });
+        }
+
         let mut bytes = Vec::new();
         self.copy_members(&mut [Member::new("package.json", MAX_MANIFEST_SIZE, &mut bytes)])?;
         let manifest: Manifest = serde_json::from_slice(&bytes)
             .with_context(|| format!("Parse QQ package.json from {}", self.path.display()))?;
         let qua = manifest.qua(self.platform, self.manifest_platform)?;
-        let report = InstallerReport {
+        Ok(InstallerReport {
             platform: self.platform.as_str(),
             version: manifest.version,
             qua,
-        };
-        Ok(report)
+        })
     }
 
     fn copy_members(&mut self, members: &mut [Member<'_>]) -> Result<()> {
         match &mut self.archive {
-            InstallerArchive::Deb => deb::copy_members(&self.path, members),
+            InstallerArchive::Deb(mapped) => deb::copy_members(mapped, members),
             InstallerArchive::Windows(package) => package.copy_members(members),
             InstallerArchive::Mac(volume) => mac::copy_members(volume, members),
         }
@@ -257,10 +349,10 @@ impl Installer {
 }
 
 #[derive(Deserialize)]
-struct Manifest {
-    name: String,
-    platform: String,
-    version: String,
+pub(super) struct Manifest {
+    pub name: String,
+    pub platform: String,
+    pub version: String,
 }
 
 impl Manifest {

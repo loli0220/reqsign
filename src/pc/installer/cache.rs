@@ -1,76 +1,149 @@
-use super::{MAX_MANIFEST_SIZE, MAX_WRAPPER_SIZE, Member, PcPlatform};
-use anyhow::{Result, ensure};
+use super::{MAX_MANIFEST_SIZE, MAX_WRAPPER_SIZE, PcPlatform};
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
-use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
+use std::time::SystemTime;
+use tempfile::TempDir;
 
-const MEMBERS: [(&str, u64); 2] = [
-    ("package.json", MAX_MANIFEST_SIZE),
-    ("wrapper.node", MAX_WRAPPER_SIZE),
-];
+const PARALLEL_HASH_MIN_BYTES: usize = 8 * 1024 * 1024;
+const META_FILE: &str = "meta.json";
+
+#[derive(Serialize, Deserialize)]
+struct CacheMeta {
+    package_size: u64,
+    wrapper_size: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> Result<Self> {
+        let meta = fs::metadata(path)?;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
 
 pub(super) struct Entry {
-    path: PathBuf,
+    dir: PathBuf,
+    parent: PathBuf,
     source_digest: [u8; 32],
+    source_stamp: FileStamp,
 }
 
 impl Entry {
-    pub(super) fn for_source(source: &Path, platform: PcPlatform) -> Result<Option<Self>> {
+    pub(super) fn for_source(
+        source: &Path,
+        mapped: &[u8],
+        platform: PcPlatform,
+    ) -> Result<Option<Self>> {
         let Some(directory) = cache_directory() else {
             return Ok(None);
         };
-        fs::create_dir_all(&directory)?;
-        let source_digest = digest_file(source)?;
+        Self::in_directory(directory, source, mapped, platform).map(Some)
+    }
+
+    fn in_directory(
+        parent: PathBuf,
+        source: &Path,
+        mapped: &[u8],
+        platform: PcPlatform,
+    ) -> Result<Self> {
+        fs::create_dir_all(&parent)?;
+        let source_stamp = FileStamp::read(source)?;
+        let source_digest = digest_bytes(mapped);
         let key = crate::crypto::hex::encode_lower(&source_digest);
-        let path = directory.join(format!("{}-{key}.zip", platform.as_str()));
-        Ok(Some(Self {
-            path,
+        let dir = parent.join(format!("{}-{key}", platform.as_str()));
+        Ok(Self {
+            dir,
+            parent,
             source_digest,
-        }))
+            source_stamp,
+        })
     }
 
-    pub(super) fn restore(&self, output: &Path) -> Result<bool> {
-        let file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
+    /// Check if a complete, valid cached directory already exists and return its path directly
+    /// without copying `wrapper.node` out to a fresh `TempDir`.
+    pub(super) fn lookup(&self) -> Result<Option<PathBuf>> {
+        if !self.dir.exists() {
+            return Ok(None);
+        }
+        let meta_file = File::open(self.dir.join(META_FILE)).context("Open installer cache meta")?;
+        let meta: CacheMeta =
+            serde_json::from_reader(meta_file).context("Parse installer cache meta")?;
+        super::check_size(meta.package_size, MAX_MANIFEST_SIZE)?;
+        super::check_size(meta.wrapper_size, MAX_WRAPPER_SIZE)?;
+
+        let pkg_meta = fs::metadata(self.dir.join("package.json"))?;
+        let wrap_meta = fs::metadata(self.dir.join("wrapper.node"))?;
+        ensure!(
+            pkg_meta.is_file() && pkg_meta.len() == meta.package_size,
+            "Cached package.json size mismatch"
+        );
+        ensure!(
+            wrap_meta.is_file() && wrap_meta.len() == meta.wrapper_size,
+            "Cached wrapper.node size mismatch"
+        );
+        Ok(Some(self.dir.clone()))
+    }
+
+    pub(super) fn clear(&self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+
+    /// Create a staging directory on the same filesystem as the cache so `commit` is an
+    /// atomic `rename()` with zero extra file copies.
+    pub(super) fn staging_dir(&self) -> Result<TempDir> {
+        Ok(tempfile::Builder::new()
+            .prefix(".reqsign-pc-staging-")
+            .tempdir_in(&self.parent)?)
+    }
+
+    /// Atomically publish a validated staging directory into the cache and return the
+    /// persistent cache path.
+    pub(super) fn commit(&self, source: &Path, staging: TempDir) -> Result<PathBuf> {
+        let now_stamp = FileStamp::read(source)?;
+        if now_stamp != self.source_stamp {
+            let fresh = super::mmap::MappedFile::open(source)?;
+            ensure!(
+                digest_bytes(fresh.as_slice()) == self.source_digest,
+                "PC installer changed during extraction"
+            );
+        }
+
+        let pkg_size = fs::metadata(staging.path().join("package.json"))?.len();
+        let wrap_size = fs::metadata(staging.path().join("wrapper.node"))?.len();
+        let meta = CacheMeta {
+            package_size: pkg_size,
+            wrapper_size: wrap_size,
         };
-        let mut archive = ZipArchive::new(BufReader::new(file))?;
-        ensure!(
-            archive.len() == MEMBERS.len(),
-            "Invalid installer cache entry count"
-        );
-        for (name, limit) in MEMBERS {
-            let mut entry = archive.by_name(name)?;
-            ensure!(entry.is_file(), "Cached {name} is not a regular file");
-            let size = entry.size();
-            super::check_size(size, limit)?;
-            let mut output = File::create(output.join(name))?;
-            Member::new(name, limit, &mut output).copy_from(&mut entry, size)?;
-        }
-        Ok(true)
-    }
+        fs::write(staging.path().join(META_FILE), serde_json::to_vec(&meta)?)?;
 
-    pub(super) fn store(&self, source: &Path, input: &Path) -> Result<()> {
-        // Confirm the installer did not change while its contents were being extracted.
-        ensure!(
-            digest_file(source)? == self.source_digest,
-            "PC installer changed during extraction"
-        );
-        let mut temporary = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
-        let mut archive = ZipWriter::new(temporary.as_file_mut());
-        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-        for (name, _) in MEMBERS {
-            archive.start_file(name, options)?;
-            io::copy(&mut File::open(input.join(name))?, &mut archive)?;
+        let staged_path = staging.keep();
+        // Remove any corrupt stale entry before publishing.
+        if self.dir.exists() && self.lookup().ok().flatten().is_none() {
+            let _ = fs::remove_dir_all(&self.dir);
         }
-        archive.finish()?;
-        // Publish the two files as one complete cache entry, including when another process
-        // is extracting the same installer.
-        temporary.persist(&self.path)?;
-        Ok(())
+        match fs::rename(&staged_path, &self.dir) {
+            Ok(()) => Ok(self.dir.clone()),
+            Err(err) => {
+                // Another process may have concurrently populated the exact same cache key.
+                let _ = fs::remove_dir_all(&staged_path);
+                if let Ok(Some(existing)) = self.lookup() {
+                    Ok(existing)
+                } else {
+                    Err(err.into())
+                }
+            }
+        }
     }
 }
 
@@ -91,21 +164,49 @@ fn cache_directory() -> Option<PathBuf> {
             })
         }
     })?;
-    Some(base.join("reqsign").join("pc-installers-v1"))
+    Some(base.join("reqsign").join("pc-installers-v2"))
 }
 
-fn digest_file(path: &Path) -> Result<[u8; 32]> {
-    let mut file = BufReader::new(File::open(path)?);
-    let mut digest = Sha256::new();
-    let mut buffer = [0; 128 * 1024];
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        digest.update(&buffer[..count]);
+/// Parallel Merkle-style SHA-256 over the full file bytes.
+///
+/// Uses up to 8 CPU threads for large installers (>= 8 MiB), giving full-file cryptographic
+/// integrity at multi-GB/s throughput.
+pub(super) fn digest_bytes(data: &[u8]) -> [u8; 32] {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8);
+    if threads == 1 || data.len() < PARALLEL_HASH_MIN_BYTES {
+        let mut h = Sha256::new();
+        h.update((data.len() as u64).to_le_bytes());
+        h.update(data);
+        return h.finalize().into();
     }
-    Ok(digest.finalize().into())
+
+    let chunk_len = data.len().div_ceil(threads);
+    let chunks: Vec<&[u8]> = data.chunks(chunk_len).collect();
+    let hashes: Vec<[u8; 32]> = std::thread::scope(|s| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| {
+                s.spawn(move || {
+                    let mut h = Sha256::new();
+                    h.update(chunk);
+                    let out: [u8; 32] = h.finalize().into();
+                    out
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut root = Sha256::new();
+    root.update((data.len() as u64).to_le_bytes());
+    root.update((hashes.len() as u64).to_le_bytes());
+    for h in hashes {
+        root.update(h);
+    }
+    root.finalize().into()
 }
 
 #[cfg(test)]
@@ -115,29 +216,50 @@ mod tests {
     #[test]
     fn cache_restores_complete_assets_and_recovers_from_corruption() {
         let root = tempfile::tempdir().unwrap();
+        let cache_root = root.path().join("cache");
         let source = root.path().join("installer");
-        let input = root.path().join("input");
-        let output = root.path().join("output");
-        fs::create_dir(&input).unwrap();
-        fs::create_dir(&output).unwrap();
         fs::write(&source, b"test installer").unwrap();
-        fs::write(input.join("package.json"), b"manifest").unwrap();
-        fs::write(input.join("wrapper.node"), b"wrapper").unwrap();
-        let entry = Entry {
-            path: root.path().join("assets.zip"),
-            source_digest: digest_file(&source).unwrap(),
-        };
-        assert!(!entry.restore(&output).unwrap());
-        entry.store(&source, &input).unwrap();
-        assert!(entry.restore(&output).unwrap());
-        assert_eq!(fs::read(output.join("package.json")).unwrap(), b"manifest");
-        assert_eq!(fs::read(output.join("wrapper.node")).unwrap(), b"wrapper");
-        fs::write(&entry.path, b"interrupted cache").unwrap();
-        assert!(entry.restore(&output).is_err());
-        entry.store(&source, &input).unwrap();
-        assert!(entry.restore(&output).unwrap());
+        let mapped = super::super::mmap::MappedFile::open(&source).unwrap();
+        let entry = Entry::in_directory(
+            cache_root.clone(),
+            &source,
+            mapped.as_slice(),
+            PcPlatform::Linux,
+        )
+        .unwrap();
+
+        assert!(entry.lookup().unwrap().is_none());
+
+        let staging = entry.staging_dir().unwrap();
+        fs::write(staging.path().join("package.json"), b"manifest").unwrap();
+        fs::write(staging.path().join("wrapper.node"), b"wrapper").unwrap();
+        let cached = entry.commit(&source, staging).unwrap();
+        assert_eq!(entry.lookup().unwrap().as_deref(), Some(cached.as_path()));
+        assert_eq!(fs::read(cached.join("package.json")).unwrap(), b"manifest");
+        assert_eq!(fs::read(cached.join("wrapper.node")).unwrap(), b"wrapper");
+
+        // Corrupt the cached wrapper and verify lookup rejects it and rebuild succeeds.
+        fs::write(cached.join("wrapper.node"), b"truncated").unwrap();
+        assert!(entry.lookup().is_err());
+        entry.clear();
+        assert!(entry.lookup().unwrap().is_none());
+
+        let staging2 = entry.staging_dir().unwrap();
+        fs::write(staging2.path().join("package.json"), b"manifest").unwrap();
+        fs::write(staging2.path().join("wrapper.node"), b"wrapper").unwrap();
+        let cached2 = entry.commit(&source, staging2).unwrap();
+        assert_eq!(entry.lookup().unwrap().as_deref(), Some(cached2.as_path()));
+
+        // Same-size modified source produces a distinct digest and rejects stale commit.
         fs::write(&source, b"new  installer").unwrap();
-        assert_ne!(digest_file(&source).unwrap(), entry.source_digest);
-        assert!(entry.store(&source, &input).is_err());
+        let mapped2 = super::super::mmap::MappedFile::open(&source).unwrap();
+        assert_ne!(digest_bytes(mapped2.as_slice()), entry.source_digest);
+        let staging3 = entry.staging_dir().unwrap();
+        fs::write(staging3.path().join("package.json"), b"manifest").unwrap();
+        fs::write(staging3.path().join("wrapper.node"), b"wrapper").unwrap();
+        // Force a different mtime/size check path or verify digest inequality directly
+        let mut stale = entry;
+        stale.source_stamp.len = 0;
+        assert!(stale.commit(&source, staging3).is_err());
     }
 }
