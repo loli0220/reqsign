@@ -9,7 +9,9 @@ use unicorn_engine::RegisterARM64;
 use unicorn_engine::unicorn_const::{Arch, ControlType, HookType, Mode, Prot, uc_error};
 
 use crate::pc::PcSignOutput;
-use crate::pc::x86_emu::{GuestHeap, HostMmap, align_up, align_up_u64, le_i32, le_u32, le_u64};
+use crate::pc::x86_emu::{
+    GuestHeap, HostMmap, align_up, align_up_u64, le_i32, le_u32, le_u64, with_guest_buffers,
+};
 use crate::qsec::jni_impl::SsoPacket;
 
 const IMAGE_BASE: u64 = 0x0000_0001_0000_0000;
@@ -875,6 +877,7 @@ pub struct MacPcSigner {
     ctx: Box<MacEmuCtx>,
     targets: MacSignTargets,
     initialized_for: Option<(String, String, String, String)>,
+    sdk_initialized: bool,
 }
 
 unsafe impl Send for MacPcSigner {}
@@ -1338,6 +1341,7 @@ impl MacPcSigner {
             ctx,
             targets,
             initialized_for: None,
+            sdk_initialized: false,
         };
 
         // Run FEKit __mod_init_func C++ static constructors
@@ -1358,12 +1362,13 @@ impl MacPcSigner {
         if self.initialized_for.as_ref() == Some(&key) {
             return Ok(());
         }
+        self.initialized_for = None;
         self.ctx.profile.apply_macos_qua(qua);
         self.ctx.current_uin = uin.to_string();
         self.ctx.current_guid = guid.to_string();
         self.ctx.current_q36 = q36.to_string();
 
-        let first_init = self.initialized_for.is_none();
+        let first_init = !self.sdk_initialized;
         if first_init {
             if let Some(reg_storage) = self.targets.reg_storage_va {
                 let s = self.ctx.storage_set_cb;
@@ -1373,7 +1378,7 @@ impl MacPcSigner {
             }
             if let Some(set_chan) = self.targets.set_channel_proxy_va {
                 let cb = self.ctx.channel_cb;
-                let _ = self.call_arm64(IMAGE_BASE + set_chan, &[cb]);
+                self.call_arm64(IMAGE_BASE + set_chan, &[cb])?;
             }
         }
         let ctx_fn = if first_init {
@@ -1382,22 +1387,22 @@ impl MacPcSigner {
             self.targets.update_info_va.or(self.targets.fekit_init_va)
         };
         if let Some(fn_va) = ctx_fn {
-            let s_turing = self.alloc_cstr("")?;
-            let s_q36 = self.alloc_cstr(q36)?;
-            let s_qua = self.alloc_cstr(qua)?;
-            let s_uin = self.alloc_cstr(uin)?;
-            let s_guid = self.alloc_cstr(guid)?;
-            let arg_struct = self
-                .ctx
-                .heap
-                .alloc(40, 8)
-                .context("Out of guest heap for Mac InitArgs")?;
-            self.uc.write_u64(arg_struct, s_turing)?;
-            self.uc.write_u64(arg_struct + 8, s_q36)?;
-            self.uc.write_u64(arg_struct + 16, s_qua)?;
-            self.uc.write_u64(arg_struct + 24, s_uin)?;
-            self.uc.write_u64(arg_struct + 32, s_guid)?;
-            let init_res = self.call_arm64(IMAGE_BASE + fn_va, &[arg_struct]);
+            let args = ["", q36, qua, uin, guid];
+            let sizes = [
+                40,
+                1,
+                q36.len() + 1,
+                qua.len() + 1,
+                uin.len() + 1,
+                guid.len() + 1,
+            ];
+            let init_res = self.with_guest_buffers(sizes, |signer, [arg_struct, strings @ ..]| {
+                for (index, (value, addr)) in args.into_iter().zip(strings).enumerate() {
+                    signer.write_cstr(addr, value)?;
+                    signer.uc.write_u64(arg_struct + index as u64 * 8, addr)?;
+                }
+                signer.call_arm64(IMAGE_BASE + fn_va, &[arg_struct])
+            });
             if self.ctx.debug {
                 log::debug!(
                     target: "pc::macos",
@@ -1405,23 +1410,20 @@ impl MacPcSigner {
                     if first_init { "fekit_init" } else { "fekit_update_info" }
                 );
             }
-            self.ctx.heap.free(arg_struct);
-            self.ctx.heap.free(s_turing);
-            self.ctx.heap.free(s_q36);
-            self.ctx.heap.free(s_qua);
-            self.ctx.heap.free(s_uin);
-            self.ctx.heap.free(s_guid);
             init_res?;
         }
+        self.sdk_initialized = true;
         if first_init && let Some(update_cmd) = self.targets.update_cmd_list_va {
             let cb = self.ctx.cmd_list_cb;
             let _ = self.call_arm64(IMAGE_BASE + update_cmd, &[cb]);
         }
         if let Some(is_login) = self.targets.is_login_va {
             let logged_in = !uin.is_empty() && uin != "0";
-            let s_uin = self.alloc_cstr(if logged_in { uin } else { "" })?;
-            let _ = self.call_arm64(IMAGE_BASE + is_login, &[u64::from(logged_in), s_uin]);
-            self.ctx.heap.free(s_uin);
+            let login_uin = if logged_in { uin } else { "" };
+            self.with_guest_buffers([login_uin.len() + 1], |signer, [s_uin]| {
+                signer.write_cstr(s_uin, login_uin)?;
+                signer.call_arm64(IMAGE_BASE + is_login, &[u64::from(logged_in), s_uin])
+            })?;
         }
         self.initialized_for = Some(key);
         Ok(())
@@ -1465,42 +1467,25 @@ impl MacPcSigner {
     pub fn sign(&mut self, req: &super::PcSignRequest<'_>) -> Result<PcSignOutput> {
         self.ensure_init(req.qua, req.uin, req.guid, req.q36)?;
 
-        let cmd_ptr = self.alloc_cstr(req.cmd)?;
-        let src_ptr = self
-            .ctx
-            .heap
-            .alloc(req.body.len().max(16), 16)
-            .context("Out of guest heap for Mac sign src")?;
-        if !req.body.is_empty() {
-            self.uc.mem_write(src_ptr, req.body)?;
-        }
-        let out_ptr = self
-            .ctx
-            .heap
-            .alloc(0x300, 16)
-            .context("Out of guest heap for Mac sign out")?;
-        self.uc.mem_write(out_ptr, &[0u8; 0x300])?;
-
-        let pool = self.ctx.push_autorelease_pool();
-        let call_res = self.call_arm64(
-            IMAGE_BASE + self.targets.sign_va,
-            &[
-                cmd_ptr,
-                src_ptr,
-                req.body.len() as u64,
-                req.seq as u32 as u64,
-                out_ptr,
-            ],
-        );
-        self.ctx.pop_autorelease_pool(pool);
-        self.drain_pending_deallocs();
-
-        let raw = self.uc.mem_read_vec(out_ptr, 0x300);
-        self.ctx.heap.free(cmd_ptr);
-        self.ctx.heap.free(src_ptr);
-        self.ctx.heap.free(out_ptr);
-        let rc = call_res?;
-        let raw = raw?;
+        let (rc, raw) = self.with_guest_buffers(
+            [req.cmd.len() + 1, req.body.len().max(16), 0x300],
+            |signer, [cmd_ptr, src_ptr, out_ptr]| {
+                signer.write_cstr(cmd_ptr, req.cmd)?;
+                signer.uc.mem_write(src_ptr, req.body)?;
+                signer.uc.mem_write(out_ptr, &[0u8; 0x300])?;
+                let rc = signer.call_with_autorelease_pool(
+                    IMAGE_BASE + signer.targets.sign_va,
+                    &[
+                        cmd_ptr,
+                        src_ptr,
+                        req.body.len() as u64,
+                        req.seq as u32 as u64,
+                        out_ptr,
+                    ],
+                )?;
+                Ok((rc, signer.uc.mem_read_vec(out_ptr, 0x300)?))
+            },
+        )?;
         if self.ctx.debug {
             log::debug!(
                 target: "pc::macos",
@@ -1544,30 +1529,17 @@ impl MacPcSigner {
         let Some(on_recv) = self.targets.on_receive_va else {
             bail!("macOS wrapper.node does not expose libsecO3OnReceive");
         };
-        let cmd_ptr = self.alloc_cstr(cmd)?;
-        let data_ptr = if data.is_empty() {
-            0
-        } else {
-            let p = self
-                .ctx
-                .heap
-                .alloc(data.len(), 16)
-                .context("Out of guest heap for Mac onReceive data")?;
-            self.uc.mem_write(p, data)?;
-            p
-        };
-        let pool = self.ctx.push_autorelease_pool();
-        let res = self.call_arm64(
-            IMAGE_BASE + on_recv,
-            &[cmd_ptr, data_ptr, data.len() as u64, 1, callback_id as u64],
-        );
-        self.ctx.pop_autorelease_pool(pool);
-        self.drain_pending_deallocs();
-        self.ctx.heap.free(cmd_ptr);
-        if data_ptr != 0 {
-            self.ctx.heap.free(data_ptr);
-        }
-        res?;
+        self.with_guest_buffers(
+            [cmd.len() + 1, data.len()],
+            |signer, [cmd_ptr, data_ptr]| {
+                signer.write_cstr(cmd_ptr, cmd)?;
+                signer.uc.mem_write(data_ptr, data)?;
+                signer.call_with_autorelease_pool(
+                    IMAGE_BASE + on_recv,
+                    &[cmd_ptr, data_ptr, data.len() as u64, 1, callback_id as u64],
+                )
+            },
+        )?;
         Ok(())
     }
 
@@ -1590,16 +1562,29 @@ impl MacPcSigner {
         self.ctx.cmd_whitelist.clone()
     }
 
-    fn alloc_cstr(&mut self, s: &str) -> Result<u64> {
-        let bytes = s.as_bytes();
-        let addr = self
-            .ctx
-            .heap
-            .alloc(bytes.len() + 1, 8)
-            .context("Out of guest heap for cstr")?;
-        self.uc.mem_write(addr, bytes)?;
-        self.uc.mem_write(addr + bytes.len() as u64, &[0])?;
-        Ok(addr)
+    fn write_cstr(&self, addr: u64, value: &str) -> Result<()> {
+        ensure!(
+            !value.as_bytes().contains(&0),
+            "Embedded NUL in Mac wrapper argument"
+        );
+        self.uc.mem_write(addr, value.as_bytes())?;
+        self.uc.mem_write(addr + value.len() as u64, &[0])
+    }
+
+    fn with_guest_buffers<const N: usize, T>(
+        &mut self,
+        sizes: [usize; N],
+        operation: impl FnOnce(&mut Self, [u64; N]) -> Result<T>,
+    ) -> Result<T> {
+        with_guest_buffers(self, |signer| &mut signer.ctx.heap, sizes, operation)
+    }
+
+    fn call_with_autorelease_pool(&mut self, target: u64, args: &[u64]) -> Result<u64> {
+        let pool = self.ctx.push_autorelease_pool();
+        let result = self.call_arm64(target, args);
+        self.ctx.pop_autorelease_pool(pool);
+        self.drain_pending_deallocs();
+        result
     }
 
     fn call_arm64(&mut self, target: u64, args: &[u64]) -> Result<u64> {

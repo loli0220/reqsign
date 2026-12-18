@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::ops::Range;
 use std::os::raw::c_int;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,7 +10,7 @@ use crate::crypto::hex;
 use crate::pc::PcSignOutput;
 use crate::pc::x86_emu::{
     GuestHeap, HostMmap, StubTable, UC_PROT_ALL, UC_PROT_READ, UC_PROT_WRITE, UcHandle, UcX86,
-    align_up, align_up_u64, le_i32, le_i64, le_u16, le_u32, le_u64, reg, write_return_stub,
+    le_i32, le_i64, le_u16, le_u32, le_u64, reg, with_guest_buffers, write_return_stub,
 };
 use crate::qsec::jni_impl::SsoPacket;
 
@@ -26,6 +27,9 @@ const TLS_SIZE: usize = 64 * 1024;
 const RET_ADDR: u64 = 0x0000_0006_0000_0000;
 const SCRATCH_BASE: u64 = 0x0000_0006_0010_0000;
 const SCRATCH_SIZE: usize = 256 * 1024;
+const STREAM_BASE: u64 = 0x7000_0000;
+const MAX_GUEST_READ: usize = 1024 * 1024;
+const LIBC_ERROR: u64 = u64::MAX;
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
@@ -50,6 +54,12 @@ const R_X86_64_RELATIVE: u32 = 8;
 const R_X86_64_DTPMOD64: u32 = 16;
 const R_X86_64_DTPOFF64: u32 = 17;
 
+fn elf_range(offset: u64, size: u64, limit: usize) -> Result<Range<usize>> {
+    let end = offset.checked_add(size).context("ELF range overflow")?;
+    ensure!(end <= limit as u64, "ELF range exceeds bounds");
+    Ok(offset as usize..end as usize)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct LinuxSignTargets {
     pub sign_va: u64,
@@ -67,6 +77,11 @@ struct Elf64Load {
     offset: u64,
     filesz: u64,
     flags: u32,
+}
+
+enum LinuxVirtualFile {
+    Random,
+    Bytes { data: Vec<u8>, pos: usize },
 }
 
 struct LinuxEmuCtx {
@@ -88,6 +103,10 @@ struct LinuxEmuCtx {
     once_call_got_addr: u64,
     tls_keys: HashMap<u32, u64>,
     next_tls_key: u32,
+    vfiles: HashMap<u64, LinuxVirtualFile>,
+    next_vfd: u64,
+    machine_id: String,
+    boot_id: String,
     kv_store: HashMap<String, Vec<u8>>,
     packets: Vec<SsoPacket>,
     cmd_whitelist: Vec<String>,
@@ -100,6 +119,146 @@ struct LinuxEmuCtx {
     debug: bool,
     last_fault: Option<String>,
     rand_state: u64,
+}
+
+fn linux_random_uuid_bytes() -> Result<[u8; 16]> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("Get Linux guest random bytes: {e}"))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(bytes)
+}
+
+fn linux_random_uuid_v4() -> Result<String> {
+    let b = linux_random_uuid_bytes()?;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    ))
+}
+
+impl LinuxEmuCtx {
+    fn open_virtual_file(&mut self, path: &str) -> Option<u64> {
+        let vf = match path {
+            "/dev/urandom" | "/dev/random" => LinuxVirtualFile::Random,
+            "/proc/sys/kernel/random/uuid" => LinuxVirtualFile::Bytes {
+                data: format!("{}\n", linux_random_uuid_v4().ok()?).into_bytes(),
+                pos: 0,
+            },
+            "/etc/machine-id" | "/var/lib/dbus/machine-id" => LinuxVirtualFile::Bytes {
+                data: format!("{}\n", self.machine_id).into_bytes(),
+                pos: 0,
+            },
+            "/proc/sys/kernel/random/boot_id" => LinuxVirtualFile::Bytes {
+                data: format!("{}\n", self.boot_id).into_bytes(),
+                pos: 0,
+            },
+            "/proc/uptime" => LinuxVirtualFile::Bytes {
+                data: b"86400.12 345600.45\n".to_vec(),
+                pos: 0,
+            },
+            "/proc/meminfo" => LinuxVirtualFile::Bytes {
+                data: b"MemTotal:       16384000 kB\nMemFree:         8192000 kB\nMemAvailable:   12288000 kB\n".to_vec(),
+                pos: 0,
+            },
+            "/proc/cpuinfo" => LinuxVirtualFile::Bytes {
+                data: b"processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Core(TM) i7-12700H\ncpu cores\t: 4\n\n".to_vec(),
+                pos: 0,
+            },
+            "/proc/version" => LinuxVirtualFile::Bytes {
+                data: b"Linux version 6.6.12-generic (gcc 12.3.0) #1 SMP PREEMPT_DYNAMIC\n".to_vec(),
+                pos: 0,
+            },
+            "/proc/sys/kernel/version" => LinuxVirtualFile::Bytes {
+                data: b"#1 SMP PREEMPT_DYNAMIC\n".to_vec(),
+                pos: 0,
+            },
+            "/proc/1000/comm" | "/proc/self/comm" => LinuxVirtualFile::Bytes {
+                data: b"qq\n".to_vec(),
+                pos: 0,
+            },
+            "/sys/class/dmi/id/sys_vendor" | "/sys/class/dmi/id/bios_vendor" => {
+                LinuxVirtualFile::Bytes {
+                    data: b"LENOVO\n".to_vec(),
+                    pos: 0,
+                }
+            }
+            "/sys/class/dmi/id/product_name" => LinuxVirtualFile::Bytes {
+                data: b"21CBCTO1WW\n".to_vec(),
+                pos: 0,
+            },
+            "/sys/class/dmi/id/bios_version" => LinuxVirtualFile::Bytes {
+                data: b"N3AET79W (1.44 )\n".to_vec(),
+                pos: 0,
+            },
+            "/sys/class/dmi/id/bios_date" => LinuxVirtualFile::Bytes {
+                data: b"10/27/2023\n".to_vec(),
+                pos: 0,
+            },
+            "/sys/class/dmi/id/modalias" => LinuxVirtualFile::Bytes {
+                data: b"dmi:bvnLENOVO:bvrN3AET79W:bd10/27/2023:svnLENOVO:pn21CBCTO1WW:\n".to_vec(),
+                pos: 0,
+            },
+            _ => return None,
+        };
+        let handle = self.next_vfd;
+        self.next_vfd += 1;
+        self.vfiles.insert(handle, vf);
+        Some(handle)
+    }
+
+    fn read_virtual_file(
+        &mut self,
+        handle: u64,
+        max_len: usize,
+        copy: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Option<usize> {
+        let max_len = max_len.min(MAX_GUEST_READ);
+        match self.vfiles.get_mut(&handle)? {
+            LinuxVirtualFile::Random => {
+                let mut buf = vec![0; max_len];
+                getrandom::fill(&mut buf).ok()?;
+                copy(&buf).ok()?;
+                Some(buf.len())
+            }
+            LinuxVirtualFile::Bytes { data, pos } => {
+                let start = (*pos).min(data.len());
+                let len = (data.len() - start).min(max_len);
+                copy(&data[start..start + len]).ok()?;
+                *pos += len;
+                Some(len)
+            }
+        }
+    }
+}
+
+fn linux_getrandom(uc: &UcX86, errno_addr: u64, dst: u64, len: u64) -> u64 {
+    let mut buf = vec![0; (len as usize).min(MAX_GUEST_READ)];
+    let errno = if getrandom::fill(&mut buf).is_err() {
+        5 // EIO
+    } else if uc.mem_write(dst, &buf).is_err() {
+        14 // EFAULT
+    } else {
+        return buf.len() as u64;
+    };
+    let _ = uc.write_u32(errno_addr, errno);
+    LIBC_ERROR
 }
 
 pub struct LinuxPcSigner {
@@ -123,28 +282,35 @@ impl LinuxPcSigner {
             "Expected an ELF64 x86_64 wrapper.node"
         );
 
-        let e_phoff = le_u64(&file_bytes, 0x20)? as usize;
+        let e_phoff = le_u64(&file_bytes, 0x20)?;
         let e_phentsize = le_u16(&file_bytes, 0x36)? as usize;
         let e_phnum = le_u16(&file_bytes, 0x38)? as usize;
+        ensure!(e_phentsize >= 56, "Invalid ELF64 program header size");
+        let headers = elf_range(e_phoff, (e_phentsize * e_phnum) as u64, file_bytes.len())
+            .context("Invalid ELF64 program header table")?;
 
         let mut loads = Vec::new();
-        let mut dyn_off = 0usize;
-        let mut dyn_sz = 0usize;
+        let mut dynamic = None;
         let mut pt_tls: Option<(u64, u64, u64)> = None;
         let mut min_va = u64::MAX;
         let mut max_va = 0u64;
 
-        for i in 0..e_phnum {
-            let off = e_phoff + i * e_phentsize;
-            let p_type = le_u32(&file_bytes, off)?;
-            let p_flags = le_u32(&file_bytes, off + 4)?;
-            let p_offset = le_u64(&file_bytes, off + 8)?;
-            let p_vaddr = le_u64(&file_bytes, off + 16)?;
-            let p_filesz = le_u64(&file_bytes, off + 32)?;
-            let p_memsz = le_u64(&file_bytes, off + 40)?;
+        for header in file_bytes[headers].chunks_exact(e_phentsize) {
+            let p_type = le_u32(header, 0)?;
+            let p_flags = le_u32(header, 4)?;
+            let p_offset = le_u64(header, 8)?;
+            let p_vaddr = le_u64(header, 16)?;
+            let p_filesz = le_u64(header, 32)?;
+            let p_memsz = le_u64(header, 40)?;
             if p_type == PT_LOAD {
+                ensure!(p_filesz <= p_memsz, "Invalid PT_LOAD segment sizes");
+                elf_range(p_offset, p_filesz, file_bytes.len())
+                    .context("Invalid PT_LOAD file range")?;
+                let end = p_vaddr
+                    .checked_add(p_memsz)
+                    .context("Invalid PT_LOAD virtual range")?;
                 min_va = min_va.min(p_vaddr & !0xfff);
-                max_va = max_va.max(align_up_u64(p_vaddr + p_memsz, 0x1000));
+                max_va = max_va.max(end);
                 loads.push(Elf64Load {
                     vaddr: p_vaddr,
                     offset: p_offset,
@@ -152,18 +318,26 @@ impl LinuxPcSigner {
                     flags: p_flags,
                 });
             } else if p_type == PT_DYNAMIC {
-                dyn_off = p_offset as usize;
-                dyn_sz = p_filesz as usize;
+                dynamic = Some(
+                    elf_range(p_offset, p_filesz, file_bytes.len())
+                        .context("Invalid PT_DYNAMIC range")?,
+                );
             } else if p_type == PT_TLS && p_memsz > 0 {
+                ensure!(
+                    p_filesz <= p_memsz && p_memsz <= HEAP_SIZE as u64,
+                    "Invalid PT_TLS segment sizes"
+                );
                 pt_tls = Some((p_vaddr, p_filesz, p_memsz));
             }
         }
         ensure!(
-            !loads.is_empty() && min_va == 0,
+            !loads.is_empty() && min_va == 0 && (1..=HEAP_BASE - IMAGE_BASE).contains(&max_va),
             "Invalid ELF64 PT_LOAD layout"
         );
 
-        let image_size = align_up(max_va as usize, 0x1000);
+        let image_size = usize::try_from(max_va)?
+            .checked_next_multiple_of(0x1000)
+            .context("ELF image size overflow")?;
         let mut image_mem = HostMmap::new(image_size)?;
         let img = image_mem.as_mut_slice();
 
@@ -198,18 +372,22 @@ impl LinuxPcSigner {
 
         // Parse PT_DYNAMIC
         let mut dyn_tags: HashMap<u64, u64> = HashMap::new();
-        for i in (0..dyn_sz).step_by(16) {
-            let tag = le_u64(&file_bytes, dyn_off + i)?;
-            let val = le_u64(&file_bytes, dyn_off + i + 8)?;
+        let dynamic = &file_bytes[dynamic.context("Missing PT_DYNAMIC segment")?];
+        let (entries, remainder) = dynamic.as_chunks::<16>();
+        ensure!(remainder.is_empty(), "Invalid PT_DYNAMIC entry size");
+        for entry in entries {
+            let tag = le_u64(entry, 0)?;
+            let val = le_u64(entry, 8)?;
             if tag == DT_NULL {
                 break;
             }
             dyn_tags.insert(tag, val);
         }
 
-        let strtab_va = *dyn_tags.get(&DT_STRTAB).context("Missing DT_STRTAB")? as usize;
-        let strsz = *dyn_tags.get(&DT_STRSZ).context("Missing DT_STRSZ")? as usize;
-        let symtab_va = *dyn_tags.get(&DT_SYMTAB).context("Missing DT_SYMTAB")? as usize;
+        let strtab_va = *dyn_tags.get(&DT_STRTAB).context("Missing DT_STRTAB")?;
+        let strsz = *dyn_tags.get(&DT_STRSZ).context("Missing DT_STRSZ")?;
+        let strtab = elf_range(strtab_va, strsz, img.len()).context("Invalid ELF string table")?;
+        let symtab_va = *dyn_tags.get(&DT_SYMTAB).context("Missing DT_SYMTAB")?;
 
         let mut uc = Box::new(UcX86::new()?);
         uc.mem_map(HEAP_BASE, HEAP_SIZE, UC_PROT_READ | UC_PROT_WRITE)?;
@@ -338,18 +516,16 @@ impl LinuxPcSigner {
         uc.write_u64(empty_envp_addr, 0)?;
 
         let read_sym = |buf: &[u8], sym_idx: usize| -> Result<(String, u16, u64)> {
-            let off = symtab_va + sym_idx * 24;
-            let st_name = le_u32(buf, off)? as usize;
-            let st_shndx = le_u16(buf, off + 6)?;
-            let st_value = le_u64(buf, off + 8)?;
-            let name = if st_name < strsz {
-                let start = strtab_va + st_name;
-                let end = buf[start..strtab_va + strsz]
-                    .iter()
-                    .position(|&b| b == 0)
-                    .map(|p| start + p)
-                    .unwrap_or(start);
-                String::from_utf8_lossy(&buf[start..end]).into_owned()
+            let off = symtab_va
+                .checked_add(sym_idx as u64 * 24)
+                .context("ELF symbol offset overflow")?;
+            let sym = &buf[elf_range(off, 24, buf.len())?];
+            let st_name = le_u32(sym, 0)? as usize;
+            let st_shndx = le_u16(sym, 6)?;
+            let st_value = le_u64(sym, 8)?;
+            let name = if let Some(rest) = buf[strtab.clone()].get(st_name..) {
+                let end = rest.iter().position(|&b| b == 0).unwrap_or(0);
+                String::from_utf8_lossy(&rest[..end]).into_owned()
             } else {
                 String::new()
             };
@@ -358,10 +534,10 @@ impl LinuxPcSigner {
 
         let mut once_call_got_addr = 0u64;
         let mut apply_rela_table = |va: u64, sz: u64| -> Result<()> {
-            let start = va as usize;
-            let end = start + sz as usize;
-            for pos in (start..end).step_by(24) {
-                let r_offset = le_u64(img, pos)? as usize;
+            ensure!(sz.is_multiple_of(24), "Invalid ELF RELA table entry size");
+            let entries = elf_range(va, sz, img.len()).context("Invalid ELF RELA table")?;
+            for pos in entries.step_by(24) {
+                let r_offset = le_u64(img, pos)?;
                 let r_info = le_u64(img, pos + 8)?;
                 let r_addend = le_i64(img, pos + 16)?;
                 let r_type = (r_info & 0xffff_ffff) as u32;
@@ -373,7 +549,9 @@ impl LinuxPcSigner {
                     R_X86_64_64 | R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT => {
                         let (name, shndx, st_val) = read_sym(img, r_sym)?;
                         let sym_addr = if shndx != 0 && st_val != 0 {
-                            IMAGE_BASE + st_val
+                            IMAGE_BASE
+                                .checked_add(st_val)
+                                .context("ELF symbol address overflow")?
                         } else if name.is_empty() {
                             0
                         } else if matches!(name.as_str(), "stdout" | "stderr" | "stdin") {
@@ -398,7 +576,8 @@ impl LinuxPcSigner {
                     R_X86_64_DTPMOD64 => {
                         let (name, _, _) = read_sym(img, r_sym)?;
                         if name.contains("__once_call") && !name.contains("__once_callable") {
-                            once_call_got_addr = IMAGE_BASE + r_offset as u64;
+                            elf_range(r_offset, 8, img.len())?;
+                            once_call_got_addr = IMAGE_BASE + r_offset;
                         }
                         // Module 1 = image's own PT_TLS; module 2 = external TLS symbols
                         Some(if r_sym == 0 { 1 } else { 2 })
@@ -409,10 +588,10 @@ impl LinuxPcSigner {
                     }
                     _ => None,
                 };
-                if let Some(v) = val
-                    && r_offset + 8 <= img.len()
-                {
-                    img[r_offset..r_offset + 8].copy_from_slice(&v.to_le_bytes());
+                if let Some(v) = val {
+                    let slot = elf_range(r_offset, 8, img.len())
+                        .context("Invalid ELF relocation destination")?;
+                    img[slot].copy_from_slice(&v.to_le_bytes());
                 }
             }
             Ok(())
@@ -427,20 +606,25 @@ impl LinuxPcSigner {
 
         // Collect FEKit-range .init_array C++ static constructors after relocations are applied.
         let mut fekit_inits: Vec<u64> = Vec::new();
-        if let (Some(&va), Some(&sz)) = (
-            dyn_tags.get(&DT_INIT_ARRAY),
-            dyn_tags.get(&DT_INIT_ARRAYSZ),
-        ) {
-            let start = va as usize;
-            let len = sz as usize;
-            if start.checked_add(len).is_some_and(|end| end <= img.len()) {
-                for off in (0..len).step_by(8) {
-                    let fn_ptr = le_u64(img, start + off)?;
-                    if fn_ptr >= IMAGE_BASE
-                        && (fn_ptr - IMAGE_BASE).abs_diff(targets.sign_va) <= 0x400_000
-                    {
-                        fekit_inits.push(fn_ptr);
-                    }
+        if let (Some(&va), Some(&sz)) =
+            (dyn_tags.get(&DT_INIT_ARRAY), dyn_tags.get(&DT_INIT_ARRAYSZ))
+        {
+            let entries = elf_range(va, sz, img.len()).context("Invalid ELF init array range")?;
+            ensure!(
+                entries.len().is_multiple_of(8),
+                "Invalid ELF init array entry size"
+            );
+            // FEKit (libfekit.a) spans ~7MB starting just before sign_va (e.g. sign_va=0x677ad71,
+            // constructors from 0x682ff86 through 0x6ddb0a1). Exclude unrelated wrapper.node
+            // constructors well before FEKit while capturing all FEKit static initializers.
+            let min_rva = targets.sign_va.saturating_sub(0x100_000);
+            let max_rva = targets.sign_va.saturating_add(0x800_000);
+            for off in entries.step_by(8) {
+                let fn_ptr = le_u64(img, off)?;
+                if let Some(rva) = fn_ptr.checked_sub(IMAGE_BASE)
+                    && (min_rva..=max_rva).contains(&rva)
+                {
+                    fekit_inits.push(fn_ptr);
                 }
             }
             if debug {
@@ -452,6 +636,9 @@ impl LinuxPcSigner {
             }
         }
 
+        if let Some((tls_va, tls_filesz, _)) = pt_tls {
+            elf_range(tls_va, tls_filesz, img.len()).context("Invalid PT_TLS data range")?;
+        }
         uc.mem_map_host(IMAGE_BASE, image_mem, UC_PROT_ALL)?;
 
         let mut heap = GuestHeap::new(HEAP_BASE, HEAP_SIZE as u64);
@@ -490,6 +677,10 @@ impl LinuxPcSigner {
             once_call_got_addr,
             tls_keys: HashMap::new(),
             next_tls_key: 1,
+            vfiles: HashMap::new(),
+            next_vfd: 100,
+            machine_id: hex::encode_lower(&linux_random_uuid_bytes()?),
+            boot_id: linux_random_uuid_v4()?,
             kv_store: HashMap::new(),
             packets: Vec::new(),
             cmd_whitelist: Vec::new(),
@@ -534,6 +725,7 @@ impl LinuxPcSigner {
         if self.initialized_for.as_ref() == Some(&key) {
             return Ok(());
         }
+        self.initialized_for = None;
         if let Some(reg_storage) = self.targets.reg_storage_va {
             let s = self.ctx.storage_set_cb;
             let g = self.ctx.storage_get_cb;
@@ -542,31 +734,25 @@ impl LinuxPcSigner {
         }
         if let Some(set_chan) = self.targets.set_channel_proxy_va {
             let cb = self.ctx.channel_cb;
-            let _ = self.call_sysv(IMAGE_BASE + set_chan, &[cb]);
+            self.call_sysv(IMAGE_BASE + set_chan, &[cb])?;
         }
         if let Some(init_va) = self.targets.fekit_init_va {
-            let s_turing = self.alloc_cstr("")?;
-            let s_q36 = self.alloc_cstr(q36)?;
-            let s_qua = self.alloc_cstr(qua)?;
-            let s_uin = self.alloc_cstr(uin)?;
-            let s_guid = self.alloc_cstr(guid)?;
-            let arg_struct = self
-                .ctx
-                .heap
-                .alloc(40, 8)
-                .context("Out of guest heap for InitArgs")?;
-            self.uc.write_u64(arg_struct, s_turing)?;
-            self.uc.write_u64(arg_struct + 8, s_q36)?;
-            self.uc.write_u64(arg_struct + 16, s_qua)?;
-            self.uc.write_u64(arg_struct + 24, s_uin)?;
-            self.uc.write_u64(arg_struct + 32, s_guid)?;
-            let _ = self.call_sysv(IMAGE_BASE + init_va, &[arg_struct])?;
-            self.ctx.heap.free(arg_struct);
-            self.ctx.heap.free(s_turing);
-            self.ctx.heap.free(s_q36);
-            self.ctx.heap.free(s_qua);
-            self.ctx.heap.free(s_uin);
-            self.ctx.heap.free(s_guid);
+            let args = ["", q36, qua, uin, guid];
+            let sizes = [
+                40,
+                1,
+                q36.len() + 1,
+                qua.len() + 1,
+                uin.len() + 1,
+                guid.len() + 1,
+            ];
+            self.with_guest_buffers(sizes, |signer, [arg_struct, strings @ ..]| {
+                for (index, (value, addr)) in args.into_iter().zip(strings).enumerate() {
+                    signer.write_cstr(addr, value)?;
+                    signer.uc.write_u64(arg_struct + index as u64 * 8, addr)?;
+                }
+                signer.call_sysv(IMAGE_BASE + init_va, &[arg_struct])
+            })?;
         }
         if let Some(update_cmd) = self.targets.update_cmd_list_va {
             let cb = self.ctx.cmd_list_cb;
@@ -574,9 +760,11 @@ impl LinuxPcSigner {
         }
         if let Some(is_login) = self.targets.is_login_va {
             let logged_in = !uin.is_empty() && uin != "0";
-            let s_uin = self.alloc_cstr(if logged_in { uin } else { "" })?;
-            let _ = self.call_sysv(IMAGE_BASE + is_login, &[u64::from(logged_in), s_uin]);
-            self.ctx.heap.free(s_uin);
+            let login_uin = if logged_in { uin } else { "" };
+            self.with_guest_buffers([login_uin.len() + 1], |signer, [s_uin]| {
+                signer.write_cstr(s_uin, login_uin)?;
+                signer.call_sysv(IMAGE_BASE + is_login, &[u64::from(logged_in), s_uin])
+            })?;
         }
         self.initialized_for = Some(key);
         Ok(())
@@ -584,45 +772,26 @@ impl LinuxPcSigner {
 
     pub fn sign(&mut self, req: &super::PcSignRequest<'_>) -> Result<PcSignOutput> {
         self.ensure_init(req.qua, req.uin, req.guid, req.q36)?;
-
-        let cmd_ptr = self.alloc_cstr(req.cmd)?;
-        let src_ptr = self
-            .ctx
-            .heap
-            .alloc(req.body.len().max(16), 16)
-            .context("Out of guest heap for sign src")?;
-        if !req.body.is_empty() {
-            self.uc.mem_write(src_ptr, req.body)?;
-        }
-        let out_ptr = self
-            .ctx
-            .heap
-            .alloc(0x300, 16)
-            .context("Out of guest heap for sign out")?;
-        self.uc.mem_write(out_ptr, &[0u8; 0x300])?;
-
-        // Push a return address inside wrapper.node? Wait: dladdr checks the return address!
-        // Look at Linux 0x677adb5: mov rdi, [rsp+0x168] -> that's the caller's return address!
-        // Our dladdr stub handles ANY address (including RET_ADDR) by reporting wrapper.node!
-        let rc = self.call_sysv(
-            IMAGE_BASE + self.targets.sign_va,
-            &[
-                cmd_ptr,
-                src_ptr,
-                req.body.len() as u64,
-                req.seq as u32 as u64,
-                out_ptr,
-            ],
+        let raw = self.with_guest_buffers(
+            [req.cmd.len() + 1, req.body.len().max(16), 0x300],
+            |signer, [cmd_ptr, src_ptr, out_ptr]| {
+                signer.write_cstr(cmd_ptr, req.cmd)?;
+                signer.uc.mem_write(src_ptr, req.body)?;
+                signer.uc.mem_write(out_ptr, &[0u8; 0x300])?;
+                let rc = signer.call_sysv(
+                    IMAGE_BASE + signer.targets.sign_va,
+                    &[
+                        cmd_ptr,
+                        src_ptr,
+                        req.body.len() as u64,
+                        req.seq as u32 as u64,
+                        out_ptr,
+                    ],
+                )?;
+                ensure!(rc == 0, "Linux wrapper.node sign returned error {rc}");
+                signer.uc.mem_read_vec(out_ptr, 0x300)
+            },
         )?;
-
-        let raw = self.uc.mem_read_vec(out_ptr, 0x300)?;
-        self.ctx.heap.free(cmd_ptr);
-        self.ctx.heap.free(src_ptr);
-        self.ctx.heap.free(out_ptr);
-
-        if rc != 0 {
-            bail!("Linux wrapper.node sign returned error {rc}");
-        }
 
         let token_len = raw[0x0ff] as usize;
         let extra_len = raw[0x1ff] as usize;
@@ -642,27 +811,17 @@ impl LinuxPcSigner {
         let Some(on_recv) = self.targets.on_receive_va else {
             bail!("Linux wrapper.node does not expose libsecO3OnReceive");
         };
-        let cmd_ptr = self.alloc_cstr(cmd)?;
-        let data_ptr = if data.is_empty() {
-            0
-        } else {
-            let p = self
-                .ctx
-                .heap
-                .alloc(data.len(), 16)
-                .context("Out of guest heap for onReceive data")?;
-            self.uc.mem_write(p, data)?;
-            p
-        };
-        let res = self.call_sysv(
-            IMAGE_BASE + on_recv,
-            &[cmd_ptr, data_ptr, data.len() as u64, 1, callback_id as u64],
-        );
-        self.ctx.heap.free(cmd_ptr);
-        if data_ptr != 0 {
-            self.ctx.heap.free(data_ptr);
-        }
-        res?;
+        self.with_guest_buffers(
+            [cmd.len() + 1, data.len()],
+            |signer, [cmd_ptr, data_ptr]| {
+                signer.write_cstr(cmd_ptr, cmd)?;
+                signer.uc.mem_write(data_ptr, data)?;
+                signer.call_sysv(
+                    IMAGE_BASE + on_recv,
+                    &[cmd_ptr, data_ptr, data.len() as u64, 1, callback_id as u64],
+                )
+            },
+        )?;
         Ok(())
     }
 
@@ -685,16 +844,21 @@ impl LinuxPcSigner {
         self.ctx.cmd_whitelist.clone()
     }
 
-    fn alloc_cstr(&mut self, s: &str) -> Result<u64> {
-        let bytes = s.as_bytes();
-        let addr = self
-            .ctx
-            .heap
-            .alloc(bytes.len() + 1, 8)
-            .context("Out of guest heap for cstr")?;
-        self.uc.mem_write(addr, bytes)?;
-        self.uc.mem_write(addr + bytes.len() as u64, &[0])?;
-        Ok(addr)
+    fn write_cstr(&self, addr: u64, value: &str) -> Result<()> {
+        ensure!(
+            !value.as_bytes().contains(&0),
+            "Embedded NUL in Linux wrapper argument"
+        );
+        self.uc.mem_write(addr, value.as_bytes())?;
+        self.uc.mem_write(addr + value.len() as u64, &[0])
+    }
+
+    fn with_guest_buffers<const N: usize, T>(
+        &mut self,
+        sizes: [usize; N],
+        operation: impl FnOnce(&mut Self, [u64; N]) -> Result<T>,
+    ) -> Result<T> {
+        with_guest_buffers(self, |signer| &mut signer.ctx.heap, sizes, operation)
     }
 
     fn call_sysv(&mut self, target: u64, args: &[u64]) -> Result<u64> {
@@ -770,11 +934,14 @@ fn discover_linux_targets(img: &[u8], loads: &[Elf64Load]) -> Result<LinuxSignTa
         .position(|w| w == pat)
     {
         let idx = search_start + rel_pos + 7;
-        for j in 0..12 {
-            if img[idx + j] == 0xe8 {
-                let disp = le_i32(img, idx + j + 1)?;
-                let call_site = (idx + j) as u64;
+        for pos in idx..(idx + 12).min(search_end.saturating_sub(4)) {
+            if img[pos] == 0xe8 {
+                let disp = le_i32(img, pos + 1)?;
+                let call_site = pos as u64;
                 let tgt = call_site.wrapping_add(5).wrapping_add(disp as i64 as u64);
+                if !(t_start as u64..t_end as u64).contains(&tgt) {
+                    continue;
+                }
                 sign_va = Some(tgt);
                 sign_call_site = Some(call_site);
                 break;
@@ -862,8 +1029,9 @@ fn discover_linux_targets(img: &[u8], loads: &[Elf64Load]) -> Result<LinuxSignTa
                         for j in cpos + 5..(cpos + 0x60).min(region_end.saturating_sub(10)) {
                             if img[j..j + 6] == [0xbf, 0x01, 0x00, 0x00, 0x00, 0xe8] {
                                 let ld = le_i32(img, j + 6)?;
-                                let ltgt =
-                                    (j as u64 + 5).wrapping_add(5).wrapping_add(ld as i64 as u64);
+                                let ltgt = (j as u64 + 5)
+                                    .wrapping_add(5)
+                                    .wrapping_add(ld as i64 as u64);
                                 if ltgt.abs_diff(sign_va) < 0x40000 && ltgt != sign_va {
                                     is_login_va = Some(ltgt);
                                     break;
@@ -886,7 +1054,9 @@ fn discover_linux_targets(img: &[u8], loads: &[Elf64Load]) -> Result<LinuxSignTa
     for pos in (sign_call_site as usize)..region_end.saturating_sub(10) {
         if img[pos..pos + 5] == on_recv_pat && matches!(img[pos + 5], 0xe8 | 0xe9) {
             let d = le_i32(img, pos + 6)?;
-            let tgt = (pos as u64 + 5).wrapping_add(5).wrapping_add(d as i64 as u64);
+            let tgt = (pos as u64 + 5)
+                .wrapping_add(5)
+                .wrapping_add(d as i64 as u64);
             if tgt.abs_diff(sign_va) < 0x40000 && tgt != sign_va {
                 on_receive_va = Some(tgt);
                 break;
@@ -1037,27 +1207,25 @@ fn dispatch_linux_stub(
         }
         "__reqsign_channel_send" => {
             // void SecurityChannelProxy(const char* cmd, const uint8_t* data, uint32_t len, uint64_t callback_id)
-            let cmd = uc.read_cstr(a[0], 256).unwrap_or_default();
-            let len = (a[2] as u32 as usize).min(1024 * 1024);
-            let data = if a[1] != 0 && len > 0 {
-                uc.mem_read_vec(a[1], len).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let cmd = uc.read_cstr(a[0], 256);
+            let len = a[2] as u32 as usize;
             let callback_id = a[3] as i64;
-            if ctx.debug {
-                log::debug!(
-                    target: "pc::linux",
-                    "channel_send(cmd={cmd:?}, len={}, cb={callback_id})",
-                    data.len()
-                );
-            }
-            if !cmd.is_empty() {
+            if let Ok(cmd) = cmd
+                && !cmd.is_empty()
+                && cmd.len() < 256
+                && len <= MAX_GUEST_READ
+                && let Ok(data) = uc.mem_read_vec(a[1], len)
+            {
+                if ctx.debug {
+                    log::debug!(target: "pc::linux", "channel_send(cmd={cmd:?}, len={len}, cb={callback_id})");
+                }
                 ctx.packets.push(SsoPacket {
                     cmd,
                     body: hex::encode_lower(&data),
                     callback_id,
                 });
+            } else {
+                log::debug!(target: "pc::linux", "Dropping malformed SDK channel packet (len={len}, cb={callback_id})");
             }
             0
         }
@@ -1272,6 +1440,20 @@ fn dispatch_linux_stub(
                 0
             }
         }
+        "strtol" | "strtoll" | "strtoul" | "strtoull" | "atoi" | "atol" | "atoll" => {
+            let s = uc.read_cstr(a[0], 256).unwrap_or_default();
+            let is_simple = matches!(base, "atoi" | "atol" | "atoll");
+            let radix = if is_simple { 10 } else { a[2] as i32 };
+            let signed = matches!(base, "strtol" | "strtoll" | "atoi" | "atol" | "atoll");
+            let (val, consumed, errno) = parse_linux_int(&s, radix, signed);
+            if !is_simple && a[1] != 0 && errno != 22 {
+                let _ = uc.write_u64(a[1], a[0].wrapping_add(consumed as u64));
+            }
+            if errno != 0 {
+                let _ = uc.write_u32(ctx.errno_addr, errno);
+            }
+            val
+        }
 
         // --- Dynamic linker / Anti-tamper / TLS ---
         "__tls_get_addr" => {
@@ -1354,21 +1536,11 @@ fn dispatch_linux_stub(
         }
         "syscall" => match a[0] {
             186 => 1001, // SYS_gettid on x86_64
-            318 => {
-                // SYS_getrandom(buf, buflen, flags)
-                let n = (a[2] as usize).min(4096);
-                let mut buf = vec![0u8; n];
-                for b in &mut buf {
-                    ctx.rand_state = ctx
-                        .rand_state
-                        .wrapping_mul(6364136223846793005)
-                        .wrapping_add(1442695040888963407);
-                    *b = (ctx.rand_state >> 33) as u8;
-                }
-                let _ = uc.mem_write(a[1], &buf);
-                n as u64
+            318 => linux_getrandom(uc, ctx.errno_addr, a[1], a[2]),
+            _ => {
+                let _ = uc.write_u32(ctx.errno_addr, 38); // ENOSYS on Linux x86_64
+                LIBC_ERROR
             }
-            _ => 0,
         },
         "madvise" => 0,
         "setmntent" => 0,
@@ -1489,19 +1661,7 @@ fn dispatch_linux_stub(
             }
             0
         }
-        "getrandom" => {
-            let n = (a[1] as usize).min(4096);
-            let mut buf = vec![0u8; n];
-            for b in &mut buf {
-                ctx.rand_state = ctx
-                    .rand_state
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                *b = (ctx.rand_state >> 33) as u8;
-            }
-            let _ = uc.mem_write(a[0], &buf);
-            n as u64
-        }
+        "getrandom" => linux_getrandom(uc, ctx.errno_addr, a[0], a[1]),
         "rand" | "random" => {
             ctx.rand_state = ctx
                 .rand_state
@@ -1600,9 +1760,151 @@ fn dispatch_linux_stub(
             84 => 4,    // _SC_NPROCESSORS_ONLN
             _ => 0,
         },
-        "fopen" | "fopen64" | "opendir" | "popen" => 0,
-        "open" | "open64" | "stat" | "lstat" | "access" | "__xstat" | "__lxstat" => (-1i64) as u64,
-        "close" | "fclose" | "pclose" => 0,
+        "fopen" | "fopen64" => {
+            let path = uc.read_cstr(a[0], 512).unwrap_or_default();
+            if let Some(h) = ctx.open_virtual_file(&path) {
+                // Return a synthetic non-zero FILE* pointer distinguishable from small fds.
+                STREAM_BASE + h
+            } else {
+                0
+            }
+        }
+        "opendir" | "popen" => 0,
+        "open" | "open64" | "__open_2" | "__open64_2" => {
+            let path = uc.read_cstr(a[0], 512).unwrap_or_default();
+            ctx.open_virtual_file(&path).unwrap_or((-1i64) as u64)
+        }
+        "read" | "__read_chk" => {
+            if base == "__read_chk" && a[2] > a[3] {
+                return LIBC_ERROR;
+            }
+            ctx.read_virtual_file(a[0], a[2] as usize, |bytes| uc.mem_write(a[1], bytes))
+                .map_or(LIBC_ERROR, |n| n as u64)
+        }
+        "fread" => {
+            // size_t fread(void* ptr, size_t size, size_t nmemb, FILE* stream)
+            let dst = a[0];
+            let elem_sz = a[1] as usize;
+            let count = a[2] as usize;
+            let stream = a[3];
+            let total = elem_sz.saturating_mul(count);
+            if total > 0
+                && let Some(handle) = stream.checked_sub(STREAM_BASE)
+            {
+                ctx.read_virtual_file(handle, total, |bytes| uc.mem_write(dst, bytes))
+                    .map_or(0, |n| (n / elem_sz) as u64)
+            } else {
+                0
+            }
+        }
+        "fgets" => {
+            // char* fgets(char* s, int size, FILE* stream)
+            let dst = a[0];
+            let max_sz = (a[1] as i32).max(0) as usize;
+            let stream = a[2];
+            if dst == 0 || max_sz == 0 || stream < STREAM_BASE {
+                return 0;
+            }
+            let handle = stream - STREAM_BASE;
+            match ctx.vfiles.get_mut(&handle) {
+                Some(LinuxVirtualFile::Bytes { data, pos }) => {
+                    if *pos >= data.len() {
+                        0
+                    } else {
+                        let avail = &data[*pos..];
+                        let limit = avail.len().min(max_sz - 1);
+                        let take = avail[..limit]
+                            .iter()
+                            .position(|&b| b == b'\n')
+                            .map(|idx| idx + 1)
+                            .unwrap_or(limit);
+                        let mut line = Vec::with_capacity(take + 1);
+                        line.extend_from_slice(&avail[..take]);
+                        line.push(0);
+                        if uc.mem_write(dst, &line).is_ok() {
+                            *pos += take;
+                            dst
+                        } else {
+                            0
+                        }
+                    }
+                }
+                _ => 0,
+            }
+        }
+        "fgetc" | "getc" => {
+            let mut byte = LIBC_ERROR;
+            if let Some(handle) = a[0].checked_sub(STREAM_BASE) {
+                ctx.read_virtual_file(handle, 1, |bytes| {
+                    if let Some(&value) = bytes.first() {
+                        byte = value as u64;
+                    }
+                    Ok(())
+                });
+            }
+            byte
+        }
+        "fseek" => {
+            let stream = a[0];
+            let offset = a[1] as i64;
+            let whence = a[2] as i32;
+            if stream >= STREAM_BASE
+                && let Some(LinuxVirtualFile::Bytes { data, pos }) =
+                    ctx.vfiles.get_mut(&(stream - STREAM_BASE))
+            {
+                let base = match whence {
+                    0 => 0i64,
+                    1 => *pos as i64,
+                    2 => data.len() as i64,
+                    _ => return (-1i64) as u64,
+                };
+                let Some(next) = base
+                    .checked_add(offset)
+                    .and_then(|n| usize::try_from(n).ok())
+                else {
+                    return LIBC_ERROR;
+                };
+                *pos = next;
+                0
+            } else {
+                (-1i64) as u64
+            }
+        }
+        "ftell" => {
+            let stream = a[0];
+            if stream >= STREAM_BASE
+                && let Some(LinuxVirtualFile::Bytes { pos, .. }) =
+                    ctx.vfiles.get(&(stream - STREAM_BASE))
+            {
+                *pos as u64
+            } else {
+                (-1i64) as u64
+            }
+        }
+        "feof" => {
+            let stream = a[0];
+            if stream >= STREAM_BASE
+                && let Some(LinuxVirtualFile::Bytes { data, pos }) =
+                    ctx.vfiles.get(&(stream - STREAM_BASE))
+            {
+                u64::from(*pos >= data.len())
+            } else {
+                1
+            }
+        }
+        "ferror" => 0,
+        "stat" | "lstat" | "access" | "__xstat" | "__lxstat" => (-1i64) as u64,
+        "close" => {
+            ctx.vfiles.remove(&a[0]);
+            0
+        }
+        "fclose" => {
+            if let Some(handle) = a[0].checked_sub(STREAM_BASE) {
+                ctx.vfiles.remove(&handle);
+            }
+            0
+        }
+        "pclose" => 0,
         "snprintf" | "__snprintf_chk" | "sprintf" | "__sprintf_chk" => {
             let (buf, max_size, fmt_addr, first_reg_idx) = match base {
                 "__snprintf_chk" => (a[0], a[1] as usize, a[4], 5usize),
@@ -1619,7 +1921,9 @@ fn dispatch_linux_stub(
             for i in 0..16u64 {
                 vargs.push(uc.read_u64(rsp + 8 + i * 8).unwrap_or(0));
             }
-            let rendered = format_c_x64(uc, &fmt, &vargs);
+            let Some(rendered) = format_c_x64(uc, &fmt, &vargs) else {
+                return LIBC_ERROR;
+            };
             let bytes = rendered.as_bytes();
             if buf != 0 && max_size > 0 {
                 let copy_len = bytes.len().min(max_size - 1);
@@ -1636,7 +1940,9 @@ fn dispatch_linux_stub(
             };
             let fmt = uc.read_cstr(fmt_addr, 4096).unwrap_or_default();
             let vargs = read_sysv_va_list(uc, va_ptr, 16);
-            let rendered = format_c_x64(uc, &fmt, &vargs);
+            let Some(rendered) = format_c_x64(uc, &fmt, &vargs) else {
+                return LIBC_ERROR;
+            };
             let bytes = rendered.as_bytes();
             if buf != 0 && max_size > 0 {
                 let copy_len = bytes.len().min(max_size - 1);
@@ -1735,7 +2041,7 @@ fn read_sysv_va_list(uc: &UcX86, va_ptr: u64, count: usize) -> Vec<u64> {
     out
 }
 
-fn format_c_x64(uc: &UcX86, fmt: &str, args: &[u64]) -> String {
+fn format_c_x64(uc: &UcX86, fmt: &str, args: &[u64]) -> Option<String> {
     let mut out = String::new();
     let bytes = fmt.as_bytes();
     let mut i = 0;
@@ -1767,12 +2073,16 @@ fn format_c_x64(uc: &UcX86, fmt: &str, args: &[u64]) -> String {
         }
         let mut width: usize = 0;
         if i < bytes.len() && bytes[i] == b'*' {
-            width = args.get(arg_idx).copied().unwrap_or(0) as usize;
+            let arg = args.get(arg_idx).copied().unwrap_or(0) as i32;
+            left_align |= arg < 0;
+            width = arg.unsigned_abs() as usize;
             arg_idx += 1;
             i += 1;
         } else {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
-                width = width.saturating_mul(10) + (bytes[i] - b'0') as usize;
+                width = width
+                    .saturating_mul(10)
+                    .saturating_add((bytes[i] - b'0') as usize);
                 i += 1;
             }
         }
@@ -1780,22 +2090,31 @@ fn format_c_x64(uc: &UcX86, fmt: &str, args: &[u64]) -> String {
         if i < bytes.len() && bytes[i] == b'.' {
             i += 1;
             if i < bytes.len() && bytes[i] == b'*' {
-                precision = Some(args.get(arg_idx).copied().unwrap_or(0) as usize);
+                let arg = args.get(arg_idx).copied().unwrap_or(0) as i32;
+                precision = usize::try_from(arg).ok();
                 arg_idx += 1;
                 i += 1;
             } else {
                 let mut p = 0usize;
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    p = p.saturating_mul(10) + (bytes[i] - b'0') as usize;
+                    p = p
+                        .saturating_mul(10)
+                        .saturating_add((bytes[i] - b'0') as usize);
                     i += 1;
                 }
                 precision = Some(p);
             }
         }
+        if width > MAX_GUEST_READ || precision.is_some_and(|p| p > MAX_GUEST_READ) {
+            return None;
+        }
         let mut is_long = false;
+        let mut is_short = 0u8;
         while i < bytes.len() && matches!(bytes[i], b'l' | b'h' | b'z' | b'j' | b't') {
             if matches!(bytes[i], b'l' | b'z' | b'j' | b't') {
                 is_long = true;
+            } else if bytes[i] == b'h' {
+                is_short = is_short.saturating_add(1);
             }
             i += 1;
         }
@@ -1806,34 +2125,63 @@ fn format_c_x64(uc: &UcX86, fmt: &str, args: &[u64]) -> String {
         i += 1;
         let v = args.get(arg_idx).copied().unwrap_or(0);
         arg_idx += 1;
+        let is_int_spec = matches!(spec, b'd' | b'i' | b'u' | b'x' | b'X' | b'o');
+        let apply_int_prec = |prefix: &str, digits: String, is_zero: bool| -> String {
+            if let Some(p) = precision {
+                if p == 0 && is_zero {
+                    return prefix.to_string();
+                }
+                if digits.len() < p {
+                    let mut s = String::with_capacity(prefix.len() + p);
+                    s.push_str(prefix);
+                    for _ in 0..(p - digits.len()) {
+                        s.push('0');
+                    }
+                    s.push_str(&digits);
+                    return s;
+                }
+            }
+            if prefix.is_empty() {
+                digits
+            } else {
+                format!("{prefix}{digits}")
+            }
+        };
         let mut piece = match spec {
             b'd' | b'i' => {
-                if is_long {
-                    format!("{}", v as i64)
+                let signed = if is_long {
+                    v as i64
+                } else if is_short >= 2 {
+                    v as i8 as i64
+                } else if is_short == 1 {
+                    v as i16 as i64
                 } else {
-                    format!("{}", v as i32)
-                }
+                    v as i32 as i64
+                };
+                let (prefix, mag) = if signed < 0 {
+                    ("-", signed.unsigned_abs())
+                } else {
+                    ("", signed as u64)
+                };
+                apply_int_prec(prefix, format!("{mag}"), mag == 0)
             }
-            b'u' => {
-                if is_long {
-                    format!("{v}")
+            b'u' | b'x' | b'X' | b'o' => {
+                let val = if is_long {
+                    v
+                } else if is_short >= 2 {
+                    v as u8 as u64
+                } else if is_short == 1 {
+                    v as u16 as u64
                 } else {
-                    format!("{}", v as u32)
-                }
-            }
-            b'x' => {
-                if is_long {
-                    format!("{v:x}")
-                } else {
-                    format!("{:x}", v as u32)
-                }
-            }
-            b'X' => {
-                if is_long {
-                    format!("{v:X}")
-                } else {
-                    format!("{:X}", v as u32)
-                }
+                    v as u32 as u64
+                };
+                let digits = match spec {
+                    b'u' => format!("{val}"),
+                    b'x' => format!("{val:x}"),
+                    b'X' => format!("{val:X}"),
+                    _ => format!("{val:o}"),
+                };
+                apply_int_prec("", digits, val == 0)
             }
             b'p' => format!("{v:#x}"),
             b'c' => ((v as u8) as char).to_string(),
@@ -1848,17 +2196,23 @@ fn format_c_x64(uc: &UcX86, fmt: &str, args: &[u64]) -> String {
             _ => String::new(),
         };
         if width > piece.len() {
-            let pad_ch = if zero_pad && !left_align { '0' } else { ' ' };
+            let effective_zero = zero_pad && !left_align && !(is_int_spec && precision.is_some());
+            let pad_ch = if effective_zero { '0' } else { ' ' };
             let pad = std::iter::repeat_n(pad_ch, width - piece.len()).collect::<String>();
             if left_align {
                 piece.push_str(&pad);
+            } else if effective_zero && piece.starts_with('-') {
+                piece = format!("-{pad}{}", &piece[1..]);
             } else {
                 piece = format!("{pad}{piece}");
             }
         }
+        if out.len() + piece.len() > MAX_GUEST_READ {
+            return None;
+        }
         out.push_str(&piece);
     }
-    out
+    Some(out)
 }
 
 fn rb_tree_decrement(uc: &UcX86, mut x: u64) -> u64 {
@@ -1884,6 +2238,61 @@ fn rb_tree_decrement(uc: &UcX86, mut x: u64) -> u64 {
             y = uc.read_u64(y + 8).unwrap_or(0);
         }
         y
+    }
+}
+
+fn parse_linux_int(s: &str, mut base: i32, signed: bool) -> (u64, usize, u32) {
+    if base != 0 && !(2..=36).contains(&base) {
+        return (0, 0, 22); // EINVAL
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < bytes.len() {
+        if bytes[i] == b'-' {
+            neg = true;
+            i += 1;
+        } else if bytes[i] == b'+' {
+            i += 1;
+        }
+    }
+    if matches!(base, 0 | 16)
+        && matches!(&bytes[i..], [b'0', b'x' | b'X', next, ..] if next.is_ascii_hexdigit())
+    {
+        base = 16;
+        i += 2;
+    } else if base == 0 {
+        base = if bytes.get(i) == Some(&b'0') { 8 } else { 10 };
+    }
+    let start = i;
+    let radix = base as u32;
+    let limit = if signed {
+        i64::MAX as u64 + u64::from(neg)
+    } else {
+        u64::MAX
+    };
+    let mut acc = Some(0u64);
+    while i < bytes.len() {
+        let Some(d) = (bytes[i] as char).to_digit(radix) else {
+            break;
+        };
+        acc = acc
+            .and_then(|value| value.checked_mul(radix as u64))
+            .and_then(|value| value.checked_add(d as u64))
+            .filter(|&value| value <= limit);
+        i += 1;
+    }
+    if i == start {
+        return (0, 0, 0);
+    }
+    match acc {
+        Some(value) if neg => (value.wrapping_neg(), i, 0),
+        Some(value) => (value, i, 0),
+        None if signed && neg => (limit.wrapping_neg(), i, 34), // ERANGE
+        None => (limit, i, 34),
     }
 }
 
@@ -1944,4 +2353,96 @@ fn is_prime_u64(n: u64) -> bool {
         i += 6;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_libc_integer_and_format_arguments() {
+        assert_eq!(parse_linux_int("0x", 0, true), (0, 1, 0));
+        assert_eq!(parse_linux_int("42", 1, true), (0, 0, 22));
+        assert_eq!(
+            parse_linux_int("-9223372036854775809", 10, true),
+            (i64::MIN as u64, 20, 34)
+        );
+        assert_eq!(
+            parse_linux_int("-18446744073709551616", 10, false),
+            (u64::MAX, 21, 34)
+        );
+
+        let uc = UcX86::new().unwrap();
+        let negative = (-5i32 as u32) as u64;
+        assert_eq!(
+            format_c_x64(&uc, "%*.*d", &[negative, negative, 12]).as_deref(),
+            Some("12   ")
+        );
+        assert!(format_c_x64(&uc, "%999999999999999999999999999d", &[1]).is_none());
+    }
+
+    #[test]
+    fn linux_elf_rejects_overflowing_program_header_offset() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let mut header = [0u8; 64];
+        header[..5].copy_from_slice(b"\x7fELF\x02");
+        header[18..20].copy_from_slice(&62u16.to_le_bytes());
+        header[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        header[54..56].copy_from_slice(&56u16.to_le_bytes());
+        header[56..58].copy_from_slice(&1u16.to_le_bytes());
+        std::io::Write::write_all(&mut file, &header).unwrap();
+        let err = LinuxPcSigner::load(file.path(), false).err().unwrap();
+        assert!(err.to_string().contains("program header table"));
+    }
+
+    #[test]
+    #[ignore = "requires local Linux 3.2.33-52892 wrapper.node fixture"]
+    fn linux_wrapper_login_bootstrap_preserves_uuid_and_named_callback() {
+        let mut signer = LinuxPcSigner::load(
+            Path::new("target/apple-research/desktop-52892/linux/wrapper.node"),
+            false,
+        )
+        .unwrap();
+        let req = crate::pc::PcSignRequest {
+            cmd: "MessageSvc.PbSendMsg",
+            body: &[0x0a, 0x04, 0xde, 0xad, 0xbe, 0xef],
+            seq: 1234,
+            qua: "V1_LNX_NQ_3.2.33_52892_GW_B",
+            uin: "114514",
+            guid: "0123456789abcdef0123456789abcdef",
+            q36: "",
+        };
+        assert_eq!(signer.sign(&req).unwrap().sec_sign.len(), 32);
+        let uuid = signer.ctx.kv_store["app_uuid_20240606"].clone();
+        assert_eq!(uuid.len(), 36);
+        assert_eq!(uuid[14], b'4');
+        let packets = signer.drain_packets();
+        assert!(packets.iter().any(|packet| {
+            packet.callback_id == 0
+                && packet.cmd == "trpc.o3.ecdh_access.EcdhAccess.SsoEstablishShareKey"
+                && !packet.body.is_empty()
+        }));
+
+        let live = signer.ctx.heap.live_bytes();
+        assert!(
+            signer
+                .with_guest_buffers([16, HEAP_SIZE], |_, _| Ok(()))
+                .is_err()
+        );
+        assert_eq!(signer.ctx.heap.live_bytes(), live);
+        let failed: Result<()> =
+            signer.with_guest_buffers([16], |_, _| anyhow::bail!("test error"));
+        assert!(failed.is_err());
+        assert_eq!(signer.ctx.heap.live_bytes(), live);
+
+        assert_eq!(
+            signer
+                .sign(&crate::pc::PcSignRequest { seq: 1235, ..req })
+                .unwrap()
+                .sec_sign
+                .len(),
+            32
+        );
+        assert_eq!(signer.ctx.kv_store["app_uuid_20240606"], uuid);
+    }
 }

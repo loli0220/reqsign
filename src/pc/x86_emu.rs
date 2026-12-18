@@ -580,6 +580,31 @@ pub fn write_return_stub(uc: &UcX86, addr: u64) -> Result<()> {
     uc.mem_write(addr, &[0x90, 0x90, 0x90, 0x90])
 }
 
+pub(super) fn with_guest_buffers<S, T, const N: usize>(
+    signer: &mut S,
+    heap: impl Fn(&mut S) -> &mut GuestHeap,
+    sizes: [usize; N],
+    operation: impl FnOnce(&mut S, [u64; N]) -> Result<T>,
+) -> Result<T> {
+    let mut addresses = [0; N];
+    let result = (|| {
+        let heap = heap(signer);
+        for (addr, size) in addresses.iter_mut().zip(sizes) {
+            if size != 0 {
+                *addr = heap
+                    .alloc(size, 16)
+                    .ok_or_else(|| anyhow!("Out of guest heap"))?;
+            }
+        }
+        operation(signer, addresses)
+    })();
+    let heap = heap(signer);
+    for addr in addresses {
+        heap.free(addr);
+    }
+    result
+}
+
 /// Helper to read a little-endian u64 from a byte slice.
 pub fn le_u64(b: &[u8], off: usize) -> Result<u64> {
     let slice = b

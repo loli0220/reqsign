@@ -825,6 +825,7 @@ dependencies = [
  "env_logger",
  "fastrand",
  "flate2",
+ "getrandom",
  "hfsplus",
  "httparse",
  "libc",
