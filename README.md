@@ -146,7 +146,7 @@ The example permits account `123456789`. An empty `white_list` allows all accoun
 - `--ios-device both|iphone|ipad`: choose which iOS device families to load for CLI `--ipa` (default: `both`).
 - `--pc-installer PATH` loads a PC `.deb`, `.exe`, or `.dmg`. Repeat it to load multiple instances. `--pc-qua QUA` checks the detected QUA when specifying a single installer.
 
-PC installers are extracted directly to obtain `package.json` and `wrapper.node`. Debian and solid 7z archives decode both requested files in one pass, and macOS UDIF `.dmg` chunks decompress in parallel across CPU cores. Subsequent starts reuse the extracted files directly from an atomic directory cache keyed by a parallel Merkle SHA-256 of the installer. The cache lives in `reqsign/pc-installers-v2` under `XDG_CACHE_HOME` (default `~/.cache` on Linux, `~/Library/Caches` on macOS, or `LOCALAPPDATA` on Windows). Cache entries are verified on read, and damaged entries are rebuilt automatically.
+PC installers are extracted directly to obtain `package.json` and `wrapper.node`. Debian and solid 7z archives decode both requested files in one pass, and macOS UDIF `.dmg` chunks decompress in parallel across CPU cores. Subsequent starts reuse the extracted files directly from an atomic directory cache keyed by a parallel Merkle SHA-256 of the installer. The cache lives in `reqsign/pc-installers-v3` under `XDG_CACHE_HOME` (default `~/.cache` on Linux, `~/Library/Caches` on macOS, or `LOCALAPPDATA` on Windows). The service verifies both cached files by SHA-256 and rebuilds damaged entries automatically.
 
 ## Logging
 

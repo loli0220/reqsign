@@ -119,7 +119,6 @@ pub(crate) fn extract(path: &Path, configured_qua: Option<&str>) -> Result<Extra
             Ok(None) => {}
             Err(error) => {
                 log::warn!(target: "installer", "Rebuilding cached assets: {error:#}");
-                cache.clear();
             }
         }
     }
@@ -155,12 +154,12 @@ pub(crate) fn extract(path: &Path, configured_qua: Option<&str>) -> Result<Extra
     check_qua(configured_qua, &qua)?;
 
     let storage = if let Some(cache) = &cache {
-        match cache.commit(&path, staging, sub_id) {
+        cache.check_source(&path)?;
+        match cache.commit(&staging, sub_id) {
             Ok(dir) => ExtractedStorage::Cached(dir),
             Err(error) => {
                 log::warn!(target: "installer", "Could not cache assets: {error:#}");
-                // Fallback: re-extract only if commit failed without returning a path
-                return Err(error);
+                ExtractedStorage::Temp(staging)
             }
         }
     } else {
