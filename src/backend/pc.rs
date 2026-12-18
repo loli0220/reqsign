@@ -124,7 +124,7 @@ impl LocalPcBackend {
         service: &ServiceConfig,
     ) -> Result<Arc<Self>> {
         let wrapper_path = wrapper_path.canonicalize()?;
-        let signer = LocalPcSigner::load(&wrapper_path, service.debug)
+        let mut signer = LocalPcSigner::load(&wrapper_path, service.debug)
             .with_context(|| format!("Load local PC wrapper {}", wrapper_path.display()))?;
         let pc_plat = signer.platform();
         let platform = map_pc_platform(pc_plat);
@@ -163,6 +163,7 @@ impl LocalPcBackend {
         let sub_id = sub_id_override
             .filter(|&id| id > 0)
             .unwrap_or_else(|| detect_pc_sub_id_near_wrapper(&wrapper_path, platform));
+        let cmd_whitelist = signer.cmd_whitelist();
         let protocol = ProtocolConfig {
             qua: qua.clone(),
             version: release.to_string(),
@@ -170,7 +171,7 @@ impl LocalPcBackend {
             package_name: pc_package_name(platform).to_string(),
             fe_version: "pc-wrapper".to_string(),
             apk_signature_md5: String::new(),
-            cmd_whitelist: Vec::new(),
+            cmd_whitelist,
             app_id: pc_app_id(platform),
             sub_id,
             sdk_ver: "nt.wtlogin.0.0.1".to_string(),

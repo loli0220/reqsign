@@ -571,6 +571,7 @@ pub struct MacSignTargets {
     pub sign_va: u64,
     pub reg_storage_va: Option<u64>,
     pub fekit_init_va: Option<u64>,
+    pub update_info_va: Option<u64>,
     pub update_cmd_list_va: Option<u64>,
     pub set_channel_proxy_va: Option<u64>,
     pub is_login_va: Option<u64>,
@@ -853,6 +854,9 @@ impl MacPcSigner {
             }
             if let Some(&va) = sym_map.get("_libsecO3Init") {
                 targets.fekit_init_va = Some(va);
+            }
+            if let Some(&va) = sym_map.get("_libsecO3UpdateInfo") {
+                targets.update_info_va = Some(va);
             }
             if let Some(&va) = sym_map.get("_libsecO3UpdateSecurityCmdList") {
                 targets.update_cmd_list_va = Some(va);
@@ -1184,14 +1188,29 @@ impl MacPcSigner {
             return Ok(());
         }
         self.ctx.profile.apply_macos_qua(qua);
+        self.ctx.current_uin = uin.to_string();
         self.ctx.current_guid = guid.to_string();
-        if let Some(reg_storage) = self.targets.reg_storage_va {
-            let s = self.ctx.storage_set_cb;
-            let g = self.ctx.storage_get_cb;
-            let f = self.ctx.storage_free_cb;
-            self.call_arm64(IMAGE_BASE + reg_storage, &[s, g, f])?;
+        self.ctx.current_q36 = q36.to_string();
+
+        let first_init = self.initialized_for.is_none();
+        if first_init {
+            if let Some(reg_storage) = self.targets.reg_storage_va {
+                let s = self.ctx.storage_set_cb;
+                let g = self.ctx.storage_get_cb;
+                let f = self.ctx.storage_free_cb;
+                self.call_arm64(IMAGE_BASE + reg_storage, &[s, g, f])?;
+            }
+            if let Some(set_chan) = self.targets.set_channel_proxy_va {
+                let cb = self.ctx.channel_cb;
+                let _ = self.call_arm64(IMAGE_BASE + set_chan, &[cb]);
+            }
         }
-        if let Some(init_va) = self.targets.fekit_init_va {
+        let ctx_fn = if first_init {
+            self.targets.fekit_init_va
+        } else {
+            self.targets.update_info_va.or(self.targets.fekit_init_va)
+        };
+        if let Some(fn_va) = ctx_fn {
             let s_turing = self.alloc_cstr("")?;
             let s_q36 = self.alloc_cstr(q36)?;
             let s_qua = self.alloc_cstr(qua)?;
@@ -1207,9 +1226,13 @@ impl MacPcSigner {
             self.uc.write_u64(arg_struct + 16, s_qua)?;
             self.uc.write_u64(arg_struct + 24, s_uin)?;
             self.uc.write_u64(arg_struct + 32, s_guid)?;
-            let init_res = self.call_arm64(IMAGE_BASE + init_va, &[arg_struct]);
+            let init_res = self.call_arm64(IMAGE_BASE + fn_va, &[arg_struct]);
             if self.ctx.debug {
-                log::debug!(target: "pc::macos", "fekit_init -> {init_res:?}");
+                log::debug!(
+                    target: "pc::macos",
+                    "{} -> {init_res:?}",
+                    if first_init { "fekit_init" } else { "fekit_update_info" }
+                );
             }
             self.ctx.heap.free(arg_struct);
             self.ctx.heap.free(s_turing);
@@ -1219,17 +1242,14 @@ impl MacPcSigner {
             self.ctx.heap.free(s_guid);
             init_res?;
         }
-        if let Some(update_cmd) = self.targets.update_cmd_list_va {
+        if first_init && let Some(update_cmd) = self.targets.update_cmd_list_va {
             let cb = self.ctx.cmd_list_cb;
             let _ = self.call_arm64(IMAGE_BASE + update_cmd, &[cb]);
         }
-        if let Some(set_chan) = self.targets.set_channel_proxy_va {
-            let cb = self.ctx.channel_cb;
-            let _ = self.call_arm64(IMAGE_BASE + set_chan, &[cb]);
-        }
         if let Some(is_login) = self.targets.is_login_va {
-            let s_uin = self.alloc_cstr(uin)?;
-            let _ = self.call_arm64(IMAGE_BASE + is_login, &[1, s_uin]);
+            let logged_in = !uin.is_empty() && uin != "0";
+            let s_uin = self.alloc_cstr(if logged_in { uin } else { "" })?;
+            let _ = self.call_arm64(IMAGE_BASE + is_login, &[u64::from(logged_in), s_uin]);
             self.ctx.heap.free(s_uin);
         }
         self.initialized_for = Some(key);
@@ -1843,6 +1863,7 @@ fn discover_macos_arm64_targets(img: &[u8], text_va: u64, text_sz: u64) -> Resul
         sign_va,
         reg_storage_va,
         fekit_init_va,
+        update_info_va: None,
         update_cmd_list_va,
         set_channel_proxy_va: None,
         is_login_va: None,
