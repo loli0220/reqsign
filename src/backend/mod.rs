@@ -734,6 +734,7 @@ impl BackendRegistry {
     pub fn resolve_instance(
         &self,
         name: &str,
+        path: &str,
         params: &HashMap<String, String>,
     ) -> Option<&Arc<dyn SignBackend>> {
         if let Some(&idx) = self.by_name.get(name) {
@@ -744,6 +745,12 @@ impl BackendRegistry {
             group.iter().map(|&idx| &self.backends[idx]).collect();
         if members.len() == 1 {
             return members.into_iter().next();
+        }
+        if path == "/submit"
+            && let Some(callback_id) = callback_id(params)
+            && let Some(&backend) = members.iter().find(|b| b.owns_callback(callback_id))
+        {
+            return Some(backend);
         }
 
         let field = |key| {
@@ -767,11 +774,6 @@ impl BackendRegistry {
             .or_else(|| field("device"))
             && let Some(platform) = Platform::parse(raw)
             && let Some(&b) = members.iter().find(|b| b.meta().platform == platform)
-        {
-            return Some(b);
-        }
-        if let Some(callback_id) = callback_id(params)
-            && let Some(&b) = members.iter().find(|b| b.owns_callback(callback_id))
         {
             return Some(b);
         }
@@ -1132,11 +1134,29 @@ pub(crate) mod tests {
         );
         assert_eq!(
             registry
-                .resolve_instance("ios", &params)
+                .resolve_instance("ios", "/submit", &params)
                 .unwrap()
                 .meta()
                 .name,
             "ipad"
+        );
+        let mut params = params;
+        params.insert("device".into(), "iphone".into());
+        assert_eq!(
+            registry
+                .resolve_instance("ios", "/submit", &params)
+                .unwrap()
+                .meta()
+                .name,
+            "ipad"
+        );
+        assert_eq!(
+            registry
+                .resolve_instance("ios", "/sign", &params)
+                .unwrap()
+                .meta()
+                .name,
+            "iphone"
         );
     }
 
@@ -1279,7 +1299,7 @@ pub(crate) mod tests {
             &["iphone-9.3.95".into(), "ipad-9.3.95".into()],
         );
         assert_eq!(
-            reg.resolve_instance("ios-9.3.95", &HashMap::new())
+            reg.resolve_instance("ios-9.3.95", "/sign", &HashMap::new())
                 .unwrap()
                 .meta()
                 .name,
@@ -1288,6 +1308,7 @@ pub(crate) mod tests {
         assert_eq!(
             reg.resolve_instance(
                 "ios-9.3.95",
+                "/sign",
                 &HashMap::from([("qua".into(), "V1_IPD_SQ_9.3.95_1_APP_A".into())])
             )
             .unwrap()
@@ -1298,6 +1319,7 @@ pub(crate) mod tests {
         assert_eq!(
             reg.resolve_instance(
                 "ios-9.3.95",
+                "/sign",
                 &HashMap::from([("device".into(), "ipad".into())])
             )
             .unwrap()
@@ -1306,7 +1328,7 @@ pub(crate) mod tests {
             "ipad-9.3.95"
         );
         assert_eq!(
-            reg.resolve_instance("ipad-9.3.95", &HashMap::new())
+            reg.resolve_instance("ipad-9.3.95", "/sign", &HashMap::new())
                 .unwrap()
                 .meta()
                 .name,

@@ -116,6 +116,9 @@ impl V2SignGateway {
         if request.command.is_empty() || !is_hex(&request.body) || !is_hex(&request.guid) {
             return error(400, "Expected a command and hexadecimal body and guid");
         }
+        let Some(seq) = super::signing_sequence(request.seq) else {
+            return error(400, "Sequence number is outside the 32-bit range");
+        };
         if let Err(denial) = self.account_policy.check(request.uin) {
             return match denial {
                 AccountDenial::Blacklisted => error(403, "Account is blocked"),
@@ -135,7 +138,7 @@ impl V2SignGateway {
         let input = SignInput {
             uin: request.uin,
             cmd: request.command,
-            seq: request.seq as i32,
+            seq,
             body: body_bytes,
             qua: Some(request.qua.clone()),
             guid: request.guid,
@@ -299,6 +302,36 @@ mod tests {
             assert_eq!(
                 serde_json::from_slice::<Value>(&reply).unwrap()["message"],
                 message
+            );
+        }
+    }
+
+    #[test]
+    fn v2_gateway_rejects_truncated_sequences() {
+        let mut registry = BackendRegistry::new();
+        registry
+            .register(DummyBackend::new(
+                "test",
+                Platform::Linux,
+                "3.2.33",
+                "52892",
+                "test-qua",
+            ))
+            .unwrap();
+        let gateway = V2SignGateway::new(Arc::new(registry), AccountPolicy::default(), None);
+        for (seq, status) in [
+            (i32::MIN as i64 - 1, 400),
+            (i32::MIN as i64, 200),
+            (u32::MAX as i64, 200),
+            (u32::MAX as i64 + 1, 400),
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "command": "test", "seq": seq, "uin": 7, "body": "", "guid": "", "qua": "test-qua"
+            }))
+            .unwrap();
+            assert_eq!(
+                gateway.sign(None, None, &body, &mut Context::default()).0,
+                status
             );
         }
     }

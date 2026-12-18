@@ -27,6 +27,7 @@ const MAX_HTTP_HEADER_BYTES: usize = 256 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_IDLE_BUFFER_CAPACITY: usize = 8192;
 const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const LISTENER_TOKEN: Token = Token(0);
 const WORK_COMPLETED_TOKEN: Token = Token(1);
 
@@ -71,34 +72,37 @@ struct HttpRequest {
 }
 
 impl HttpRequest {
-    fn merged_params(&self) -> HashMap<String, String> {
+    fn merged_params(&self) -> std::result::Result<HashMap<String, String>, &'static str> {
         let mut params = self.query.clone();
         if self.body.is_empty() {
-            return params;
+            return Ok(params);
         }
-        let ct = self
+        let media_type = self
             .headers
             .get("content-type")
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-
-        if ct.contains("application/json") || self.body.first() == Some(&b'{') {
-            if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&self.body) {
-                for (k, v) in map {
-                    let s = match v {
-                        Value::String(st) => st,
-                        Value::Number(n) => n.to_string(),
-                        Value::Bool(b) => b.to_string(),
-                        Value::Null => continue,
-                        other => other.to_string(),
-                    };
-                    params.insert(k, s);
-                }
+            .and_then(|value| value.split(';').next())
+            .unwrap_or_default()
+            .trim();
+        let looks_like_json = self.body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{');
+        if media_type.eq_ignore_ascii_case("application/json") || looks_like_json {
+            let map: serde_json::Map<String, Value> =
+                serde_json::from_slice(&self.body).map_err(|_| "Invalid JSON request body")?;
+            for (k, v) in map {
+                let s = match v {
+                    Value::String(st) => st,
+                    Value::Number(n) => n.to_string(),
+                    Value::Bool(b) => b.to_string(),
+                    Value::Null => continue,
+                    other => other.to_string(),
+                };
+                params.insert(k, s);
             }
-        } else if let Ok(body_str) = std::str::from_utf8(&self.body) {
+        } else {
+            let body_str =
+                std::str::from_utf8(&self.body).map_err(|_| "Invalid UTF-8 request body")?;
             parse_form_urlencoded(body_str, &mut params);
         }
-        params
+        Ok(params)
     }
 }
 
@@ -221,7 +225,6 @@ fn serve(
                         Ok((stream, peer)) => {
                             let stream = TcpStream::from(stream);
                             let _ = stream.set_nodelay(true);
-                            let _ = stream.set_read_timeout(Some(HTTP_IDLE_TIMEOUT));
                             let _ = stream.set_write_timeout(Some(HTTP_IDLE_TIMEOUT));
                             idle.park(
                                 poll.registry(),
@@ -269,6 +272,25 @@ struct Connection {
     buffer: Vec<u8>,
     peer: SocketAddr,
     queued_at: Instant,
+}
+
+struct RequestReader<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl Read for RequestReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP request read deadline exceeded",
+            ));
+        }
+        self.stream.set_read_timeout(Some(remaining))?;
+        self.stream.read(buf)
+    }
 }
 
 #[derive(Default)]
@@ -364,7 +386,11 @@ fn handle_request(
 ) -> bool {
     let mut request_log = access::RequestLog::new(logging, connection.peer, connection.queued_at);
     let stream = &mut connection.stream;
-    let req = match read_http_request(stream, &mut connection.buffer, tmp) {
+    let mut reader = RequestReader {
+        stream,
+        deadline: Instant::now() + HTTP_REQUEST_READ_TIMEOUT,
+    };
+    let req = match read_http_request(&mut reader, &mut connection.buffer, tmp) {
         Ok(Some(request)) => request,
         Err(err) if err.kind() == io::ErrorKind::InvalidData => {
             log::debug!(target: "server", "Invalid HTTP request from {}: {err}", connection.peer);
@@ -714,6 +740,12 @@ fn request_qimei36(params: &HashMap<String, String>) -> &str {
         .map_or("", String::as_str)
 }
 
+fn signing_sequence(value: i64) -> Option<i32> {
+    i32::try_from(value)
+        .or_else(|_| u32::try_from(value).map(|seq| seq as i32))
+        .ok()
+}
+
 fn constant_time_eq(a: &str, b: &str) -> bool {
     bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
@@ -771,7 +803,15 @@ fn route_request(
     access: &mut access::Context,
 ) -> (u16, Vec<u8>) {
     let method = req.method.as_str();
-    let mut params = req.merged_params();
+    let mut params = match req.merged_params() {
+        Ok(params) => params,
+        Err(message) => {
+            if !is_request_authorized(req, &req.query, server_key) {
+                return unauthorized_api_json();
+            }
+            return err_json(-1, message, Value::Null);
+        }
+    };
     let selector = params.remove("instance");
     let target = req
         .path
@@ -835,7 +875,7 @@ fn route_request(
         if selector.as_deref().is_some_and(|value| value != name) {
             return err_json(1, "Conflicting instance selectors.", Value::Null);
         }
-        return match registry.resolve_instance(name, &params) {
+        return match registry.resolve_instance(name, path, &params) {
             Some(backend) => dispatch_backend(method, path, &params, backend.as_ref(), access),
             None => (
                 404,
@@ -911,6 +951,17 @@ fn dispatch_backend(
     access: &mut access::Context,
 ) -> (u16, Vec<u8>) {
     access.backend(&backend.meta().name);
+    if matches!(path, "/sign" | "/register")
+        && params
+            .get("qua")
+            .is_some_and(|qua| !qua.is_empty() && *qua != backend.meta().protocol.qua)
+    {
+        return err_json(
+            1,
+            "The supplied QUA does not match this QQ instance.",
+            Value::Null,
+        );
+    }
     backend.inc_requests();
     if path != "/profile"
         && let Some(reply) = backend.route_native_qsign(method, path, params)
@@ -1083,9 +1134,12 @@ fn handle_sign(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (
         Ok(v) => v.to_string(),
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
-    let seq: i32 = match req_param(params, "seq")
-        .and_then(|s| s.parse().map_err(|_| (-1, "invalid seq".into())))
-    {
+    let seq: i32 = match req_param(params, "seq").and_then(|s| {
+        s.parse()
+            .ok()
+            .and_then(signing_sequence)
+            .ok_or_else(|| (-1, "invalid seq".into()))
+    }) {
         Ok(v) => v,
         Err((c, m)) => return err_json(c, m, Value::Null),
     };
@@ -1771,14 +1825,90 @@ mod tests {
     }
 
     #[test]
+    fn qsign_validates_explicit_qua_json_and_sequence() {
+        use crate::backend::{Platform, tests::DummyBackend};
+
+        let mut registry = BackendRegistry::new();
+        registry
+            .register(DummyBackend::new(
+                "linux",
+                Platform::Linux,
+                "3.2.33",
+                "52892",
+                "linux-qua",
+            ))
+            .unwrap();
+        let send = |target: &str, body: &[u8]| {
+            let req = make_req("POST", target, &[], body);
+            let (_, response) = route_request(
+                &req,
+                &registry,
+                "",
+                &AccountPolicy::default(),
+                &mut access::Context::default(),
+            );
+            serde_json::from_slice::<Value>(&response).unwrap()
+        };
+        assert_eq!(
+            send(
+                "/sign?cmd=Test&uin=7&seq=4294967295&buffer=&qua=linux-qua",
+                b""
+            )["code"],
+            0
+        );
+        assert_eq!(
+            send("/sign?cmd=Test&uin=7&seq=4294967296&buffer=", b"")["msg"],
+            "invalid seq"
+        );
+        for target in ["/sign", "/instances/linux/sign"] {
+            let query = format!("{target}?cmd=Test&uin=7&seq=1&buffer=&qua=different-qua");
+            assert_eq!(
+                send(&query, b"")["msg"],
+                "The supplied QUA does not match this QQ instance."
+            );
+        }
+        assert_eq!(
+            send("/sign?cmd=Test&uin=7&seq=1&buffer=", b" \n{bad JSON")["msg"],
+            "Invalid JSON request body"
+        );
+        assert_eq!(
+            send(
+                "/sign",
+                b" \n{\"cmd\":\"Test\",\"uin\":7,\"seq\":1,\"buffer\":\"\"}"
+            )["code"],
+            0
+        );
+    }
+
+    #[test]
+    fn expired_http_read_deadline_does_not_read_from_socket() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(b"test").unwrap();
+        let mut reader = RequestReader {
+            stream: &stream,
+            deadline: Instant::now(),
+        };
+        assert_eq!(
+            reader.read(&mut [0; 4]).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
     fn request_auth_checks_headers_params_and_precedence() {
         let secret = "my-secret-token";
 
         let plain = make_req("GET", "/instances", &[], b"");
-        assert!(is_request_authorized(&plain, &plain.merged_params(), ""));
+        assert!(is_request_authorized(
+            &plain,
+            &plain.merged_params().unwrap(),
+            ""
+        ));
         assert!(!is_request_authorized(
             &plain,
-            &plain.merged_params(),
+            &plain.merged_params().unwrap(),
             secret
         ));
 
@@ -1790,7 +1920,7 @@ mod tests {
         );
         assert!(is_request_authorized(
             &bearer,
-            &bearer.merged_params(),
+            &bearer.merged_params().unwrap(),
             secret
         ));
 
@@ -1802,7 +1932,7 @@ mod tests {
         );
         assert!(is_request_authorized(
             &bearer_ci,
-            &bearer_ci.merged_params(),
+            &bearer_ci.merged_params().unwrap(),
             secret
         ));
 
@@ -1814,14 +1944,14 @@ mod tests {
         );
         assert!(is_request_authorized(
             &api_key,
-            &api_key.merged_params(),
+            &api_key.merged_params().unwrap(),
             secret
         ));
 
         let query_req = make_req("GET", "/sign?key=my-secret-token", &[], b"");
         assert!(is_request_authorized(
             &query_req,
-            &query_req.merged_params(),
+            &query_req.merged_params().unwrap(),
             secret
         ));
 
@@ -1833,7 +1963,7 @@ mod tests {
         );
         assert!(is_request_authorized(
             &form_req,
-            &form_req.merged_params(),
+            &form_req.merged_params().unwrap(),
             secret
         ));
 
@@ -1845,7 +1975,7 @@ mod tests {
         );
         assert!(is_request_authorized(
             &json_req,
-            &json_req.merged_params(),
+            &json_req.merged_params().unwrap(),
             secret
         ));
 
@@ -1860,7 +1990,7 @@ mod tests {
         );
         assert!(!is_request_authorized(
             &bad_bearer,
-            &bad_bearer.merged_params(),
+            &bad_bearer.merged_params().unwrap(),
             secret
         ));
 
@@ -1872,7 +2002,7 @@ mod tests {
         );
         assert!(!is_request_authorized(
             &bad_scheme,
-            &bad_scheme.merged_params(),
+            &bad_scheme.merged_params().unwrap(),
             secret
         ));
 
@@ -1884,7 +2014,7 @@ mod tests {
         );
         assert!(!is_request_authorized(
             &bad_api_key,
-            &bad_api_key.merged_params(),
+            &bad_api_key.merged_params().unwrap(),
             secret
         ));
     }
