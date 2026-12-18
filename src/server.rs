@@ -941,7 +941,7 @@ fn server_info(
             .load(std::sync::atomic::Ordering::Relaxed),
         rss_kb: read_self_rss_kb(),
     };
-    ok_json("IAA 云天明 章北海", info)
+    ok_json("success", info)
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -977,7 +977,7 @@ fn route_backend(
                 total_requests: stats.total_requests,
                 rss_kb: read_self_rss_kb(),
             };
-            ok_json("IAA 云天明 章北海", info)
+            ok_json("success", info)
         }
         ("GET", "/health" | "/ping") => health(),
         ("GET", "/ver") => ok_json(
