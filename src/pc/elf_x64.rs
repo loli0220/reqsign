@@ -1391,10 +1391,15 @@ fn dispatch_linux_stub(
             };
             if let Some(tok) = next_tok {
                 let bytes = tok.as_bytes();
+                let sso_buf = a[1] + 16;
+                let old_ptr = uc.read_u64(a[1]).unwrap_or(0);
+                if old_ptr != 0 && old_ptr != sso_buf && ctx.heap.size_of(old_ptr).is_some() {
+                    ctx.heap.free(old_ptr);
+                }
                 let dst_buf = if bytes.len() <= 15 {
-                    a[1] + 16
+                    sso_buf
                 } else {
-                    let p = ctx.heap.alloc(bytes.len() + 1, 8).unwrap_or(a[1] + 16);
+                    let p = ctx.heap.alloc(bytes.len() + 1, 8).unwrap_or(sso_buf);
                     let _ = uc.write_u64(a[1] + 16, bytes.len() as u64);
                     p
                 };

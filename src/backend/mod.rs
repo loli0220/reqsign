@@ -415,20 +415,31 @@ impl<T> AccountRuntimes<T> {
         create: bool,
         operation: impl FnOnce(&mut Option<T>) -> Result<R, BackendError>,
     ) -> Result<R, BackendError> {
+        let mut evicted_zero: Option<AccountSlot<T>> = None;
         let slot = {
             let mut accounts = self.accounts.lock().unwrap();
             if let Some(slot) = accounts.get(&uin) {
                 Arc::clone(slot)
             } else if !create {
                 return Err(BackendError::NotRegistered);
-            } else if accounts.len() >= self.limit {
-                return Err(BackendError::AccountLimit);
             } else {
+                if accounts.len() >= self.limit
+                    && uin != 0
+                    && accounts
+                        .get(&0)
+                        .is_some_and(|zero| Arc::strong_count(zero) == 1)
+                {
+                    evicted_zero = accounts.remove(&0);
+                }
+                if accounts.len() >= self.limit {
+                    return Err(BackendError::AccountLimit);
+                }
                 let slot = Arc::new(SerialSigner::new(None));
                 accounts.insert(uin, Arc::clone(&slot));
                 slot
             }
         };
+        drop(evicted_zero);
         let mut runtime = if self.backpressure {
             slot.lock_with_backpressure()?
         } else {
@@ -1009,6 +1020,36 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert_eq!(accounts.count(), 2);
+    }
+
+    #[test]
+    fn account_runtimes_evicts_idle_zero_uin_slot_at_limit() {
+        let accounts = AccountRuntimes::new(1, true);
+        accounts
+            .with(0, true, |slot| {
+                *slot = Some(42);
+                Ok(())
+            })
+            .unwrap();
+        assert!(accounts.contains(0));
+        assert_eq!(accounts.count(), 1);
+
+        // Real account login at limit=1 evicts the idle anonymous uin=0 QR-login slot.
+        accounts
+            .with(3340817229, true, |slot| {
+                *slot = Some(99);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!accounts.contains(0));
+        assert!(accounts.contains(3340817229));
+        assert_eq!(accounts.count(), 1);
+
+        // A second real account still respects the limit.
+        assert!(matches!(
+            accounts.with(10001, true, |_| Ok(())),
+            Err(BackendError::AccountLimit)
+        ));
     }
 
     pub(crate) struct DummyBackend {

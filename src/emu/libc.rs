@@ -2366,7 +2366,11 @@ pub fn dispatch_libc_svc<B: JniBridge>(
                 }
             }
         }
-        "munmap" | "mprotect" | "madvise" | "mincore" | "prctl" | "getrusage" => write_ret(uc, 0),
+        "munmap" => {
+            ctx.syscall.munmap(uc, a0, a1 as usize);
+            write_ret(uc, 0);
+        }
+        "mprotect" | "madvise" | "mincore" | "prctl" | "getrusage" => write_ret(uc, 0),
         "getpid" => write_ret(uc, u64::from(ctx.syscall.vfs.pid)),
         "getppid" => write_ret(uc, 1),
         "gettid" => write_ret(uc, u64::from(ctx.syscall.current_tid)),

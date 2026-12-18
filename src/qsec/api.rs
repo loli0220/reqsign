@@ -113,16 +113,32 @@ pub fn dispatch_event(vm: &mut QSecVm, cmd: &str, uin: &str) -> Result<()> {
     Ok(())
 }
 
+fn gc_local_state(vm: &mut QSecVm, wm: JniHandle) {
+    let mut guard = vm.emu.ctx_mut();
+    let ctx = &mut *guard;
+    ctx.jni.gc_local_refs(wm);
+    let objects = &ctx.jni.objects;
+    ctx.bridge
+        .list_objects
+        .retain(|h, _| objects.contains_key(h));
+    ctx.bridge
+        .sign_results
+        .retain(|h, _| objects.contains_key(h));
+}
+
 pub fn request_token(vm: &mut QSecVm) -> Result<()> {
     let this = vm.unique_instance("com/tencent/mobileqq/sign/QQSecuritySign");
-    let _ = call_native(
+    let wm = vm.emu.ctx().jni.current_handle_watermark();
+    let res = call_native(
         vm,
         "com/tencent/mobileqq/sign/QQSecuritySign",
         "requestToken",
         "()V",
         this,
         &[],
-    )?;
+    );
+    gc_local_state(vm, wm);
+    res?;
     Ok(())
 }
 
@@ -148,28 +164,28 @@ pub fn get_sign(
         .new_byte_array(seq.to_be_bytes().to_vec());
     let j_uin = vm.emu.ctx_mut().jni.new_string(uin);
 
-    let ret_handle = call_native(
+    let call_res = call_native(
         vm,
         "com/tencent/mobileqq/sign/QQSecuritySign",
         "getSign",
         "(Lcom/tencent/mobileqq/qsec/qsecurity/QSec;Ljava/lang/String;Ljava/lang/String;[B[BLjava/lang/String;)Lcom/tencent/mobileqq/sign/QQSecuritySign$SignResult;",
         this,
         &[qsec, j_qua, j_cmd, j_buf, j_seq, j_uin],
-    )?;
-
-    if ret_handle == 0 {
-        vm.emu.ctx_mut().jni.gc_local_refs(wm);
-        bail!("QQSecuritySign.getSign returned NULL");
-    }
-    let result = vm
-        .emu
-        .ctx_mut()
-        .bridge
-        .sign_results
-        .remove(&ret_handle)
-        .ok_or_else(|| anyhow!("SignResult handle 0x{:x} not populated", ret_handle))?;
-    vm.emu.ctx_mut().jni.gc_local_refs(wm);
-    Ok(result)
+    );
+    let ret_handle = match call_res {
+        Ok(h) if h != 0 => h,
+        Ok(_) => {
+            gc_local_state(vm, wm);
+            bail!("QQSecuritySign.getSign returned NULL");
+        }
+        Err(err) => {
+            gc_local_state(vm, wm);
+            return Err(err);
+        }
+    };
+    let result = vm.emu.ctx_mut().bridge.sign_results.remove(&ret_handle);
+    gc_local_state(vm, wm);
+    result.ok_or_else(|| anyhow!("SignResult handle 0x{:x} not populated", ret_handle))
 }
 
 /// QQ 9.x getCmdWhiteList (returns native whitelist if registered, or MMKV kO3WhiteCmdListKey)
@@ -198,21 +214,24 @@ pub fn get_cmd_whitelist(vm: &mut QSecVm) -> Vec<String> {
             continue;
         }
         let this = vm.unique_instance(class);
+        let wm = vm.emu.ctx().jni.current_handle_watermark();
+        let mut out = Vec::new();
         if let Ok(list_h) = call_native(vm, class, "getCmdWhiteList", sig, this, &[])
             && list_h != 0
         {
             let ctx = vm.emu.ctx();
             if let Some(items) = ctx.bridge.list_objects.get(&list_h) {
-                let mut out = Vec::with_capacity(items.len());
+                out.reserve(items.len());
                 for &h in items {
                     if let Some(s) = ctx.jni.get_string(h) {
                         out.push(s.to_string());
                     }
                 }
-                if !out.is_empty() {
-                    return out;
-                }
             }
+        }
+        gc_local_state(vm, wm);
+        if !out.is_empty() {
+            return out;
         }
     }
     vm.emu
@@ -384,25 +403,32 @@ pub fn qsec_do_something(vm: &mut QSecVm, ctx: JniHandle) -> Result<i32> {
 }
 
 pub fn qsec_get_est(vm: &mut QSecVm) -> Result<Vec<u8>> {
+    let this = vm.unique_instance("com/tencent/mobileqq/qsec/qsecest/QsecEst");
+    let wm = vm.emu.ctx().jni.current_handle_watermark();
     let ctx = vm
         .emu
         .ctx_mut()
         .jni
         .new_instance("android/content/Context", None);
-    let this = vm.unique_instance("com/tencent/mobileqq/qsec/qsecest/QsecEst");
     let guid = vm.env_data().guid.clone();
     let j_guid = vm.emu.ctx_mut().jni.new_string(guid);
     let j_empty = vm.emu.ctx_mut().jni.new_string("");
 
-    let ret_h = call_native(
+    let call_res = call_native(
         vm,
         "com/tencent/mobileqq/qsec/qsecest/QsecEst",
         "d",
         "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)[B",
         this,
         &[ctx, j_guid, j_empty],
-    )?;
-    let bytes = vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec();
+    );
+    let bytes = call_res
+        .as_ref()
+        .ok()
+        .map(|&ret_h| vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec())
+        .unwrap_or_default();
+    gc_local_state(vm, wm);
+    call_res?;
     vm.emu.ctx_mut().bridge.est_data = Some(bytes.clone());
     Ok(bytes)
 }
@@ -419,10 +445,18 @@ pub fn qsec_get_lite_sign(vm: &mut QSecVm, cmd: &str, buffer: &[u8]) -> Result<V
         .is_some()
     {
         let this = vm.unique_instance(QSEC);
+        let wm = vm.emu.ctx().jni.current_handle_watermark();
         let j_cmd = vm.emu.ctx_mut().jni.new_string(cmd);
         let j_buf = vm.emu.ctx_mut().jni.new_byte_array(buffer.to_vec());
-        let ret_h = call_native(vm, QSEC, "getLiteSign", SIG, this, &[j_cmd, j_buf])?;
-        return Ok(vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec());
+        let call_res = call_native(vm, QSEC, "getLiteSign", SIG, this, &[j_cmd, j_buf]);
+        let out = call_res
+            .as_ref()
+            .ok()
+            .map(|&ret_h| vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec())
+            .unwrap_or_default();
+        gc_local_state(vm, wm);
+        call_res?;
+        return Ok(out);
     }
     dandelion_energy(vm, cmd, buffer)
 }
@@ -430,16 +464,24 @@ pub fn qsec_get_lite_sign(vm: &mut QSecVm, cmd: &str, buffer: &[u8]) -> Result<V
 /// QQ 9.x QSec.getXwDebugID (TLV 0x553 / Debug XWID)
 pub fn qsec_get_xw_debug_id(vm: &mut QSecVm, data: &str) -> Result<Vec<u8>> {
     let this = vm.unique_instance("com/tencent/mobileqq/qsec/qsecurity/QSec");
+    let wm = vm.emu.ctx().jni.current_handle_watermark();
     let j_data = vm.emu.ctx_mut().jni.new_string(data);
-    let ret_h = call_native(
+    let call_res = call_native(
         vm,
         "com/tencent/mobileqq/qsec/qsecurity/QSec",
         "getXwDebugID",
         "(Ljava/lang/String;)[B",
         this,
         &[j_data],
-    )?;
-    Ok(vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec())
+    );
+    let out = call_res
+        .as_ref()
+        .ok()
+        .map(|&ret_h| vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec())
+        .unwrap_or_default();
+    gc_local_state(vm, wm);
+    call_res?;
+    Ok(out)
 }
 
 /// QQ 9.x QSec.getFeKitAttach (falls back to QSec.getXwDebugID when getFeKitAttach is not a native method)
@@ -449,25 +491,32 @@ pub fn qsec_get_fekit_attach(
     cmd: &str,
     sub_cmd: &str,
 ) -> Result<Vec<u8>> {
+    let this = vm.unique_instance("com/tencent/mobileqq/qsec/qsecurity/QSec");
+    let wm = vm.emu.ctx().jni.current_handle_watermark();
     let ctx = vm
         .emu
         .ctx_mut()
         .jni
         .new_instance("android/content/Context", None);
-    let this = vm.unique_instance("com/tencent/mobileqq/qsec/qsecurity/QSec");
     let j_uin = vm.emu.ctx_mut().jni.new_string(uin);
     let j_cmd = vm.emu.ctx_mut().jni.new_string(cmd);
     let j_sub = vm.emu.ctx_mut().jni.new_string(sub_cmd);
-    match call_native(
+    let call_res = call_native(
         vm,
         "com/tencent/mobileqq/qsec/qsecurity/QSec",
         "getFeKitAttach",
         "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)[B",
         this,
         &[ctx, j_uin, j_cmd, j_sub],
-    ) {
-        Ok(ret_h) => Ok(vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec()),
-        Err(_) => {
+    );
+    let out = call_res
+        .as_ref()
+        .ok()
+        .map(|&ret_h| vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec());
+    gc_local_state(vm, wm);
+    match out {
+        Some(bytes) => Ok(bytes),
+        None => {
             // In QQ 9.x Java, QSec.getFeKitAttach(ctx, uin, cmd, subCmd) delegates to getXwDebugID(uin).
             let data = if !uin.is_empty() {
                 uin
@@ -593,9 +642,10 @@ pub fn channel_on_native_receive(
     const WITH_STATUS: &str = "(Ljava/lang/String;[BZIJ)V";
     const RECEIVE: &str = "onNativeReceive";
     let this = vm.unique_instance(CLASS);
+    let wm = vm.emu.ctx().jni.current_handle_watermark();
     let j_cmd = vm.emu.ctx_mut().jni.new_string(cmd);
     let j_data = vm.emu.ctx_mut().jni.new_byte_array(data.to_vec());
-    if vm
+    let res = if vm
         .emu
         .ctx()
         .jni
@@ -610,7 +660,7 @@ pub fn channel_on_native_receive(
             WITH_STATUS,
             this,
             &[j_cmd, j_data, 1, u32::MAX.into(), callback_id as u64],
-        )?;
+        )
     } else {
         call_native(
             vm,
@@ -619,8 +669,10 @@ pub fn channel_on_native_receive(
             "(Ljava/lang/String;[BZJ)V",
             this,
             &[j_cmd, j_data, 1, callback_id as u64],
-        )?;
-    }
+        )
+    };
+    gc_local_state(vm, wm);
+    res?;
     Ok(())
 }
 
@@ -629,20 +681,27 @@ pub fn dandelion_energy(vm: &mut QSecVm, data: &str, salt: &[u8]) -> Result<Vec<
     let wm = vm.emu.ctx().jni.current_handle_watermark();
     let j_data = vm.emu.ctx_mut().jni.new_string(data);
     let j_salt = vm.emu.ctx_mut().jni.new_byte_array(salt.to_vec());
-    let ret_h = call_native(
+    let call_res = call_native(
         vm,
         "com/tencent/mobileqq/qsec/qsecdandelionsdk/Dandelion",
         "energy",
         "(Ljava/lang/Object;Ljava/lang/Object;)[B",
         this,
         &[j_data, j_salt],
-    )?;
-    if ret_h == 0 {
-        vm.emu.ctx_mut().jni.gc_local_refs(wm);
-        bail!("Dandelion.energy returned NULL");
-    }
+    );
+    let ret_h = match call_res {
+        Ok(h) if h != 0 => h,
+        Ok(_) => {
+            gc_local_state(vm, wm);
+            bail!("Dandelion.energy returned NULL");
+        }
+        Err(err) => {
+            gc_local_state(vm, wm);
+            return Err(err);
+        }
+    };
     let out = vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec();
-    vm.emu.ctx_mut().jni.gc_local_refs(wm);
+    gc_local_state(vm, wm);
     Ok(out)
 }
 
@@ -653,12 +712,13 @@ pub fn bytedata_get_byte(
     salt: &[u8],
     guid: &str,
 ) -> Result<Vec<u8>> {
+    let this = vm.unique_instance("com/tencent/secprotocol/ByteData");
+    let wm = vm.emu.ctx().jni.current_handle_watermark();
     let ctx = vm
         .emu
         .ctx_mut()
         .jni
         .new_instance("android/content/Context", None);
-    let this = vm.unique_instance("com/tencent/secprotocol/ByteData");
     let proc_name = format!("{}:MSF", vm.env_data().package_name);
     let str_items = ["1", "1", uin, data, guid, "0", "", "init", &proc_name];
     let handles: Vec<u64> = str_items
@@ -683,7 +743,9 @@ pub fn bytedata_get_byte(
         if let Ok(ret_h) = call_native(vm, cls, "getByte", sig_v9, this, &[ctx, j_salt])
             && ret_h != 0
         {
-            return Ok(vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec());
+            let out = vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec();
+            gc_local_state(vm, wm);
+            return Ok(out);
         }
     }
 
@@ -701,8 +763,11 @@ pub fn bytedata_get_byte(
             &[ctx, 1, 0, 0, 0, j_arr, j_empty, j_uin, j_salt],
         ) && ret_h != 0
         {
-            return Ok(vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec());
+            let out = vm.emu.ctx().jni.get_bytes(ret_h).unwrap_or(&[]).to_vec();
+            gc_local_state(vm, wm);
+            return Ok(out);
         }
     }
+    gc_local_state(vm, wm);
     bail!("ByteData.getByte not registered or returned NULL")
 }

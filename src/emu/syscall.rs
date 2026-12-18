@@ -82,6 +82,30 @@ impl SyscallState {
         }
     }
 
+    pub fn munmap(&mut self, uc: &Dynarmic, addr: u64, len: usize) {
+        let start = addr & !0xFFF;
+        let aligned = (len + 0xFFF) & !0xFFF;
+        if start != 0 && aligned > 0 {
+            // Always release physical RAM immediately even for partial unmaps
+            self.host_madvise_dontneed(start, aligned);
+            let _ = uc.mem_unmap(start, aligned);
+            if let Some(pos) = self
+                .mapped_regions
+                .iter()
+                .position(|r| r.guest_addr == start && r.size == aligned)
+            {
+                let r = self.mapped_regions.swap_remove(pos);
+                unsafe {
+                    libc::munmap(r.host_ptr, r.size);
+                }
+                let end = (start + aligned as u64 + 0xFFFF) & !0xFFFF;
+                if end == self.mmap_next {
+                    self.mmap_next = start;
+                }
+            }
+        }
+    }
+
     pub fn alloc_mmap(&mut self, uc: &Dynarmic, len: usize, prot: u32) -> Result<u64, i64> {
         self.alloc_mmap_aligned(uc, len, prot, 1)
     }
@@ -515,27 +539,7 @@ impl SyscallState {
             }
             // munmap(addr, length)
             215 => {
-                let start = a0 & !0xFFF;
-                let aligned = ((a1 as usize) + 0xFFF) & !0xFFF;
-                if start != 0 && aligned > 0 {
-                    // Always release physical RAM immediately even for partial unmaps
-                    self.host_madvise_dontneed(start, aligned);
-                    let _ = uc.mem_unmap(start, aligned);
-                    if let Some(pos) = self
-                        .mapped_regions
-                        .iter()
-                        .position(|r| r.guest_addr == start && r.size == aligned)
-                    {
-                        let r = self.mapped_regions.swap_remove(pos);
-                        unsafe {
-                            libc::munmap(r.host_ptr, r.size);
-                        }
-                        let end = (start + aligned as u64 + 0xFFFF) & !0xFFFF;
-                        if end == self.mmap_next {
-                            self.mmap_next = start;
-                        }
-                    }
-                }
+                self.munmap(uc, a0, a1 as usize);
                 0
             }
             // mmap(addr, length, prot, flags, fd, offset)

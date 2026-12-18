@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow, bail};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
 use unicorn_engine::unicorn_const::{Arch, HookType, Mode, Prot, uc_error};
@@ -391,13 +391,19 @@ impl Drop for UcX86 {
     }
 }
 
-/// Simple bump+reuse heap allocator inside guest address space.
+/// Coalescing best-fit heap allocator inside guest address space.
+///
+/// Maintains non-overlapping, non-adjacent free blocks in `free_by_addr` (keyed by start address)
+/// mirrored in `free_by_size` (`(len, addr)`) for O(log N) best-fit allocation, splitting,
+/// immediate coalescing on free, and top-of-heap cursor shrinking.
 pub struct GuestHeap {
     base: u64,
     size: u64,
     cursor: u64,
     allocs: HashMap<u64, usize>,
-    free_list: Vec<(u64, usize)>,
+    live_bytes: usize,
+    free_by_addr: BTreeMap<u64, usize>,
+    free_by_size: BTreeSet<(usize, u64)>,
 }
 
 impl GuestHeap {
@@ -407,43 +413,116 @@ impl GuestHeap {
             size,
             cursor: base,
             allocs: HashMap::new(),
-            free_list: Vec::new(),
+            live_bytes: 0,
+            free_by_addr: BTreeMap::new(),
+            free_by_size: BTreeSet::new(),
+        }
+    }
+
+    fn insert_free(&mut self, mut start: u64, mut len: usize) {
+        if len == 0 {
+            return;
+        }
+        // Coalesce with immediately preceding free block.
+        if let Some((&prev_addr, &prev_len)) = self.free_by_addr.range(..start).next_back()
+            && prev_addr + prev_len as u64 == start
+        {
+            self.free_by_addr.remove(&prev_addr);
+            self.free_by_size.remove(&(prev_len, prev_addr));
+            start = prev_addr;
+            len += prev_len;
+        }
+        // Coalesce with immediately following free block.
+        let end = start + len as u64;
+        if let Some(next_len) = self.free_by_addr.remove(&end) {
+            self.free_by_size.remove(&(next_len, end));
+            len += next_len;
+        }
+        // If this block reaches the bump cursor, shrink the cursor instead of keeping a tail hole.
+        if start + len as u64 == self.cursor {
+            self.cursor = start;
+        } else {
+            self.free_by_addr.insert(start, len);
+            self.free_by_size.insert((len, start));
         }
     }
 
     pub fn alloc(&mut self, size: usize, align: usize) -> Option<u64> {
-        let align = align.max(16) as u64;
-        let sz = align_up(size.max(16), 16);
-        // Check free list for exact/close fit
-        if let Some(pos) = self
-            .free_list
-            .iter()
-            .position(|&(addr, cap)| cap >= sz && cap <= sz * 2 && (addr & (align - 1)) == 0)
-        {
-            let (addr, cap) = self.free_list.swap_remove(pos);
-            self.allocs.insert(addr, cap);
-            return Some(addr);
+        if size as u64 > self.size {
+            return None;
         }
-        let addr = align_up_u64(self.cursor, align);
+        let align = align.clamp(16, 65536).next_power_of_two() as u64;
+        let sz = align_up(size.max(16), 16);
+        if sz as u64 > self.size {
+            return None;
+        }
+
+        // Best-fit search in free_by_size. When align == 16 (the common case), every free block is
+        // already 16-byte aligned, so the very first entry >= sz succeeds in O(log N).
+        let candidate = self
+            .free_by_size
+            .range((sz, 0)..)
+            .find_map(|&(cap, block_addr)| {
+                let aligned_addr = align_up_u64(block_addr, align);
+                let prefix = (aligned_addr - block_addr) as usize;
+                (cap >= prefix.saturating_add(sz)).then_some((cap, block_addr, aligned_addr, prefix))
+            });
+
+        if let Some((cap, block_addr, aligned_addr, prefix)) = candidate {
+            self.free_by_size.remove(&(cap, block_addr));
+            self.free_by_addr.remove(&block_addr);
+            if prefix > 0 {
+                self.insert_free(block_addr, prefix);
+            }
+            let suffix = cap - prefix - sz;
+            if suffix > 0 {
+                self.insert_free(aligned_addr + sz as u64, suffix);
+            }
+            self.allocs.insert(aligned_addr, sz);
+            self.live_bytes += sz;
+            return Some(aligned_addr);
+        }
+
+        let old_cursor = self.cursor;
+        let addr = align_up_u64(old_cursor, align);
         let end = addr.checked_add(sz as u64)?;
-        if end > self.base + self.size {
+        if end > self.base.checked_add(self.size)? {
             return None;
         }
         self.cursor = end;
+        if addr > old_cursor {
+            self.insert_free(old_cursor, (addr - old_cursor) as usize);
+        }
         self.allocs.insert(addr, sz);
+        self.live_bytes += sz;
         Some(addr)
     }
 
     pub fn free(&mut self, addr: u64) {
-        if let Some(cap) = self.allocs.remove(&addr)
-            && self.free_list.len() < 4096
-        {
-            self.free_list.push((addr, cap));
+        if let Some(cap) = self.allocs.remove(&addr) {
+            self.live_bytes = self.live_bytes.saturating_sub(cap);
+            self.insert_free(addr, cap);
         }
     }
 
     pub fn size_of(&self, addr: u64) -> Option<usize> {
         self.allocs.get(&addr).copied()
+    }
+
+    pub fn live_allocs(&self) -> usize {
+        self.allocs.len()
+    }
+
+    pub fn live_bytes(&self) -> usize {
+        self.live_bytes
+    }
+
+    pub fn used_cursor(&self) -> u64 {
+        self.cursor - self.base
+    }
+
+    pub fn free_blocks(&self) -> usize {
+        self.free_by_addr.len()
     }
 }
 
@@ -535,4 +614,77 @@ pub fn le_i64(b: &[u8], off: usize) -> Result<i64> {
         .get(off..off + 8)
         .ok_or_else(|| anyhow!("Out-of-bounds i64 read at {off:#x}"))?;
     Ok(i64::from_le_bytes(slice.try_into().unwrap()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GuestHeap;
+
+    #[test]
+    fn guest_heap_coalesces_splits_and_shrinks_cursor() {
+        let mut heap = GuestHeap::new(0x1000_0000, 1024 * 1024);
+
+        // Cycle 5,000 varying-size allocations (> 10 MiB total) through a 1 MiB heap,
+        // proving coalescing & reuse far beyond both heap size and old 4096-entry free_list cap.
+        let mut ptrs = Vec::new();
+        for i in 0..5000usize {
+            let sz = 16 + (i % 257) * 16;
+            let p = heap.alloc(sz, 16).expect("alloc should succeed");
+            assert_eq!(p & 15, 0);
+            ptrs.push(p);
+            if ptrs.len() >= 64 {
+                for old in ptrs.drain(..32) {
+                    heap.free(old);
+                }
+            }
+        }
+        for p in ptrs.drain(..) {
+            heap.free(p);
+        }
+        assert_eq!(heap.live_allocs(), 0);
+        assert_eq!(heap.live_bytes(), 0);
+        assert_eq!(heap.free_blocks(), 0);
+        assert_eq!(heap.used_cursor(), 0);
+
+        // Coalesce interior blocks and split a large freed block.
+        let a = heap.alloc(256, 16).unwrap();
+        let b = heap.alloc(512, 16).unwrap();
+        let c = heap.alloc(256, 16).unwrap();
+        let guard = heap.alloc(64, 16).unwrap();
+        heap.free(a);
+        heap.free(c);
+        assert_eq!(heap.free_blocks(), 2);
+        heap.free(b);
+        // a + b + c merged into one 1024-byte free block.
+        assert_eq!(heap.free_blocks(), 1);
+        let big = heap.alloc(768, 16).unwrap();
+        assert_eq!(big, a);
+        assert_eq!(heap.free_blocks(), 1); // 256-byte suffix remains
+        let small = heap.alloc(256, 16).unwrap();
+        assert_eq!(small, a + 768);
+        assert_eq!(heap.free_blocks(), 0);
+
+        // Alignment gap becomes reusable and freeing guard shrinks cursor.
+        let page = heap.alloc(128, 4096).unwrap();
+        assert_eq!(page & 4095, 0);
+        heap.free(page);
+        heap.free(big);
+        heap.free(small);
+        heap.free(guard);
+        assert_eq!(heap.live_allocs(), 0);
+        assert_eq!(heap.free_blocks(), 0);
+        assert_eq!(heap.used_cursor(), 0);
+    }
+
+    #[test]
+    fn guest_heap_rejects_oversize_and_double_free_is_noop() {
+        let mut heap = GuestHeap::new(0x1000_0000, 4096);
+        assert_eq!(heap.alloc(usize::MAX, 16), None);
+        assert_eq!(heap.alloc(8192, 16), None);
+        let p = heap.alloc(1024, 16).unwrap();
+        heap.free(p);
+        heap.free(p);
+        assert_eq!(heap.live_allocs(), 0);
+        assert_eq!(heap.used_cursor(), 0);
+    }
 }

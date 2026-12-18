@@ -913,7 +913,12 @@ fn dispatch_win_stub(ctx: &mut WinEmuCtx, uc: &UcX86, name: &str, a: [u64; 6]) -
             0
         }
         "VirtualAlloc" => ctx.heap.alloc(a[1] as usize, 4096).unwrap_or(0),
-        "VirtualFree" => 1,
+        "VirtualFree" => {
+            if a[0] != 0 && (a[2] & 0x8000) != 0 {
+                ctx.heap.free(a[0]);
+            }
+            1
+        }
         "VirtualQuery" => {
             // SIZE_T VirtualQuery(LPCVOID lpAddress, PMEMORY_BASIC_INFORMATION lpBuffer, SIZE_T dwLength)
             // MEMORY_BASIC_INFORMATION (x64, 48 bytes):
@@ -1221,12 +1226,18 @@ fn dispatch_win_stub(ctx: &mut WinEmuCtx, uc: &UcX86, name: &str, a: [u64; 6]) -
         | "IsDebuggerPresent"
         | "FindWindowA"
         | "FindWindowW"
+        | "GetForegroundWindow"
+        | "Process32First"
+        | "Process32FirstW"
+        | "Process32Next"
+        | "Process32NextW"
         | "CreateThread"
         | "GetThreadId"
         | "VerSetConditionMask"
         | "VerifyVersionInfoW"
         | "SleepConditionVariableSRW"
         | "SleepConditionVariableCS" => 0,
+        "CreateToolhelp32Snapshot" => (-1i64) as u64, // INVALID_HANDLE_VALUE
         "CloseHandle" | "AreFileApisANSI" | "IsValidCodePage" | "CreateDirectoryA" => 1,
         "GetFileAttributesA" | "GetFileAttributesW" => 0xffff_ffff, // INVALID_FILE_ATTRIBUTES
         "qq_magic_napi_register" => 0,

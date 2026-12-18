@@ -556,6 +556,7 @@ pub struct JniState {
     next_fid: u64,
     pub objects: HashMap<JniHandle, DvmObject>,
     pub global_refs: HashSet<JniHandle>,
+    deleted_globals: HashSet<JniHandle>,
     pub class_handles: HashMap<String, JniHandle>,
     pub methods: HashMap<u64, MethodId>,
     pub method_cache: HashMap<(String, String, String, bool), u64>,
@@ -593,6 +594,7 @@ impl JniState {
             next_fid: 0x20000,
             objects: HashMap::new(),
             global_refs: HashSet::new(),
+            deleted_globals: HashSet::new(),
             class_handles: HashMap::new(),
             methods: HashMap::new(),
             method_cache: HashMap::new(),
@@ -638,17 +640,26 @@ impl JniState {
 
     pub fn mark_global(&mut self, h: JniHandle) {
         if h != 0 {
+            self.deleted_globals.remove(&h);
             self.global_refs.insert(h);
         }
     }
 
-    /// Reclaim any temporary local JNI objects created since `watermark` that were not promoted to global refs.
+    /// Reclaim any temporary local JNI objects created since `watermark` (and any global refs
+    /// deleted via `DeleteGlobalRef`) that are no longer promoted or owned by live worker threads.
     pub fn gc_local_refs(&mut self, watermark: JniHandle) {
-        self.objects.retain(|&h, _| {
-            h < watermark
-                || self.global_refs.contains(&h)
-                || self.local_ref_threads.contains_key(&h)
+        let deleted = std::mem::take(&mut self.deleted_globals);
+        self.objects.retain(|&h, obj| {
+            if matches!(obj, DvmObject::Class { .. }) {
+                return true;
+            }
+            if self.global_refs.contains(&h) || self.local_ref_threads.contains_key(&h) {
+                return true;
+            }
+            h < watermark && !deleted.contains(&h)
         });
+        self.pinned_arrays
+            .retain(|_, handle| self.objects.contains_key(handle));
     }
 
     pub(crate) fn select_thread(&mut self, thread: u32) {
@@ -843,6 +854,7 @@ impl JniState {
             // 21: NewGlobalRef / 226: NewWeakGlobalRef
             21 | 226 => {
                 if a1 != 0 {
+                    self.deleted_globals.remove(&a1);
                     self.global_refs.insert(a1);
                 }
                 a1
@@ -851,7 +863,9 @@ impl JniState {
             25 => a1,
             // 22: DeleteGlobalRef / 227: DeleteWeakGlobalRef
             22 | 227 => {
-                self.global_refs.remove(&a1);
+                if self.global_refs.remove(&a1) {
+                    self.deleted_globals.insert(a1);
+                }
                 0
             }
             // 23: DeleteLocalRef

@@ -619,6 +619,14 @@ struct MacEmuCtx {
     // Synthetic Foundation object handles: handle -> SyntheticObj
     synth_objs: HashMap<u64, SyntheticObj>,
     next_synth_obj: u64,
+    // Interned permanent singleton handles: class_name -> handle
+    singletons: HashMap<String, u64>,
+    // ObjC ARC reference counts for dynamic objects (synth_objs + heap internal ObjC instances)
+    obj_rc: HashMap<u64, u32>,
+    // Nested ObjC autorelease pools
+    autorelease_pools: Vec<Vec<u64>>,
+    // Internal ObjC heap instances whose rc reached 0 and await dealloc/.cxx_destruct + free
+    pending_deallocs: Vec<u64>,
     // Cached guest buffers for NSString::UTF8String / NSData::bytes
     cstr_cache: HashMap<u64, u64>,
     data_cache: HashMap<u64, u64>,
@@ -672,11 +680,134 @@ impl MacEmuCtx {
         h
     }
 
-    fn alloc_synth(&mut self, obj: SyntheticObj) -> u64 {
+    fn intern_singleton(&mut self, name: &str) -> u64 {
+        if let Some(&h) = self.singletons.get(name) {
+            return h;
+        }
+        let h = self.next_synth_obj;
+        self.next_synth_obj += 16;
+        self.synth_objs
+            .insert(h, SyntheticObj::Singleton(name.to_string()));
+        self.singletons.insert(name.to_string(), h);
+        h
+    }
+
+    fn alloc_synth_owned(&mut self, obj: SyntheticObj) -> u64 {
+        if let SyntheticObj::Singleton(ref name) = obj {
+            return self.intern_singleton(name);
+        }
+        let permanent = matches!(obj, SyntheticObj::IosDelegate | SyntheticObj::Null);
+        match &obj {
+            SyntheticObj::Array(items) => {
+                for &item in items {
+                    self.objc_retain(item);
+                }
+            }
+            SyntheticObj::Dict(map) => {
+                for &val in map.values() {
+                    self.objc_retain(val);
+                }
+            }
+            _ => {}
+        }
         let h = self.next_synth_obj;
         self.next_synth_obj += 16;
         self.synth_objs.insert(h, obj);
+        if !permanent {
+            self.obj_rc.insert(h, 1);
+        }
         h
+    }
+
+    fn alloc_synth(&mut self, obj: SyntheticObj) -> u64 {
+        let h = self.alloc_synth_owned(obj);
+        self.objc_autorelease(h);
+        h
+    }
+
+    fn track_internal_objc(&mut self, inst: u64) {
+        if inst != 0 {
+            self.obj_rc.insert(inst, 1);
+        }
+    }
+
+    fn push_autorelease_pool(&mut self) -> u64 {
+        self.autorelease_pools.push(Vec::new());
+        self.autorelease_pools.len() as u64
+    }
+
+    fn pop_autorelease_pool(&mut self, token: u64) {
+        if token == 0 {
+            return;
+        }
+        let target_len = (token as usize).saturating_sub(1);
+        while self.autorelease_pools.len() > target_len {
+            if let Some(pool) = self.autorelease_pools.pop() {
+                for h in pool.into_iter().rev() {
+                    self.objc_release(h);
+                }
+            }
+        }
+    }
+
+    fn objc_retain(&mut self, h: u64) {
+        if h != 0
+            && let Some(rc) = self.obj_rc.get_mut(&h)
+        {
+            *rc = rc.saturating_add(1);
+        }
+    }
+
+    fn objc_autorelease(&mut self, h: u64) {
+        if h != 0
+            && self.obj_rc.contains_key(&h)
+            && let Some(top) = self.autorelease_pools.last_mut()
+        {
+            top.push(h);
+        }
+    }
+
+    fn objc_release(&mut self, h: u64) {
+        if h == 0 {
+            return;
+        }
+        let mut stack = vec![h];
+        while let Some(cur) = stack.pop() {
+            if cur == 0 {
+                continue;
+            }
+            let Some(rc) = self.obj_rc.get_mut(&cur) else {
+                continue;
+            };
+            if *rc > 1 {
+                *rc -= 1;
+                continue;
+            }
+            self.obj_rc.remove(&cur);
+            if let Some(so) = self.synth_objs.remove(&cur) {
+                self.invalidate_cstr_cache(cur);
+                self.invalidate_data_cache(cur);
+                match so {
+                    SyntheticObj::Array(items) => stack.extend(items),
+                    SyntheticObj::Dict(map) => stack.extend(map.into_values()),
+                    _ => {}
+                }
+            } else if self.heap.size_of(cur).is_some() {
+                self.pending_deallocs.push(cur);
+            }
+        }
+    }
+
+    fn invalidate_cstr_cache(&mut self, handle: u64) {
+        if let Some(old_ptr) = self.cstr_cache.remove(&handle) {
+            self.heap.free(old_ptr);
+        }
+    }
+
+    fn invalidate_data_cache(&mut self, handle: u64) {
+        if let Some(old_ptr) = self.data_cache.remove(&handle) {
+            self.heap.free(old_ptr);
+        }
     }
 
     fn read_objc_string(&self, uc: &UcArm64, handle: u64) -> Option<String> {
@@ -1156,6 +1287,10 @@ impl MacPcSigner {
             int_class_by_name,
             synth_objs: HashMap::new(),
             next_synth_obj: OBJC_OBJ_BASE,
+            singletons: HashMap::new(),
+            obj_rc: HashMap::new(),
+            autorelease_pools: Vec::new(),
+            pending_deallocs: Vec::new(),
             cstr_cache: HashMap::new(),
             data_cache: HashMap::new(),
             ffi_types,
@@ -1292,6 +1427,41 @@ impl MacPcSigner {
         Ok(())
     }
 
+    fn drain_pending_deallocs(&mut self) {
+        let mut budget = 4096usize;
+        while budget > 0
+            && let Some(inst) = self.ctx.pending_deallocs.pop()
+        {
+            budget -= 1;
+            if let Ok(isa) = self.uc.read_u64(inst)
+                && self.ctx.int_classes.contains_key(&isa)
+            {
+                if let Some(imp) = self.ctx.lookup_internal_imp(isa, "dealloc", false) {
+                    let _ = self.call_arm64(imp, &[inst, 0]);
+                }
+                let mut cur = isa;
+                for _ in 0..16 {
+                    let Some((dtor, sup)) = self.ctx.int_classes.get(&cur).map(|info| {
+                        (
+                            info.instance_methods.get(".cxx_destruct").copied(),
+                            info.superclass,
+                        )
+                    }) else {
+                        break;
+                    };
+                    if let Some(imp) = dtor {
+                        let _ = self.call_arm64(imp, &[inst, 0]);
+                    }
+                    if sup == 0 || sup == cur {
+                        break;
+                    }
+                    cur = sup;
+                }
+            }
+            self.ctx.heap.free(inst);
+        }
+    }
+
     pub fn sign(&mut self, req: &super::PcSignRequest<'_>) -> Result<PcSignOutput> {
         self.ensure_init(req.qua, req.uin, req.guid, req.q36)?;
 
@@ -1311,7 +1481,8 @@ impl MacPcSigner {
             .context("Out of guest heap for Mac sign out")?;
         self.uc.mem_write(out_ptr, &[0u8; 0x300])?;
 
-        let rc = self.call_arm64(
+        let pool = self.ctx.push_autorelease_pool();
+        let call_res = self.call_arm64(
             IMAGE_BASE + self.targets.sign_va,
             &[
                 cmd_ptr,
@@ -1320,12 +1491,30 @@ impl MacPcSigner {
                 req.seq as u32 as u64,
                 out_ptr,
             ],
-        )?;
+        );
+        self.ctx.pop_autorelease_pool(pool);
+        self.drain_pending_deallocs();
 
-        let raw = self.uc.mem_read_vec(out_ptr, 0x300)?;
+        let raw = self.uc.mem_read_vec(out_ptr, 0x300);
         self.ctx.heap.free(cmd_ptr);
         self.ctx.heap.free(src_ptr);
         self.ctx.heap.free(out_ptr);
+        let rc = call_res?;
+        let raw = raw?;
+        if self.ctx.debug {
+            log::debug!(
+                target: "pc::macos",
+                "heap after sign({}): live={} ({}B) cursor={}B free_blocks={} synth={} cstr_cache={} data_cache={}",
+                req.cmd,
+                self.ctx.heap.live_allocs(),
+                self.ctx.heap.live_bytes(),
+                self.ctx.heap.used_cursor(),
+                self.ctx.heap.free_blocks(),
+                self.ctx.synth_objs.len(),
+                self.ctx.cstr_cache.len(),
+                self.ctx.data_cache.len(),
+            );
+        }
 
         if (rc as u32) != 0 {
             bail!(
@@ -1367,10 +1556,13 @@ impl MacPcSigner {
             self.uc.mem_write(p, data)?;
             p
         };
+        let pool = self.ctx.push_autorelease_pool();
         let res = self.call_arm64(
             IMAGE_BASE + on_recv,
             &[cmd_ptr, data_ptr, data.len() as u64, 1, callback_id as u64],
         );
+        self.ctx.pop_autorelease_pool(pool);
+        self.drain_pending_deallocs();
         self.ctx.heap.free(cmd_ptr);
         if data_ptr != 0 {
             self.ctx.heap.free(data_ptr);
@@ -2468,6 +2660,7 @@ fn dispatch_mac_stub(
                     let zeros = vec![0u8; sz];
                     let _ = uc.mem_write(inst, &zeros);
                     let _ = uc.write_u64(inst, cls);
+                    ctx.track_internal_objc(inst);
                     if name == "_objc_alloc_init"
                         && let Some(imp) = ctx.lookup_internal_imp(cls, "init", false)
                     {
@@ -2491,6 +2684,7 @@ fn dispatch_mac_stub(
                     let zeros = vec![0u8; sz];
                     let _ = uc.mem_write(inst, &zeros);
                     let _ = uc.write_u64(inst, cls);
+                    ctx.track_internal_objc(inst);
                     if let Some(imp) = ctx.lookup_internal_imp(cls, "init", false) {
                         let _ = uc.reg_write(reg64::X0, inst);
                         *tail_call = Some(imp);
@@ -2602,13 +2796,21 @@ fn dispatch_mac_stub(
             0
         }
         "_objc_retain"
-        | "_objc_retainAutorelease"
         | "_objc_retainAutoreleasedReturnValue"
-        | "_objc_retainAutoreleaseReturnValue"
-        | "_objc_autorelease"
-        | "_objc_autoreleaseReturnValue"
         | "_objc_unsafeClaimAutoreleasedReturnValue"
-        | "_objc_retainBlock" => a[0],
+        | "_objc_retainBlock" => {
+            ctx.objc_retain(a[0]);
+            a[0]
+        }
+        "_objc_autorelease" | "_objc_autoreleaseReturnValue" => {
+            ctx.objc_autorelease(a[0]);
+            a[0]
+        }
+        "_objc_retainAutorelease" | "_objc_retainAutoreleaseReturnValue" => {
+            ctx.objc_retain(a[0]);
+            ctx.objc_autorelease(a[0]);
+            a[0]
+        }
         "_objc_getClass" | "_objc_lookUpClass" => {
             let name = uc.read_cstr(a[0], 256).unwrap_or_default();
             if let Some(&va) = ctx.int_class_by_name.get(&name) {
@@ -2617,12 +2819,26 @@ fn dispatch_mac_stub(
                 ctx.intern_ext_class(&name)
             }
         }
-        "_objc_release" | "_objc_autoreleasePoolPop" | "_objc_destroyWeak" => 0,
-        "_objc_autoreleasePoolPush" => 1,
+        "_objc_release" => {
+            ctx.objc_release(a[0]);
+            0
+        }
+        "_objc_autoreleasePoolPush" => ctx.push_autorelease_pool(),
+        "_objc_autoreleasePoolPop" => {
+            ctx.pop_autorelease_pool(a[0]);
+            0
+        }
+        "_objc_destroyWeak" => 0,
         "_objc_storeStrong" => {
             // void objc_storeStrong(id *location, id obj)
             if a[0] != 0 {
-                let _ = uc.write_u64(a[0], a[1]);
+                let old = uc.read_u64(a[0]).unwrap_or(0);
+                let new_val = a[1];
+                if new_val != old {
+                    ctx.objc_retain(new_val);
+                    let _ = uc.write_u64(a[0], new_val);
+                    ctx.objc_release(old);
+                }
             }
             0
         }
@@ -2632,7 +2848,11 @@ fn dispatch_mac_stub(
             }
             a[1]
         }
-        "_objc_loadWeakRetained" => uc.read_u64(a[0]).unwrap_or(0),
+        "_objc_loadWeakRetained" => {
+            let v = uc.read_u64(a[0]).unwrap_or(0);
+            ctx.objc_retain(v);
+            v
+        }
         "_objc_copyWeak" => {
             let v = uc.read_u64(a[1]).unwrap_or(0);
             let _ = uc.write_u64(a[0], v);
@@ -2647,7 +2867,16 @@ fn dispatch_mac_stub(
         | "_objc_setProperty_nonatomic"
         | "_objc_setProperty_atomic" => {
             // void objc_setProperty_*(id self, SEL _cmd, id newValue, ptrdiff_t offset)
-            let _ = uc.write_u64(a[0].wrapping_add(a[3]), a[2]);
+            if a[0] != 0 {
+                let loc = a[0].wrapping_add(a[3]);
+                let old = uc.read_u64(loc).unwrap_or(0);
+                let new_val = a[2];
+                if new_val != old {
+                    ctx.objc_retain(new_val);
+                    let _ = uc.write_u64(loc, new_val);
+                    ctx.objc_release(old);
+                }
+            }
             0
         }
         "_objc_sync_enter" | "_objc_sync_exit" => 0,
@@ -2761,7 +2990,7 @@ fn dispatch_mac_stub(
             let key = keychain_query_key(ctx, uc, a[0]);
             if let Some(bytes) = ctx.keychain.get(&key).cloned() {
                 if a[1] != 0 {
-                    let h = ctx.alloc_synth(SyntheticObj::Data(bytes));
+                    let h = ctx.alloc_synth_owned(SyntheticObj::Data(bytes));
                     let _ = uc.write_u64(a[1], h);
                 }
                 0
@@ -2790,20 +3019,26 @@ fn dispatch_mac_stub(
             ctx.keychain.remove(&key);
             0
         }
-        "_CFUUIDCreate" => ctx.alloc_synth(SyntheticObj::Uuid(random_uuid_v4_upper())),
+        "_CFUUIDCreate" => ctx.alloc_synth_owned(SyntheticObj::Uuid(random_uuid_v4_upper())),
         "_CFUUIDCreateString" => {
             let s = match ctx.synth_objs.get(&a[1]) {
                 Some(SyntheticObj::Uuid(u)) => u.clone(),
                 _ => random_uuid_v4_upper(),
             };
-            ctx.alloc_synth(SyntheticObj::String(s))
+            ctx.alloc_synth_owned(SyntheticObj::String(s))
         }
         "_CFStringCreateCopy" => {
             let s = ctx.read_objc_string(uc, a[1]).unwrap_or_default();
-            ctx.alloc_synth(SyntheticObj::String(s))
+            ctx.alloc_synth_owned(SyntheticObj::String(s))
         }
-        "_CFRetain" => a[0],
-        "_CFRelease" => 0,
+        "_CFRetain" => {
+            ctx.objc_retain(a[0]);
+            a[0]
+        }
+        "_CFRelease" => {
+            ctx.objc_release(a[0]);
+            0
+        }
         "_clock_gettime_nsec_np" => SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -2818,6 +3053,11 @@ fn dispatch_mac_stub(
         // --- Heap / C++ ---
         "_malloc" | "__Znwm" | "__Znam" | "__ZnwmRKSt9nothrow_t" => {
             ctx.heap.alloc(a[0] as usize, 16).unwrap_or(0)
+        }
+        "__ZnwmSt11align_val_t"
+        | "__ZnamSt11align_val_t"
+        | "__ZnwmSt11align_val_tRKSt9nothrow_t" => {
+            ctx.heap.alloc(a[0] as usize, a[1] as usize).unwrap_or(0)
         }
         "_calloc" => {
             let total = (a[0] as usize).saturating_mul(a[1] as usize);
@@ -2851,7 +3091,15 @@ fn dispatch_mac_stub(
             ctx.heap.free(old);
             new_ptr
         }
-        "_free" | "__ZdlPv" | "__ZdaPv" | "__ZdlPvm" => {
+        "_free"
+        | "__ZdlPv"
+        | "__ZdaPv"
+        | "__ZdlPvm"
+        | "__ZdaPvm"
+        | "__ZdlPvSt11align_val_t"
+        | "__ZdaPvSt11align_val_t"
+        | "__ZdlPvmSt11align_val_t"
+        | "__ZdaPvmSt11align_val_t" => {
             if a[0] != 0 {
                 ctx.heap.free(a[0]);
             }
@@ -2859,20 +3107,27 @@ fn dispatch_mac_stub(
         }
 
         // --- libc++ std::__1::basic_string (Darwin libc++ SSO layout: 24 bytes, byte[23] high bit = long) ---
-        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKcm"
-        | "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKcm" => {
-            libcpp_darwin_string_assign(ctx, uc, a[0], a[1], a[2] as usize);
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKcm" => {
+            libcpp_darwin_string_assign(ctx, uc, a[0], a[1], a[2] as usize, false);
             a[0]
         }
-        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKc"
-        | "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc" => {
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKcm" => {
+            libcpp_darwin_string_assign(ctx, uc, a[0], a[1], a[2] as usize, true);
+            a[0]
+        }
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKc" => {
             let s = uc.read_cstr(a[1], 1024 * 1024).unwrap_or_default();
-            libcpp_darwin_string_assign(ctx, uc, a[0], a[1], s.len());
+            libcpp_darwin_string_assign(ctx, uc, a[0], a[1], s.len(), false);
+            a[0]
+        }
+        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc" => {
+            let s = uc.read_cstr(a[1], 1024 * 1024).unwrap_or_default();
+            libcpp_darwin_string_assign(ctx, uc, a[0], a[1], s.len(), true);
             a[0]
         }
         "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEmc" => {
             let data = vec![a[2] as u8; (a[1] as usize).min(1024 * 1024)];
-            libcpp_darwin_string_write(ctx, uc, a[0], &data);
+            libcpp_darwin_string_init(ctx, uc, a[0], &data);
             a[0]
         }
         "__ZNSt3__112__next_primeEm" => next_prime(a[0]),
@@ -2880,14 +3135,14 @@ fn dispatch_mac_stub(
             let mut cur = libcpp_darwin_string_read(uc, a[0]);
             let add = uc.mem_read_vec(a[1], a[2] as usize).unwrap_or_default();
             cur.extend_from_slice(&add);
-            libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+            libcpp_darwin_string_replace(ctx, uc, a[0], &cur);
             a[0]
         }
         "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEPKc" => {
             let mut cur = libcpp_darwin_string_read(uc, a[0]);
             let add = uc.read_cstr(a[1], 1024 * 1024).unwrap_or_default();
             cur.extend_from_slice(add.as_bytes());
-            libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+            libcpp_darwin_string_replace(ctx, uc, a[0], &cur);
             a[0]
         }
         "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendERKS5_mm" => {
@@ -2896,14 +3151,14 @@ fn dispatch_mac_stub(
             let pos = (a[2] as usize).min(other.len());
             let n = (a[3] as usize).min(other.len() - pos);
             cur.extend_from_slice(&other[pos..pos + n]);
-            libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+            libcpp_darwin_string_replace(ctx, uc, a[0], &cur);
             a[0]
         }
         "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendERKS5_" => {
             let mut cur = libcpp_darwin_string_read(uc, a[0]);
             let other = libcpp_darwin_string_read(uc, a[1]);
             cur.extend_from_slice(&other);
-            libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+            libcpp_darwin_string_replace(ctx, uc, a[0], &cur);
             a[0]
         }
         "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6appendEmc" => {
@@ -2911,7 +3166,7 @@ fn dispatch_mac_stub(
             let n = (a[1] as usize).min(1024 * 1024);
             let ch = a[2] as u8;
             cur.resize(cur.len() + n, ch);
-            libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+            libcpp_darwin_string_replace(ctx, uc, a[0], &cur);
             a[0]
         }
         "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKcm" => {
@@ -2921,7 +3176,7 @@ fn dispatch_mac_stub(
                 .mem_read_vec(a[2], (a[3] as usize).min(1024 * 1024))
                 .unwrap_or_default();
             cur.splice(pos..pos, add);
-            libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+            libcpp_darwin_string_replace(ctx, uc, a[0], &cur);
             a[0]
         }
         "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6insertEmPKc" => {
@@ -2929,7 +3184,7 @@ fn dispatch_mac_stub(
             let pos = (a[1] as usize).min(cur.len());
             let add = uc.read_cstr(a[2], 1024 * 1024).unwrap_or_default();
             cur.splice(pos..pos, add.bytes());
-            libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+            libcpp_darwin_string_replace(ctx, uc, a[0], &cur);
             a[0]
         }
         "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5eraseEmm" => {
@@ -2937,7 +3192,7 @@ fn dispatch_mac_stub(
             let pos = (a[1] as usize).min(cur.len());
             let n = (a[2] as usize).min(cur.len() - pos);
             cur.drain(pos..pos + n);
-            libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+            libcpp_darwin_string_replace(ctx, uc, a[0], &cur);
             a[0]
         }
         "__ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EEPKS6_RKS9_" =>
@@ -2951,20 +3206,20 @@ fn dispatch_mac_stub(
             out.extend_from_slice(&rhs);
             let out_ptr = uc.reg_read(reg64::X8).unwrap_or(0);
             if out_ptr != 0 {
-                libcpp_darwin_string_write(ctx, uc, out_ptr, &out);
+                libcpp_darwin_string_init(ctx, uc, out_ptr, &out);
             }
             out_ptr
         }
         "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE9push_backEc" => {
             let mut cur = libcpp_darwin_string_read(uc, a[0]);
             cur.push(a[1] as u8);
-            libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+            libcpp_darwin_string_replace(ctx, uc, a[0], &cur);
             0
         }
         "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6resizeEmc" => {
             let mut cur = libcpp_darwin_string_read(uc, a[0]);
             cur.resize(a[1] as usize, a[2] as u8);
-            libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+            libcpp_darwin_string_replace(ctx, uc, a[0], &cur);
             0
         }
         "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7reserveEm" => 0,
@@ -2972,13 +3227,13 @@ fn dispatch_mac_stub(
         | "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC2ERKS5_" => {
             let _ = uc.mem_write(a[0], &[0u8; 24]);
             let cur = libcpp_darwin_string_read(uc, a[1]);
-            libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+            libcpp_darwin_string_init(ctx, uc, a[0], &cur);
             a[0]
         }
         "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSERKS5_" => {
             if a[0] != a[1] {
                 let cur = libcpp_darwin_string_read(uc, a[1]);
-                libcpp_darwin_string_write(ctx, uc, a[0], &cur);
+                libcpp_darwin_string_replace(ctx, uc, a[0], &cur);
             }
             a[0]
         }
@@ -3052,7 +3307,7 @@ fn dispatch_mac_stub(
             };
             let out_ptr = uc.reg_read(reg64::X8).unwrap_or(0);
             if out_ptr != 0 {
-                libcpp_darwin_string_write(ctx, uc, out_ptr, s.as_bytes());
+                libcpp_darwin_string_init(ctx, uc, out_ptr, s.as_bytes());
             }
             out_ptr
         }
@@ -3567,25 +3822,25 @@ fn dispatch_mac_stub(
 
 fn alloc_synthetic_for_class(ctx: &mut MacEmuCtx, cls_name: &str) -> u64 {
     match cls_name {
-        "NSString" | "NSMutableString" => ctx.alloc_synth(SyntheticObj::String(String::new())),
-        "NSData" | "NSMutableData" => ctx.alloc_synth(SyntheticObj::Data(Vec::new())),
+        "NSString" | "NSMutableString" => ctx.alloc_synth_owned(SyntheticObj::String(String::new())),
+        "NSData" | "NSMutableData" => ctx.alloc_synth_owned(SyntheticObj::Data(Vec::new())),
         "NSArray" | "NSMutableArray" | "NSSet" | "NSMutableSet" => {
-            ctx.alloc_synth(SyntheticObj::Array(Vec::new()))
+            ctx.alloc_synth_owned(SyntheticObj::Array(Vec::new()))
         }
         "NSDictionary" | "NSMutableDictionary" => {
-            ctx.alloc_synth(SyntheticObj::Dict(HashMap::new()))
+            ctx.alloc_synth_owned(SyntheticObj::Dict(HashMap::new()))
         }
-        "NSNumber" => ctx.alloc_synth(SyntheticObj::Number(0)),
+        "NSNumber" => ctx.alloc_synth_owned(SyntheticObj::Number(0)),
         "NSDate" => {
             let secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs_f64())
                 .unwrap_or(1_700_000_000.0);
-            ctx.alloc_synth(SyntheticObj::Date(secs))
+            ctx.alloc_synth_owned(SyntheticObj::Date(secs))
         }
-        "NSUUID" => ctx.alloc_synth(SyntheticObj::Uuid(random_uuid_v4_upper())),
-        "NSNull" => ctx.alloc_synth(SyntheticObj::Null),
-        other => ctx.alloc_synth(SyntheticObj::Singleton(other.to_string())),
+        "NSUUID" => ctx.alloc_synth_owned(SyntheticObj::Uuid(random_uuid_v4_upper())),
+        "NSNull" => ctx.alloc_synth_owned(SyntheticObj::Null),
+        other => ctx.intern_singleton(other),
     }
 }
 
@@ -3610,6 +3865,7 @@ fn dispatch_objc_msg_send(
                     let zeros = vec![0u8; sz];
                     let _ = uc.mem_write(inst, &zeros);
                     let _ = uc.write_u64(inst, receiver);
+                    ctx.track_internal_objc(inst);
                     return inst;
                 }
                 return 0;
@@ -3620,6 +3876,7 @@ fn dispatch_objc_msg_send(
                     let zeros = vec![0u8; sz];
                     let _ = uc.mem_write(inst, &zeros);
                     let _ = uc.write_u64(inst, receiver);
+                    ctx.track_internal_objc(inst);
                     if let Some(imp) = ctx.lookup_internal_imp(receiver, "init", false) {
                         let _ = uc.reg_write(reg64::X0, inst);
                         *tail_call = Some(imp);
@@ -3657,8 +3914,20 @@ fn dispatch_objc_msg_send(
             return 0;
         }
         return match sel.as_str() {
-            "init" | "self" | "retain" | "autorelease" | "copy" => receiver,
-            "release" | "dealloc" => 0,
+            "init" | "self" => receiver,
+            "retain" | "copy" => {
+                ctx.objc_retain(receiver);
+                receiver
+            }
+            "autorelease" => {
+                ctx.objc_autorelease(receiver);
+                receiver
+            }
+            "release" => {
+                ctx.objc_release(receiver);
+                0
+            }
+            "dealloc" => 0,
             "class" => isa,
             "respondsToSelector:" => {
                 let q = uc.read_cstr(a[2], 256).unwrap_or_default();
@@ -3755,7 +4024,19 @@ fn dispatch_objc_msg_send(
                 | "unsignedLongLongValue" => n as u64,
                 "boolValue" => u64::from(n != 0),
                 "stringValue" => ctx.alloc_synth(SyntheticObj::String(n.to_string())),
-                "copy" | "retain" | "autorelease" => receiver,
+                "copy" | "retain" => {
+                    ctx.objc_retain(receiver);
+                    receiver
+                }
+                "autorelease" => {
+                    ctx.objc_autorelease(receiver);
+                    receiver
+                }
+                "release" => {
+                    ctx.objc_release(receiver);
+                    0
+                }
+                "self" => receiver,
                 _ => 0,
             },
             SyntheticObj::Date(secs) => match sel.as_str() {
@@ -3764,12 +4045,36 @@ fn dispatch_objc_msg_send(
                     let _ = uc.reg_write(RegisterARM64::D0 as c_int, secs.to_bits());
                     0
                 }
+                "copy" | "retain" => {
+                    ctx.objc_retain(receiver);
+                    receiver
+                }
+                "autorelease" => {
+                    ctx.objc_autorelease(receiver);
+                    receiver
+                }
+                "release" => {
+                    ctx.objc_release(receiver);
+                    0
+                }
+                "self" => receiver,
                 _ => 0,
             },
             SyntheticObj::Uuid(u) => match sel.as_str() {
                 "UUIDString" => ctx.alloc_synth(SyntheticObj::String(u)),
-                "init" | "copy" | "retain" | "autorelease" | "self" => receiver,
-                "release" => 0,
+                "init" | "self" => receiver,
+                "copy" | "retain" => {
+                    ctx.objc_retain(receiver);
+                    receiver
+                }
+                "autorelease" => {
+                    ctx.objc_autorelease(receiver);
+                    receiver
+                }
+                "release" => {
+                    ctx.objc_release(receiver);
+                    0
+                }
                 _ => 0,
             },
             SyntheticObj::Null => 0,
@@ -3891,17 +4196,21 @@ fn dispatch_ext_class_method(
             let f = f64::from_bits(bits);
             ctx.alloc_synth(SyntheticObj::Number(f as i64))
         }
-        ("NSDate", "date") => alloc_synthetic_for_class(ctx, "NSDate"),
+        ("NSDate", "date") => {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(1_700_000_000.0);
+            ctx.alloc_synth(SyntheticObj::Date(secs))
+        }
         ("NSDate", "dateWithTimeIntervalSince1970:") => {
             let bits = uc.reg_read(RegisterARM64::D0 as c_int).unwrap_or(0);
             ctx.alloc_synth(SyntheticObj::Date(f64::from_bits(bits)))
         }
         ("NSCharacterSet", "whitespaceCharacterSet" | "whitespaceAndNewlineCharacterSet") => {
-            ctx.alloc_synth(SyntheticObj::Singleton("NSCharacterSet".into()))
+            ctx.intern_singleton("NSCharacterSet")
         }
-        ("ASIdentifierManager", "sharedManager") => {
-            ctx.alloc_synth(SyntheticObj::Singleton("ASIdentifierManager".into()))
-        }
+        ("ASIdentifierManager", "sharedManager") => ctx.intern_singleton("ASIdentifierManager"),
         ("NSTimeZone", "resetSystemTimeZone") => 0,
         ("NSLocale", "preferredLanguages") => {
             let lang = ctx.alloc_synth(SyntheticObj::String("zh-Hans-CN".into()));
@@ -3916,37 +4225,21 @@ fn dispatch_ext_class_method(
             "archivedDataWithRootObject:"
             | "archivedDataWithRootObject:requiringSecureCoding:error:",
         ) => ctx.alloc_synth(SyntheticObj::Data(Vec::new())),
-        ("NSBundle", "mainBundle") => ctx.alloc_synth(SyntheticObj::Singleton("NSBundle".into())),
-        ("UIDevice", "currentDevice") => {
-            ctx.alloc_synth(SyntheticObj::Singleton("UIDevice".into()))
-        }
-        ("UIScreen", "mainScreen") => ctx.alloc_synth(SyntheticObj::Singleton("UIScreen".into())),
-        ("UIApplication", "sharedApplication") => {
-            ctx.alloc_synth(SyntheticObj::Singleton("UIApplication".into()))
-        }
-        ("NSProcessInfo", "processInfo") => {
-            ctx.alloc_synth(SyntheticObj::Singleton("NSProcessInfo".into()))
-        }
-        ("NSFileManager", "defaultManager") => {
-            ctx.alloc_synth(SyntheticObj::Singleton("NSFileManager".into()))
-        }
-        ("NSUserDefaults", "standardUserDefaults") => {
-            ctx.alloc_synth(SyntheticObj::Singleton("NSUserDefaults".into()))
-        }
+        ("NSBundle", "mainBundle") => ctx.intern_singleton("NSBundle"),
+        ("UIDevice", "currentDevice") => ctx.intern_singleton("UIDevice"),
+        ("UIScreen", "mainScreen") => ctx.intern_singleton("UIScreen"),
+        ("UIApplication", "sharedApplication") => ctx.intern_singleton("UIApplication"),
+        ("NSProcessInfo", "processInfo") => ctx.intern_singleton("NSProcessInfo"),
+        ("NSFileManager", "defaultManager") => ctx.intern_singleton("NSFileManager"),
+        ("NSUserDefaults", "standardUserDefaults") => ctx.intern_singleton("NSUserDefaults"),
         ("NSLocale", "currentLocale" | "autoupdatingCurrentLocale") => {
-            ctx.alloc_synth(SyntheticObj::Singleton("NSLocale".into()))
+            ctx.intern_singleton("NSLocale")
         }
-        ("NSTimeZone", "localTimeZone" | "systemTimeZone") => {
-            ctx.alloc_synth(SyntheticObj::Singleton("NSTimeZone".into()))
-        }
+        ("NSTimeZone", "localTimeZone" | "systemTimeZone") => ctx.intern_singleton("NSTimeZone"),
         ("NSUUID", "UUID") => ctx.alloc_synth(SyntheticObj::Uuid(random_uuid_v4_upper())),
-        ("NSNotificationCenter", "defaultCenter") => {
-            ctx.alloc_synth(SyntheticObj::Singleton("NSNotificationCenter".into()))
-        }
-        ("NSError", "errorWithDomain:code:userInfo:") => {
-            ctx.alloc_synth(SyntheticObj::Singleton("NSError".into()))
-        }
-        ("NSNull", "null") => ctx.alloc_synth(SyntheticObj::Null),
+        ("NSNotificationCenter", "defaultCenter") => ctx.intern_singleton("NSNotificationCenter"),
+        ("NSError", "errorWithDomain:code:userInfo:") => ctx.intern_singleton("NSError"),
+        ("NSNull", "null") => ctx.alloc_synth_owned(SyntheticObj::Null),
         _ => {
             if ctx.unimpl_logged.insert(format!("+[{cls} {sel}]")) {
                 log::debug!(target: "pc::macos", "UNIMPL ext class method +[{cls} {sel}]");
@@ -3992,7 +4285,7 @@ fn dispatch_nsstring_method(
         "initWithUTF8String:" | "initWithCString:encoding:" => {
             let v = uc.read_cstr(a[2], 1024 * 1024).unwrap_or_default();
             ctx.synth_objs.insert(handle, SyntheticObj::String(v));
-            ctx.cstr_cache.remove(&handle);
+            ctx.invalidate_cstr_cache(handle);
             handle
         }
         "initWithBytes:length:encoding:" => {
@@ -4001,20 +4294,20 @@ fn dispatch_nsstring_method(
                 .unwrap_or_default();
             let v = String::from_utf8_lossy(&bytes).into_owned();
             ctx.synth_objs.insert(handle, SyntheticObj::String(v));
-            ctx.cstr_cache.remove(&handle);
+            ctx.invalidate_cstr_cache(handle);
             handle
         }
         "initWithData:encoding:" => {
             let bytes = ctx.read_objc_data(uc, a[2]).unwrap_or_default();
             let v = String::from_utf8_lossy(&bytes).into_owned();
             ctx.synth_objs.insert(handle, SyntheticObj::String(v));
-            ctx.cstr_cache.remove(&handle);
+            ctx.invalidate_cstr_cache(handle);
             handle
         }
         "initWithFormat:arguments:" => {
             let fmt = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
             ctx.synth_objs.insert(handle, SyntheticObj::String(fmt));
-            ctx.cstr_cache.remove(&handle);
+            ctx.invalidate_cstr_cache(handle);
             handle
         }
         "stringByAppendingString:" => {
@@ -4025,7 +4318,7 @@ fn dispatch_nsstring_method(
             let other = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
             ctx.synth_objs
                 .insert(handle, SyntheticObj::String(format!("{s}{other}")));
-            ctx.cstr_cache.remove(&handle);
+            ctx.invalidate_cstr_cache(handle);
             0
         }
         "appendFormat:" => {
@@ -4033,7 +4326,7 @@ fn dispatch_nsstring_method(
             let rendered = format_nsstring(ctx, uc, &fmt, a[3]);
             ctx.synth_objs
                 .insert(handle, SyntheticObj::String(format!("{s}{rendered}")));
-            ctx.cstr_cache.remove(&handle);
+            ctx.invalidate_cstr_cache(handle);
             0
         }
         "stringByReplacingOccurrencesOfString:withString:" => {
@@ -4074,8 +4367,22 @@ fn dispatch_nsstring_method(
             };
             ctx.alloc_synth(SyntheticObj::Array(parts))
         }
-        "copy" | "copyWithZone:" | "mutableCopy" | "retain" | "autorelease" | "description" => {
-            ctx.alloc_synth(SyntheticObj::String(s.to_string()))
+        "self" => handle,
+        "retain" => {
+            ctx.objc_retain(handle);
+            handle
+        }
+        "autorelease" => {
+            ctx.objc_autorelease(handle);
+            handle
+        }
+        "release" => {
+            ctx.objc_release(handle);
+            0
+        }
+        "description" => ctx.alloc_synth(SyntheticObj::String(s.to_string())),
+        "copy" | "copyWithZone:" | "mutableCopy" => {
+            ctx.alloc_synth_owned(SyntheticObj::String(s.to_string()))
         }
         "isKindOfClass:" => {
             if let Some(cls_name) = ctx.ext_classes.get(&a[2]) {
@@ -4137,7 +4444,7 @@ fn dispatch_nsdata_method(
                 next.extend_from_slice(&extra);
             }
             ctx.synth_objs.insert(handle, SyntheticObj::Data(next));
-            ctx.data_cache.remove(&handle);
+            ctx.invalidate_data_cache(handle);
             0
         }
         "appendData:" => {
@@ -4146,7 +4453,7 @@ fn dispatch_nsdata_method(
                 next.extend_from_slice(&extra);
             }
             ctx.synth_objs.insert(handle, SyntheticObj::Data(next));
-            ctx.data_cache.remove(&handle);
+            ctx.invalidate_data_cache(handle);
             0
         }
         "subdataWithRange:" => {
@@ -4160,8 +4467,21 @@ fn dispatch_nsdata_method(
             };
             ctx.alloc_synth(SyntheticObj::Data(sub))
         }
-        "copy" | "copyWithZone:" | "mutableCopy" | "retain" | "autorelease" => {
-            ctx.alloc_synth(SyntheticObj::Data(d.to_vec()))
+        "self" => handle,
+        "retain" => {
+            ctx.objc_retain(handle);
+            handle
+        }
+        "autorelease" => {
+            ctx.objc_autorelease(handle);
+            handle
+        }
+        "release" => {
+            ctx.objc_release(handle);
+            0
+        }
+        "copy" | "copyWithZone:" | "mutableCopy" => {
+            ctx.alloc_synth_owned(SyntheticObj::Data(d.to_vec()))
         }
         "initWithBytes:length:" => {
             let len = (a[3] as usize).min(16 * 1024 * 1024);
@@ -4171,7 +4491,7 @@ fn dispatch_nsdata_method(
                 Vec::new()
             };
             ctx.synth_objs.insert(handle, SyntheticObj::Data(bytes));
-            ctx.data_cache.remove(&handle);
+            ctx.invalidate_data_cache(handle);
             handle
         }
         _ => {
@@ -4200,6 +4520,7 @@ fn dispatch_nsarray_method(
         "lastObject" => arr.last().copied().unwrap_or(0),
         "allObjects" => ctx.alloc_synth(SyntheticObj::Array(arr.to_vec())),
         "addObject:" => {
+            ctx.objc_retain(a[2]);
             let mut next = arr.to_vec();
             next.push(a[2]);
             ctx.synth_objs.insert(handle, SyntheticObj::Array(next));
@@ -4207,6 +4528,9 @@ fn dispatch_nsarray_method(
         }
         "addObjectsFromArray:" => {
             if let Some(SyntheticObj::Array(extra)) = ctx.synth_objs.get(&a[2]).cloned() {
+                for &item in &extra {
+                    ctx.objc_retain(item);
+                }
                 let mut next = arr.to_vec();
                 next.extend_from_slice(&extra);
                 ctx.synth_objs.insert(handle, SyntheticObj::Array(next));
@@ -4222,8 +4546,21 @@ fn dispatch_nsarray_method(
             }
             u64::from(arr.contains(&a[2]))
         }
-        "copy" | "copyWithZone:" | "mutableCopy" | "retain" | "autorelease" => {
-            ctx.alloc_synth(SyntheticObj::Array(arr.to_vec()))
+        "self" => handle,
+        "retain" => {
+            ctx.objc_retain(handle);
+            handle
+        }
+        "autorelease" => {
+            ctx.objc_autorelease(handle);
+            handle
+        }
+        "release" => {
+            ctx.objc_release(handle);
+            0
+        }
+        "copy" | "copyWithZone:" | "mutableCopy" => {
+            ctx.alloc_synth_owned(SyntheticObj::Array(arr.to_vec()))
         }
         _ => {
             if ctx.unimpl_logged.insert(format!("-[NSArray {sel}]")) {
@@ -4251,26 +4588,43 @@ fn dispatch_nsdict_method(
         "setObject:forKey:" | "setValue:forKey:" => {
             let k = ctx.read_objc_string(uc, a[3]).unwrap_or_default();
             let mut next = map.clone();
-            if a[2] == 0 {
-                next.remove(&k);
+            let prev = if a[2] == 0 {
+                next.remove(&k)
             } else {
-                next.insert(k, a[2]);
-            }
+                ctx.objc_retain(a[2]);
+                next.insert(k, a[2])
+            };
             ctx.synth_objs.insert(handle, SyntheticObj::Dict(next));
+            if let Some(old) = prev {
+                ctx.objc_release(old);
+            }
             0
         }
         "setObject:forKeyedSubscript:" => {
             let k = ctx.read_objc_string(uc, a[3]).unwrap_or_default();
             let mut next = map.clone();
-            next.insert(k, a[2]);
+            ctx.objc_retain(a[2]);
+            let prev = next.insert(k, a[2]);
             ctx.synth_objs.insert(handle, SyntheticObj::Dict(next));
+            if let Some(old) = prev {
+                ctx.objc_release(old);
+            }
             0
         }
         "addEntriesFromDictionary:" => {
             if let Some(SyntheticObj::Dict(other)) = ctx.synth_objs.get(&a[2]).cloned() {
                 let mut next = map.clone();
-                next.extend(other);
+                let mut replaced = Vec::new();
+                for (k, v) in other {
+                    ctx.objc_retain(v);
+                    if let Some(old) = next.insert(k, v) {
+                        replaced.push(old);
+                    }
+                }
                 ctx.synth_objs.insert(handle, SyntheticObj::Dict(next));
+                for old in replaced {
+                    ctx.objc_release(old);
+                }
             }
             0
         }
@@ -4281,8 +4635,21 @@ fn dispatch_nsdict_method(
                 .collect();
             ctx.alloc_synth(SyntheticObj::Array(keys))
         }
-        "copy" | "copyWithZone:" | "mutableCopy" | "retain" | "autorelease" => {
-            ctx.alloc_synth(SyntheticObj::Dict(map.clone()))
+        "self" => handle,
+        "retain" => {
+            ctx.objc_retain(handle);
+            handle
+        }
+        "autorelease" => {
+            ctx.objc_autorelease(handle);
+            handle
+        }
+        "release" => {
+            ctx.objc_release(handle);
+            0
+        }
+        "copy" | "copyWithZone:" | "mutableCopy" => {
+            ctx.alloc_synth_owned(SyntheticObj::Dict(map.clone()))
         }
         _ => {
             if ctx.unimpl_logged.insert(format!("-[NSDictionary {sel}]")) {
@@ -4460,17 +4827,19 @@ fn dispatch_singleton_method(
                 _ => 0,
             }
         }
-        ("NSUserDefaults", "initWithSuiteName:") => {
-            ctx.alloc_synth(SyntheticObj::Singleton("NSUserDefaults".into()))
-        }
+        ("NSUserDefaults", "initWithSuiteName:") => ctx.intern_singleton("NSUserDefaults"),
         ("NSUserDefaults", "setObject:forKey:") => {
             let val = a[2];
             let k = ctx.read_objc_string(uc, a[3]).unwrap_or_default();
             if !k.is_empty() {
-                if val == 0 {
-                    ctx.user_defaults.remove(&k);
+                let prev = if val == 0 {
+                    ctx.user_defaults.remove(&k)
                 } else {
-                    ctx.user_defaults.insert(k, val);
+                    ctx.objc_retain(val);
+                    ctx.user_defaults.insert(k, val)
+                };
+                if let Some(old) = prev {
+                    ctx.objc_release(old);
                 }
             }
             1
@@ -4479,14 +4848,18 @@ fn dispatch_singleton_method(
             let val = a[2] as i64;
             let k = ctx.read_objc_string(uc, a[3]).unwrap_or_default();
             if !k.is_empty() {
-                let h = ctx.alloc_synth(SyntheticObj::Number(val));
-                ctx.user_defaults.insert(k, h);
+                let h = ctx.alloc_synth_owned(SyntheticObj::Number(val));
+                if let Some(old) = ctx.user_defaults.insert(k, h) {
+                    ctx.objc_release(old);
+                }
             }
             1
         }
         ("NSUserDefaults", "removeObjectForKey:") => {
             let k = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
-            ctx.user_defaults.remove(&k);
+            if let Some(old) = ctx.user_defaults.remove(&k) {
+                ctx.objc_release(old);
+            }
             1
         }
         ("NSUserDefaults", "synchronize") => 1,
@@ -4559,7 +4932,10 @@ fn dispatch_ios_delegate_method(
         }
         "setDictValueForKey:forKey:" => {
             let key = ctx.read_objc_string(uc, a[3]).unwrap_or_default();
-            ctx.delegate_kv_dict.insert(key, a[2]);
+            ctx.objc_retain(a[2]);
+            if let Some(old) = ctx.delegate_kv_dict.insert(key, a[2]) {
+                ctx.objc_release(old);
+            }
             1
         }
         "getDictValueForKey:" => {
@@ -4656,7 +5032,7 @@ fn libcpp_darwin_string_read(uc: &UcArm64, addr: u64) -> Vec<u8> {
     }
 }
 
-fn libcpp_darwin_string_write(ctx: &mut MacEmuCtx, uc: &UcArm64, addr: u64, data: &[u8]) {
+fn libcpp_darwin_string_init(ctx: &mut MacEmuCtx, uc: &UcArm64, addr: u64, data: &[u8]) {
     if addr == 0 {
         return;
     }
@@ -4680,14 +5056,48 @@ fn libcpp_darwin_string_write(ctx: &mut MacEmuCtx, uc: &UcArm64, addr: u64, data
     }
 }
 
-fn libcpp_darwin_string_assign(ctx: &mut MacEmuCtx, uc: &UcArm64, this: u64, src: u64, len: usize) {
+fn libcpp_darwin_string_replace(ctx: &mut MacEmuCtx, uc: &UcArm64, addr: u64, data: &[u8]) {
+    if addr == 0 {
+        return;
+    }
+    if let Ok(raw) = uc.mem_read_vec(addr, 24)
+        && (raw[23] & 0x80) != 0
+    {
+        let old_ptr = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let old_cap = (u64::from_le_bytes(raw[16..24].try_into().unwrap()) & !(1u64 << 63)) as usize;
+        if let Some(alloc_cap) = ctx.heap.size_of(old_ptr) {
+            let usable = old_cap.min(alloc_cap);
+            if data.len() > 22 && data.len() < usable {
+                let _ = uc.mem_write(old_ptr, data);
+                let _ = uc.mem_write(old_ptr + data.len() as u64, &[0]);
+                let _ = uc.write_u64(addr + 8, data.len() as u64);
+                return;
+            }
+            ctx.heap.free(old_ptr);
+        }
+    }
+    libcpp_darwin_string_init(ctx, uc, addr, data);
+}
+
+fn libcpp_darwin_string_assign(
+    ctx: &mut MacEmuCtx,
+    uc: &UcArm64,
+    this: u64,
+    src: u64,
+    len: usize,
+    replace: bool,
+) {
     let data = if src != 0 && len > 0 {
         uc.mem_read_vec(src, len.min(16 * 1024 * 1024))
             .unwrap_or_default()
     } else {
         Vec::new()
     };
-    libcpp_darwin_string_write(ctx, uc, this, &data);
+    if replace {
+        libcpp_darwin_string_replace(ctx, uc, this, &data);
+    } else {
+        libcpp_darwin_string_init(ctx, uc, this, &data);
+    }
 }
 
 fn simple_format_c(uc: &UcArm64, fmt: &str, args: &[u64]) -> String {
@@ -5662,6 +6072,10 @@ impl IosSigner {
             int_class_by_name,
             synth_objs,
             next_synth_obj,
+            singletons: HashMap::new(),
+            obj_rc: HashMap::new(),
+            autorelease_pools: Vec::new(),
+            pending_deallocs: Vec::new(),
             cstr_cache: HashMap::new(),
             data_cache: HashMap::new(),
             ffi_types: HashMap::new(),
@@ -5903,19 +6317,29 @@ impl IosSigner {
             )
             .context("FGESDK missing getSecurityInfoWithModuleId:data:uin:seq:")?;
 
+        let pool = self.ctx.push_autorelease_pool();
         let s_cmd = self.ctx.alloc_synth(SyntheticObj::String(cmd.to_string()));
         let d_body = self.ctx.alloc_synth(SyntheticObj::Data(body.to_vec()));
         let s_uin = self.ctx.alloc_synth(SyntheticObj::String(uin.to_string()));
 
-        let info_obj = self.call_arm64_stack(
+        let info_res = self.call_arm64_stack(
             sign_imp,
             &[self.fgesdk_cls, 0, s_cmd, d_body, s_uin, seq as u32 as u64],
             &[],
-        )?;
-        ensure!(
-            info_obj != 0,
-            "FGESDK getSecurityInfoWithModuleId returned nil"
         );
+        let info_obj = match info_res {
+            Ok(v) if v != 0 => v,
+            Ok(_) => {
+                self.ctx.pop_autorelease_pool(pool);
+                self.drain_pending_deallocs();
+                bail!("FGESDK getSecurityInfoWithModuleId returned nil");
+            }
+            Err(err) => {
+                self.ctx.pop_autorelease_pool(pool);
+                self.drain_pending_deallocs();
+                return Err(err);
+            }
+        };
 
         let info_cls = self.uc.read_u64(info_obj)?;
         let read_data_prop = |signer: &mut Self, sel: &str| -> Vec<u8> {
@@ -5932,6 +6356,21 @@ impl IosSigner {
         let extra = read_data_prop(self, "extra");
         let token = read_data_prop(self, "deviceToken");
         let callbacks = std::mem::take(&mut self.ctx.pending_callbacks);
+        self.ctx.pop_autorelease_pool(pool);
+        self.drain_pending_deallocs();
+        if self.ctx.debug {
+            log::debug!(
+                target: "ios",
+                "heap after sign({cmd}): live={} ({}B) cursor={}B free_blocks={} synth={} cstr_cache={} data_cache={}",
+                self.ctx.heap.live_allocs(),
+                self.ctx.heap.live_bytes(),
+                self.ctx.heap.used_cursor(),
+                self.ctx.heap.free_blocks(),
+                self.ctx.synth_objs.len(),
+                self.ctx.cstr_cache.len(),
+                self.ctx.data_cache.len(),
+            );
+        }
 
         Ok(IosSignOutput {
             sign,
@@ -5939,6 +6378,41 @@ impl IosSigner {
             token,
             callbacks,
         })
+    }
+
+    fn drain_pending_deallocs(&mut self) {
+        let mut budget = 4096usize;
+        while budget > 0
+            && let Some(inst) = self.ctx.pending_deallocs.pop()
+        {
+            budget -= 1;
+            if let Ok(isa) = self.uc.read_u64(inst)
+                && self.ctx.int_classes.contains_key(&isa)
+            {
+                if let Some(imp) = self.ctx.lookup_internal_imp(isa, "dealloc", false) {
+                    let _ = self.call_arm64_stack(imp, &[inst, 0], &[]);
+                }
+                let mut cur = isa;
+                for _ in 0..16 {
+                    let Some((dtor, sup)) = self.ctx.int_classes.get(&cur).map(|info| {
+                        (
+                            info.instance_methods.get(".cxx_destruct").copied(),
+                            info.superclass,
+                        )
+                    }) else {
+                        break;
+                    };
+                    if let Some(imp) = dtor {
+                        let _ = self.call_arm64_stack(imp, &[inst, 0], &[]);
+                    }
+                    if sup == 0 || sup == cur {
+                        break;
+                    }
+                    cur = sup;
+                }
+            }
+            self.ctx.heap.free(inst);
+        }
     }
 
     pub fn submit(&mut self, cmd: &str, body: &[u8], callback_id: i64) -> Result<Vec<SsoPacket>> {
@@ -5950,29 +6424,37 @@ impl IosSigner {
                 true,
             )
             .context("FGESDK missing responseData:cmd:success:failReason:callbackId:")?;
+        let pool = self.ctx.push_autorelease_pool();
         let d_body = self.ctx.alloc_synth(SyntheticObj::Data(body.to_vec()));
         let s_cmd = self.ctx.alloc_synth(SyntheticObj::String(cmd.to_string()));
-        self.call_arm64_stack(
+        let res = self.call_arm64_stack(
             imp,
             &[self.fgesdk_cls, 0, d_body, s_cmd, 1, 0, callback_id as u64],
             &[],
-        )?;
+        );
+        self.ctx.pop_autorelease_pool(pool);
+        self.drain_pending_deallocs();
+        res?;
         Ok(std::mem::take(&mut self.ctx.pending_callbacks))
     }
 
     pub fn request_token(&mut self) -> Result<Vec<SsoPacket>> {
-        if let Some(imp) =
+        let pool = self.ctx.push_autorelease_pool();
+        let res = if let Some(imp) =
             self.ctx
                 .lookup_internal_imp(self.fgesdk_cls, "refreshDeviceToken:", true)
         {
-            self.call_arm64_stack(imp, &[self.fgesdk_cls, 0, 1], &[])?;
+            self.call_arm64_stack(imp, &[self.fgesdk_cls, 0, 1], &[])
         } else {
             let imp = self
                 .ctx
                 .lookup_internal_imp(self.fgesdk_cls, "refreshDeviceToken", true)
                 .context("FGESDK missing refreshDeviceToken")?;
-            self.call_arm64_stack(imp, &[self.fgesdk_cls, 0], &[])?;
-        }
+            self.call_arm64_stack(imp, &[self.fgesdk_cls, 0], &[])
+        };
+        self.ctx.pop_autorelease_pool(pool);
+        self.drain_pending_deallocs();
+        res?;
         Ok(std::mem::take(&mut self.ctx.pending_callbacks))
     }
 
@@ -5984,15 +6466,21 @@ impl IosSigner {
             .ctx
             .lookup_internal_imp(self.fgesdk_cls, "getLogInfos", true)
             .context("FGESDK missing getLogInfos")?;
-        let h = self.call_arm64_stack(imp, &[self.fgesdk_cls, 0], &[])?;
+        let pool = self.ctx.push_autorelease_pool();
+        let h_res = self.call_arm64_stack(imp, &[self.fgesdk_cls, 0], &[]);
         let mut out = Vec::new();
-        if let Some(SyntheticObj::Array(items)) = self.ctx.synth_objs.get(&h).cloned() {
+        if let Ok(h) = h_res
+            && let Some(SyntheticObj::Array(items)) = self.ctx.synth_objs.get(&h).cloned()
+        {
             for item in items {
                 if let Some(s) = self.ctx.read_objc_string(&self.uc, item) {
                     out.push(s);
                 }
             }
         }
+        self.ctx.pop_autorelease_pool(pool);
+        self.drain_pending_deallocs();
+        h_res?;
         if !out.is_empty() {
             self.ctx.cmd_whitelist = out.clone();
         }
@@ -6006,7 +6494,11 @@ impl IosSigner {
             .ctx
             .lookup_internal_imp(self.fgesdk_cls, "estCollect:", true)
             .context("FGESDK missing estCollect:")?;
-        self.call_arm64_stack(imp, &[self.fgesdk_cls, 0, scene as u32 as u64], &[])?;
+        let pool = self.ctx.push_autorelease_pool();
+        let res = self.call_arm64_stack(imp, &[self.fgesdk_cls, 0, scene as u32 as u64], &[]);
+        self.ctx.pop_autorelease_pool(pool);
+        self.drain_pending_deallocs();
+        res?;
         Ok(std::mem::take(&mut self.ctx.pending_callbacks))
     }
 
@@ -6015,11 +6507,20 @@ impl IosSigner {
             .ctx
             .lookup_internal_imp(self.fgesdk_cls, "signWithUserId:moduleId:data:", true)
             .context("FGESDK missing signWithUserId:moduleId:data:")?;
+        let pool = self.ctx.push_autorelease_pool();
         let s_uin = self.ctx.alloc_synth(SyntheticObj::String(uin.to_string()));
         let s_cmd = self.ctx.alloc_synth(SyntheticObj::String(cmd.to_string()));
         let d_body = self.ctx.alloc_synth(SyntheticObj::Data(body.to_vec()));
-        let h = self.call_arm64_stack(imp, &[self.fgesdk_cls, 0, s_uin, s_cmd, d_body], &[])?;
-        Ok(self.ctx.read_objc_data(&self.uc, h).unwrap_or_default())
+        let h_res = self.call_arm64_stack(imp, &[self.fgesdk_cls, 0, s_uin, s_cmd, d_body], &[]);
+        let out = h_res
+            .as_ref()
+            .ok()
+            .and_then(|&h| self.ctx.read_objc_data(&self.uc, h))
+            .unwrap_or_default();
+        self.ctx.pop_autorelease_pool(pool);
+        self.drain_pending_deallocs();
+        h_res?;
+        Ok(out)
     }
 }
 
