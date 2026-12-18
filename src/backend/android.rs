@@ -24,7 +24,7 @@ fn dynarmic_engine(manager: &SessionManager) -> &'static str {
 
 fn map_session_err(err: SessionError) -> BackendError {
     match err {
-        SessionError::NotFound => BackendError::NotRegistered,
+        SessionError::NotFound | SessionError::Retired => BackendError::NotRegistered,
         SessionError::Denied(reason) => reason.into(),
         SessionError::MissingKey => BackendError::MissingDeviceInfo,
         SessionError::ContextChanged => BackendError::BadRequest(err.to_string()),
@@ -140,13 +140,8 @@ impl SignBackend for AndroidBackend {
             if !req.guid.is_empty() {
                 params.insert("guid".into(), req.guid.clone());
             }
-            let android_id = if req.android_id.is_empty() {
-                req.guid.clone()
-            } else {
-                req.android_id.clone()
-            };
-            if !android_id.is_empty() {
-                params.insert("android_id".into(), android_id);
+            if !req.android_id.is_empty() {
+                params.insert("android_id".into(), req.android_id.clone());
             }
             if !req.qimei36.is_empty() {
                 params.insert("qimei36".into(), req.qimei36.clone());
@@ -186,23 +181,19 @@ impl SignBackend for AndroidBackend {
             });
         }
 
-        let android_id = if req.android_id.is_empty() {
-            req.guid.as_str()
-        } else {
-            req.android_id.as_str()
-        };
         let mut guard = self
             .manager
             .borrow_or_auto_register(
                 req.uin,
-                android_id,
+                &req.android_id,
                 &req.guid,
                 &req.qimei36,
                 req.qua.clone(),
             )
             .map_err(map_session_err)?;
         let vm = guard.vm_mut();
-        vm.set_qimei36(&req.qimei36);
+        vm.set_qimei36(&req.qimei36)
+            .map_err(|err| map_session_err(err.into()))?;
         let qua = vm.env_data().qua;
         let uin_str = req.uin.to_string();
         let res = api::get_sign(vm, &qua, &req.cmd, &req.body, req.seq, &uin_str)
@@ -276,7 +267,8 @@ impl SignBackend for AndroidBackend {
             .check_context(android_id, guid, None)
             .map_err(map_session_err)?;
         let vm = guard.vm_mut();
-        vm.set_qimei36(qimei36);
+        vm.set_qimei36(qimei36)
+            .map_err(|err| map_session_err(err.into()))?;
         api::request_token(vm)
             .map_err(|e| BackendError::Internal(format!("request_token failed: {e}")))?;
         Ok(vm.drain_packets())
@@ -397,7 +389,10 @@ impl SignBackend for AndroidBackend {
             .manager
             .borrow_or_auto_register(uin, android_id, guid, qimei36, None)
             .map_err(map_session_err)?;
-        guard.vm_mut().set_qimei36(qimei36);
+        guard
+            .vm_mut()
+            .set_qimei36(qimei36)
+            .map_err(|err| map_session_err(err.into()))?;
         api::qsec_get_est(guard.vm_mut())
             .map_err(|e| BackendError::Internal(format!("est failed: {e}")))
     }
@@ -415,7 +410,10 @@ impl SignBackend for AndroidBackend {
             .manager
             .borrow_or_auto_register(uin, android_id, guid, qimei36, None)
             .map_err(map_session_err)?;
-        guard.vm_mut().set_qimei36(qimei36);
+        guard
+            .vm_mut()
+            .set_qimei36(qimei36)
+            .map_err(|err| map_session_err(err.into()))?;
         api::qsec_get_lite_sign(guard.vm_mut(), cmd, body)
             .map_err(|e| BackendError::Internal(format!("lite_sign failed: {e}")))
     }
@@ -449,5 +447,55 @@ impl SignBackend for AndroidBackend {
             .map_err(map_session_err)?;
         api::qsec_get_fekit_attach(guard.vm_mut(), &uin.to_string(), cmd, sub_cmd)
             .map_err(|e| BackendError::Internal(format!("attach failed: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{QSignConfig, QqConfig, ServiceConfig};
+    use crate::qsec::SharedVmAssets;
+    use std::path::Path;
+
+    #[test]
+    #[ignore = "requires the local Android QQ 9.3.90 assets"]
+    fn android_guid_only_sign_uses_session_device_id_and_updates_qimei() {
+        let path = Path::new("txlib/9.3.90");
+        let cfg = QSignConfig {
+            qq: QqConfig::load(&path.join("qq.toml")).unwrap(),
+            service: ServiceConfig {
+                auto_register: true,
+                ..ServiceConfig::default()
+            },
+        };
+        let apk = Path::new("9.3.90.43625_59f33114091efd70.apk");
+        let assets =
+            SharedVmAssets::load(path.into(), apk.is_file().then(|| apk.into()), &cfg).unwrap();
+        let manager = SessionManager::new(cfg, assets);
+        let backend = AndroidBackend::dynarmic(
+            "fixture".into(),
+            Arc::clone(&manager),
+            path.display().to_string(),
+        );
+        let mut req = SignInput {
+            uin: 114514,
+            cmd: "wtlogin.login".into(),
+            seq: 1001,
+            body: vec![0x02, 0x03, 0x48, 0x01, 0x02, 0x03],
+            qua: None,
+            guid: "ABCDABCDABCDABCDABCDABCDABCDABCD".into(),
+            android_id: String::new(),
+            qimei36: String::new(),
+        };
+        assert!(!backend.sign(&req).unwrap().sign.is_empty());
+        let device = manager.borrow(req.uin).unwrap().vm_mut().env_data();
+        let digest = hex::md5_bytes(req.guid.to_ascii_lowercase().as_bytes());
+        assert_eq!(device.android_id, hex::encode_lower(&digest[..8]));
+
+        req.qimei36 = "0123456789ABCDEF0123456789ABCDEF0123".into();
+        req.seq += 1;
+        assert!(!backend.sign(&req).unwrap().sign.is_empty());
+        let device = manager.borrow(req.uin).unwrap().vm_mut().env_data();
+        assert_eq!(device.qimei36, req.qimei36.to_ascii_lowercase());
     }
 }

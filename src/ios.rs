@@ -433,11 +433,15 @@ struct IosAccount {
 struct IosCallbacks(Mutex<CallbackHandles>);
 
 impl IosCallbacks {
-    fn publish(&self, uin: i64, packets: &mut [SsoPacket]) {
-        if packets.is_empty() {
+    fn publish(&self, uin: i64, packets: &mut [SsoPacket], replaced: bool) {
+        if packets.is_empty() && !replaced {
             return;
         }
-        self.0.lock().unwrap().publish(uin, packets);
+        let mut handles = self.0.lock().unwrap();
+        if replaced {
+            handles.clear_account(uin);
+        }
+        handles.publish(uin, packets);
     }
 
     fn owner(&self, id: i64) -> Option<i64> {
@@ -548,7 +552,9 @@ impl IosSessionManager {
     }
 
     pub fn owns_callback(&self, id: i64) -> bool {
-        self.callbacks.owner(id).is_some()
+        self.callbacks
+            .owner(id)
+            .is_some_and(|uin| self.accounts.contains(uin))
     }
 
     pub fn register(
@@ -558,7 +564,10 @@ impl IosSessionManager {
         q36: &str,
         qua: Option<&str>,
     ) -> Result<bool, BackendError> {
-        self.with_account(uin, guid, q36, qua, true, |_, existed| Ok(existed))
+        self.with_account(uin, guid, q36, qua, true, |_, existed| {
+            Ok((existed, Vec::new()))
+        })
+        .map(|(existed, _)| existed)
     }
 
     pub fn close(&self, uin: i64) -> Result<bool, BackendError> {
@@ -598,8 +607,8 @@ impl IosSessionManager {
         q36: &str,
         qua: Option<&str>,
         reset: bool,
-        operation: impl FnOnce(&mut IosAccount, bool) -> Result<R, BackendError>,
-    ) -> Result<R, BackendError> {
+        operation: impl FnOnce(&mut IosAccount, bool) -> Result<(R, Vec<SsoPacket>), BackendError>,
+    ) -> Result<(R, Vec<SsoPacket>), BackendError> {
         self.account_policy.check(uin)?;
         self.accounts
             .with(uin, reset || self.service.auto_register, |slot| {
@@ -637,7 +646,9 @@ impl IosSessionManager {
                         .ensure_init(&qua, &uin_str, &guid, &q36)
                         .map_err(ios_error)?;
                     account.q36 = q36;
-                    return operation(account, existed);
+                    let (output, mut packets) = operation(account, existed)?;
+                    self.callbacks.publish(uin, &mut packets, false);
+                    return Ok((output, packets));
                 }
 
                 let started = Instant::now();
@@ -645,15 +656,17 @@ impl IosSessionManager {
                 signer
                     .ensure_init(&qua, &uin_str, &guid, &q36)
                     .map_err(ios_error)?;
-                self.callbacks.clear_account(uin);
-                let account = slot.insert(IosAccount {
+                let mut account = IosAccount {
                     guid,
                     q36,
                     qua,
                     signer,
-                });
+                };
+                let (output, mut packets) = operation(&mut account, existed)?;
+                let account = slot.insert(account);
+                self.callbacks.publish(uin, &mut packets, true);
                 log::info!(target: "session", "iOS runtime ready uin={uin} qua={} replaced={existed} ready_ms={:.2}", account.qua, started.elapsed().as_secs_f64()*1000.0);
-                operation(account, existed)
+                Ok((output, packets))
             })
     }
 
@@ -668,22 +681,25 @@ impl IosSessionManager {
         q36: &str,
         qua: Option<&str>,
     ) -> Result<IosSignOutput, BackendError> {
-        self.with_account(uin, guid, q36, qua, false, |account, _| {
-            let mut output = account
-                .signer
-                .sign(
-                    cmd,
-                    body,
-                    seq,
-                    &account.qua,
-                    &uin.to_string(),
-                    &account.guid,
-                    &account.q36,
-                )
-                .map_err(ios_error)?;
-            self.callbacks.publish(uin, &mut output.callbacks);
-            Ok(output)
-        })
+        let (mut output, packets) =
+            self.with_account(uin, guid, q36, qua, false, |account, _| {
+                let mut output = account
+                    .signer
+                    .sign(
+                        cmd,
+                        body,
+                        seq,
+                        &account.qua,
+                        &uin.to_string(),
+                        &account.guid,
+                        &account.q36,
+                    )
+                    .map_err(ios_error)?;
+                let packets = std::mem::take(&mut output.callbacks);
+                Ok((output, packets))
+            })?;
+        output.callbacks = packets;
+        Ok(output)
     }
 
     pub fn submit(
@@ -706,7 +722,7 @@ impl IosSessionManager {
                 .signer
                 .submit(cmd, body, sdk_id)
                 .map_err(ios_error)?;
-            self.callbacks.publish(owner, &mut packets);
+            self.callbacks.publish(owner, &mut packets, false);
             Ok(packets)
         })
     }
@@ -718,10 +734,10 @@ impl IosSessionManager {
         q36: &str,
     ) -> Result<Vec<SsoPacket>, BackendError> {
         self.with_account(uin, guid, q36, None, false, |account, _| {
-            let mut packets = account.signer.request_token().map_err(ios_error)?;
-            self.callbacks.publish(uin, &mut packets);
-            Ok(packets)
+            let packets = account.signer.request_token().map_err(ios_error)?;
+            Ok(((), packets))
         })
+        .map(|(_, packets)| packets)
     }
 
     pub fn cmd_whitelist(&self, uin: Option<i64>) -> Result<Vec<String>, BackendError> {
@@ -750,8 +766,10 @@ impl IosSessionManager {
             account
                 .signer
                 .lite_sign(&uin.to_string(), cmd, body)
+                .map(|value| (value, Vec::new()))
                 .map_err(ios_error)
         })
+        .map(|(value, _)| value)
     }
 }
 
@@ -759,6 +777,55 @@ impl IosSessionManager {
 mod tests {
     use super::*;
     use crate::pc::PcPlatform;
+
+    #[test]
+    #[ignore = "requires extracted iOS QQ 9.3.95 Mach-O at target/apple-research/ios-9.3.95/QQ"]
+    fn ios_failed_replacement_preserves_runtime_and_callback() {
+        let assets = IosAssets::load(Path::new("target/apple-research/ios-9.3.95/QQ")).unwrap();
+        let manager = IosSessionManager::new(
+            ServiceConfig::default(),
+            assets,
+            IosDeviceFamily::IPhone,
+            None,
+        )
+        .unwrap();
+        let uin = 114514;
+        let original_guid = "0123456789abcdef0123456789abcdef";
+        let replacement_guid = "fedcba9876543210fedcba9876543210";
+        manager.register(uin, original_guid, "", None).unwrap();
+        let mut packet = [SsoPacket {
+            cmd: "test.callback".into(),
+            body: "00".into(),
+            callback_id: 17,
+        }];
+        manager.callbacks.publish(uin, &mut packet, false);
+        let handle = packet[0].callback_id;
+
+        let failed: Result<((), Vec<SsoPacket>), BackendError> = manager.with_account(
+            uin,
+            replacement_guid,
+            "",
+            None,
+            false,
+            |account, existed| {
+                assert!(existed);
+                assert_eq!(account.guid, replacement_guid);
+                Err(BackendError::Internal("test operation failed".into()))
+            },
+        );
+        assert!(
+            matches!(failed, Err(BackendError::Internal(message)) if message == "test operation failed")
+        );
+        assert!(manager.owns_callback(handle));
+        manager
+            .accounts
+            .with(uin, false, |slot| {
+                assert_eq!(slot.as_ref().unwrap().guid, original_guid);
+                assert_eq!(manager.callbacks.take(uin, handle, "test.callback")?, 17);
+                Ok(())
+            })
+            .unwrap();
+    }
 
     #[test]
     fn parse_ios_plist_and_quas() {

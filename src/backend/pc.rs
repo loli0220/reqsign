@@ -85,7 +85,8 @@ fn detect_pc_sub_id_near_wrapper(wrapper_path: &Path, platform: Platform) -> u32
         }
         let major = d.join("major.node");
         if let Ok(mut file) = std::fs::File::open(&major)
-            && let Some(id) = crate::pc::installer::scan_qq_app_id_reader(&mut file, 4 * 1024 * 1024)
+            && let Some(id) =
+                crate::pc::installer::scan_qq_app_id_reader(&mut file, 4 * 1024 * 1024)
         {
             return id;
         }
@@ -112,6 +113,22 @@ struct PcAccount {
     qua: String,
     guid: String,
     qimei36: String,
+}
+
+impl PcAccount {
+    fn sign(&mut self, req: &SignInput) -> Result<PcSignOutput, BackendError> {
+        self.signer
+            .sign(&crate::pc::PcSignRequest {
+                cmd: &req.cmd,
+                body: &req.body,
+                seq: req.seq,
+                qua: &self.qua,
+                uin: &req.uin.to_string(),
+                guid: &self.guid,
+                q36: &self.qimei36,
+            })
+            .map_err(|e| BackendError::Internal(format!("local PC sign failed: {e:#}")))
+    }
 }
 
 impl LocalPcBackend {
@@ -236,95 +253,99 @@ impl SignBackend for LocalPcBackend {
 
     fn destroy(&self, uin: i64) -> Result<bool, BackendError> {
         self.account_policy.check(uin)?;
-        self.callbacks.lock().unwrap().clear_account(uin);
-        match self
-            .accounts
-            .with(uin, false, |account| {
-                let removed = account.take().is_some();
-                if removed {
-                    log::info!(target: "session", "Destroyed desktop session instance={:?} uin={uin}", self.meta.name);
-                }
-                Ok(removed)
-            })
-        {
+        match self.accounts.with(uin, false, |account| {
+            self.callbacks.lock().unwrap().clear_account(uin);
+            let removed = account.take().is_some();
+            if removed {
+                log::info!(
+                    target: "session",
+                    "Destroyed desktop session instance={:?} uin={uin}", self.meta.name
+                );
+            }
+            Ok(removed)
+        }) {
             Err(BackendError::NotRegistered) => Ok(false),
             result => result,
         }
     }
 
     fn owns_callback(&self, callback_id: i64) -> bool {
-        self.callbacks.lock().unwrap().owner(callback_id).is_some()
+        let owner = self.callbacks.lock().unwrap().owner(callback_id);
+        owner.is_some_and(|uin| self.accounts.contains(uin))
     }
 
     fn sign(&self, req: &SignInput) -> std::result::Result<SignOutput, BackendError> {
         self.account_policy.check(req.uin)?;
-        let (out, mut packets): (PcSignOutput, Vec<SsoPacket>) =
-            self.accounts.with(req.uin, true, |slot| {
-                let qua = req
-                    .qua
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| slot.as_ref().map(|account| account.qua.as_str()))
-                    .unwrap_or(&self.meta.protocol.qua)
-                    .to_owned();
-                let guid = if req.guid.is_empty() {
-                    slot.as_ref()
-                        .map(|account| account.guid.clone())
-                        .unwrap_or_else(|| format!("{:032x}", req.uin as u64))
-                } else {
-                    req.guid.to_ascii_lowercase()
-                };
-                let qimei36 = if req.qimei36.is_empty() {
-                    slot.as_ref()
-                        .map(|account| account.qimei36.clone())
-                        .unwrap_or_default()
-                } else {
-                    req.qimei36.to_ascii_lowercase()
-                };
-                let uin = req.uin.to_string();
-                let sign = |account: &mut PcAccount| {
-                    let output = account
-                        .signer
-                        .sign(&crate::pc::PcSignRequest {
-                            cmd: &req.cmd,
-                            body: &req.body,
-                            seq: req.seq,
-                            qua: &account.qua,
-                            uin: &uin,
-                            guid: &account.guid,
-                            q36: &account.qimei36,
-                        })
-                        .map_err(|e| {
-                            BackendError::Internal(format!("local PC sign failed: {e:#}"))
-                        })?;
-                    let packets = account.signer.drain_packets();
-                    Ok((output, packets))
-                };
-                if let Some(account) = slot
-                    && account.qua == qua
-                    && account.guid == guid
-                    && account.qimei36 == qimei36
-                {
-                    return sign(account);
-                }
-
+        if req.cmd.is_empty()
+            || [
+                &*req.cmd,
+                &req.guid,
+                &req.qimei36,
+                req.qua.as_deref().unwrap_or_default(),
+            ]
+            .iter()
+            .any(|value| value.as_bytes().contains(&0))
+        {
+            return Err(BackendError::BadRequest(
+                "Expected a nonempty command and desktop signing arguments without NUL bytes"
+                    .into(),
+            ));
+        }
+        let (out, packets) = self.accounts.with(req.uin, true, |slot| {
+            let qua = req
+                .qua
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| slot.as_ref().map(|account| account.qua.as_str()))
+                .unwrap_or(&self.meta.protocol.qua)
+                .to_owned();
+            let guid = if req.guid.is_empty() {
+                slot.as_ref()
+                    .map(|account| account.guid.clone())
+                    .unwrap_or_else(|| format!("{:032x}", req.uin as u64))
+            } else {
+                req.guid.to_ascii_lowercase()
+            };
+            let qimei36 = if req.qimei36.is_empty() {
+                slot.as_ref()
+                    .map(|account| account.qimei36.clone())
+                    .unwrap_or_default()
+            } else {
+                req.qimei36.to_ascii_lowercase()
+            };
+            let (output, account, new_runtime) = if let Some(account) = slot
+                && account.qua == qua
+                && account.guid == guid
+                && account.qimei36 == qimei36
+            {
+                (account.sign(req)?, account, false)
+            } else {
                 let started = Instant::now();
                 let replaced = slot.is_some();
-                if replaced {
-                    self.callbacks.lock().unwrap().clear_account(req.uin);
-                }
                 let mut account = PcAccount {
                     signer: self.new_signer()?,
                     qua,
                     guid,
                     qimei36,
                 };
-                let output = sign(&mut account)?;
-                *slot = Some(account);
-                log::info!(target: "session", "Desktop runtime ready instance={:?} uin={} replaced={replaced} ready_ms={:.2}", self.meta.name, req.uin, started.elapsed().as_secs_f64()*1000.0);
-                Ok(output)
-            })?;
-        self.callbacks.lock().unwrap().publish(req.uin, &mut packets);
+                let output = account.sign(req)?;
+                log::info!(
+                    target: "session",
+                    "Desktop runtime ready instance={:?} uin={} replaced={replaced} ready_ms={:.2}",
+                    self.meta.name,
+                    req.uin,
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+                (output, slot.insert(account), true)
+            };
+            let mut packets = account.signer.drain_packets();
+            let mut callbacks = self.callbacks.lock().unwrap();
+            if new_runtime {
+                callbacks.clear_account(req.uin);
+            }
+            callbacks.publish(req.uin, &mut packets);
+            Ok((output, packets))
+        })?;
         Ok(SignOutput {
             sign: out.sec_sign,
             extra: out.sec_extra,
@@ -354,26 +375,26 @@ impl SignBackend for LocalPcBackend {
             }
         };
         self.account_policy.check(uin)?;
-        let sdk_id = self
-            .callbacks
-            .lock()
-            .unwrap()
-            .take(uin, callback_id, cmd)
-            .ok_or_else(|| {
-                BackendError::BadRequest(format!(
-                    "Unknown or expired desktop callback_id {callback_id} for uin {uin} cmd {cmd:?}"
-                ))
-            })?;
-        let mut packets = self.accounts.with(uin, false, |slot| {
+        self.accounts.with(uin, false, |slot| {
             let account = slot.as_mut().ok_or(BackendError::NotRegistered)?;
+            let sdk_id = self
+                .callbacks
+                .lock()
+                .unwrap()
+                .take(uin, callback_id, cmd)
+                .ok_or_else(|| {
+                    BackendError::BadRequest(format!(
+                        "Unknown or expired desktop callback_id {callback_id} for uin {uin} cmd {cmd:?}"
+                    ))
+                })?;
             account
                 .signer
                 .submit(cmd, body, sdk_id)
                 .map_err(|e| BackendError::Internal(format!("local PC submit failed: {e:#}")))?;
-            Ok(account.signer.drain_packets())
-        })?;
-        self.callbacks.lock().unwrap().publish(uin, &mut packets);
-        Ok(packets)
+            let mut packets = account.signer.drain_packets();
+            self.callbacks.lock().unwrap().publish(uin, &mut packets);
+            Ok(packets)
+        })
     }
 
     fn cmd_whitelist(&self, uin: Option<i64>) -> Result<Vec<String>, BackendError> {

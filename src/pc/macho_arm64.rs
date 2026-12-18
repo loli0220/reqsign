@@ -6220,6 +6220,7 @@ impl IosSigner {
         if self.initialized && self.last_ctx_key.as_ref() == Some(&key) {
             return Ok(());
         }
+        self.last_ctx_key = None;
         self.ctx.current_uin = uin.to_string();
         self.ctx.current_guid = guid.to_string();
         self.ctx.current_q36 = q36.to_string();
@@ -6265,18 +6266,16 @@ impl IosSigner {
                 .lookup_internal_imp(self.fgesdk_cls, "setIsLogin:uin:", true)
         {
             let logged_in = !uin.is_empty() && uin != "0";
-            let s_uin = self
-                .ctx
-                .alloc_synth(SyntheticObj::String(if logged_in {
-                    uin.to_string()
-                } else {
-                    String::new()
-                }));
-            let _ = self.call_arm64_stack(
+            let s_uin = self.ctx.alloc_synth(SyntheticObj::String(if logged_in {
+                uin.to_string()
+            } else {
+                String::new()
+            }));
+            self.call_arm64_stack(
                 login_imp,
                 &[self.fgesdk_cls, 0, u64::from(logged_in), s_uin],
                 &[],
-            );
+            )?;
         }
         self.last_ctx_key = Some(key);
         Ok(())
@@ -6312,47 +6311,52 @@ impl IosSigner {
             )
             .context("FGESDK missing getSecurityInfoWithModuleId:data:uin:seq:")?;
 
-        let pool = self.ctx.push_autorelease_pool();
-        let s_cmd = self.ctx.alloc_synth(SyntheticObj::String(cmd.to_string()));
-        let d_body = self.ctx.alloc_synth(SyntheticObj::Data(body.to_vec()));
-        let s_uin = self.ctx.alloc_synth(SyntheticObj::String(uin.to_string()));
-
-        let info_res = self.call_arm64_stack(
-            sign_imp,
-            &[self.fgesdk_cls, 0, s_cmd, d_body, s_uin, seq as u32 as u64],
-            &[],
-        );
-        let info_obj = match info_res {
-            Ok(v) if v != 0 => v,
-            Ok(_) => {
-                self.ctx.pop_autorelease_pool(pool);
-                self.drain_pending_deallocs();
-                bail!("FGESDK getSecurityInfoWithModuleId returned nil");
-            }
-            Err(err) => {
-                self.ctx.pop_autorelease_pool(pool);
-                self.drain_pending_deallocs();
-                return Err(err);
-            }
-        };
-
-        let info_cls = self.uc.read_u64(info_obj)?;
-        let read_data_prop = |signer: &mut Self, sel: &str| -> Vec<u8> {
-            let Some(imp) = signer.ctx.lookup_internal_imp(info_cls, sel, false) else {
-                return Vec::new();
+        let (sign, extra, token) = self.with_autorelease_pool(|signer| {
+            let s_cmd = signer
+                .ctx
+                .alloc_synth(SyntheticObj::String(cmd.to_string()));
+            let d_body = signer.ctx.alloc_synth(SyntheticObj::Data(body.to_vec()));
+            let s_uin = signer
+                .ctx
+                .alloc_synth(SyntheticObj::String(uin.to_string()));
+            let info_obj = signer.call_arm64_stack(
+                sign_imp,
+                &[
+                    signer.fgesdk_cls,
+                    0,
+                    s_cmd,
+                    d_body,
+                    s_uin,
+                    seq as u32 as u64,
+                ],
+                &[],
+            )?;
+            ensure!(
+                info_obj != 0,
+                "FGESDK getSecurityInfoWithModuleId returned nil"
+            );
+            let info_cls = signer.uc.read_u64(info_obj)?;
+            let read_data_prop = |signer: &mut Self, sel: &str| -> Result<Vec<u8>> {
+                let Some(imp) = signer.ctx.lookup_internal_imp(info_cls, sel, false) else {
+                    ensure!(sel != "sign", "FGESDK result is missing the sign accessor");
+                    return Ok(Vec::new());
+                };
+                let data = signer.call_arm64_stack(imp, &[info_obj, 0], &[])?;
+                if data == 0 {
+                    return Ok(Vec::new());
+                }
+                signer
+                    .ctx
+                    .read_objc_data(&signer.uc, data)
+                    .with_context(|| format!("FGESDK returned invalid data for {sel}"))
             };
-            let Ok(h) = signer.call_arm64_stack(imp, &[info_obj, 0], &[]) else {
-                return Vec::new();
-            };
-            signer.ctx.read_objc_data(&signer.uc, h).unwrap_or_default()
-        };
-
-        let sign = read_data_prop(self, "sign");
-        let extra = read_data_prop(self, "extra");
-        let token = read_data_prop(self, "deviceToken");
+            Ok((
+                read_data_prop(signer, "sign")?,
+                read_data_prop(signer, "extra")?,
+                read_data_prop(signer, "deviceToken")?,
+            ))
+        })?;
         let callbacks = std::mem::take(&mut self.ctx.pending_callbacks);
-        self.ctx.pop_autorelease_pool(pool);
-        self.drain_pending_deallocs();
         if self.ctx.debug {
             log::debug!(
                 target: "ios",
@@ -6373,6 +6377,17 @@ impl IosSigner {
             token,
             callbacks,
         })
+    }
+
+    fn with_autorelease_pool<T>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let pool = self.ctx.push_autorelease_pool();
+        let result = operation(self);
+        self.ctx.pop_autorelease_pool(pool);
+        self.drain_pending_deallocs();
+        result
     }
 
     fn drain_pending_deallocs(&mut self) {
@@ -6434,22 +6449,21 @@ impl IosSigner {
     }
 
     pub fn request_token(&mut self) -> Result<Vec<SsoPacket>> {
-        let pool = self.ctx.push_autorelease_pool();
-        let res = if let Some(imp) =
-            self.ctx
-                .lookup_internal_imp(self.fgesdk_cls, "refreshDeviceToken:", true)
-        {
-            self.call_arm64_stack(imp, &[self.fgesdk_cls, 0, 1], &[])
-        } else {
-            let imp = self
-                .ctx
-                .lookup_internal_imp(self.fgesdk_cls, "refreshDeviceToken", true)
-                .context("FGESDK missing refreshDeviceToken")?;
-            self.call_arm64_stack(imp, &[self.fgesdk_cls, 0], &[])
-        };
-        self.ctx.pop_autorelease_pool(pool);
-        self.drain_pending_deallocs();
-        res?;
+        self.with_autorelease_pool(|signer| {
+            if let Some(imp) =
+                signer
+                    .ctx
+                    .lookup_internal_imp(signer.fgesdk_cls, "refreshDeviceToken:", true)
+            {
+                signer.call_arm64_stack(imp, &[signer.fgesdk_cls, 0, 1], &[])
+            } else {
+                let imp = signer
+                    .ctx
+                    .lookup_internal_imp(signer.fgesdk_cls, "refreshDeviceToken", true)
+                    .context("FGESDK missing refreshDeviceToken")?;
+                signer.call_arm64_stack(imp, &[signer.fgesdk_cls, 0], &[])
+            }
+        })?;
         Ok(std::mem::take(&mut self.ctx.pending_callbacks))
     }
 

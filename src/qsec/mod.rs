@@ -239,21 +239,31 @@ impl QSecVm {
         Ok(())
     }
 
-    pub fn set_qimei36(&mut self, qimei36: &str) {
-        if !qimei36.is_empty() {
-            let low = qimei36.to_lowercase();
-            let changed = {
-                let b = &mut self.emu.ctx_mut().bridge;
-                let changed = b.qimei36 != low;
-                b.qimei36 = low.clone();
-                b.env_data.qimei36 = low;
-                changed
-            };
-            if changed && self.initialized {
-                let uin = self.emu.ctx().bridge.env_data.uin.to_string();
-                let _ = api::dtn_init_global_config(self, &uin);
-            }
+    pub fn set_qimei36(&mut self, qimei36: &str) -> Result<()> {
+        if qimei36.is_empty() {
+            return Ok(());
         }
+        let value = qimei36.to_lowercase();
+        let (previous, previous_env, uin) = {
+            let bridge = &mut self.emu.ctx_mut().bridge;
+            if bridge.qimei36 == value {
+                return Ok(());
+            }
+            (
+                std::mem::replace(&mut bridge.qimei36, value.clone()),
+                std::mem::replace(&mut bridge.env_data.qimei36, value),
+                bridge.env_data.uin.to_string(),
+            )
+        };
+        if self.initialized
+            && let Err(error) = api::dtn_init_global_config(self, &uin)
+        {
+            let bridge = &mut self.emu.ctx_mut().bridge;
+            bridge.qimei36 = previous;
+            bridge.env_data.qimei36 = previous_env;
+            return Err(error).context("Update Android QIMEI36");
+        }
+        Ok(())
     }
 
     pub fn o3did(&self) -> String {
