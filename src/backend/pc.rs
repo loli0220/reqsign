@@ -272,14 +272,14 @@ impl SignBackend for LocalPcBackend {
                         .map(|account| account.guid.clone())
                         .unwrap_or_else(|| format!("{:032x}", req.uin as u64))
                 } else {
-                    req.guid.clone()
+                    req.guid.to_ascii_lowercase()
                 };
                 let qimei36 = if req.qimei36.is_empty() {
                     slot.as_ref()
                         .map(|account| account.qimei36.clone())
                         .unwrap_or_default()
                 } else {
-                    req.qimei36.clone()
+                    req.qimei36.to_ascii_lowercase()
                 };
                 let uin = req.uin.to_string();
                 let sign = |account: &mut PcAccount| {

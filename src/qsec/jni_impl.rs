@@ -369,7 +369,7 @@ impl QSecJni {
             ),
             "java.vm.version" => "2.1.0".into(),
             "os.version" => "5.10.168-android12".into(),
-            "persist.sys.timezone" => "-1".into(),
+            "persist.sys.timezone" => "Asia/Shanghai".into(),
             "java.runtime.version" => "0.9".into(),
             "java.boot.class.path" => "/system/framework/core-oj.jar:/system/framework/core-libart.jar:/system/framework/conscrypt.jar:/system/framework/bouncycastle.jar:/system/framework/apache-xml.jar:/system/framework/ext.jar:/system/framework/framework.jar:/system/framework/telephony-common.jar:/system/framework/ims-common.jar".into(),
             _ => String::new(),
@@ -392,10 +392,10 @@ impl QSecJni {
             31 => "0".into(),
             41 => String::new(),
             42 => "WiFi".into(),
-            44 => "1919810".into(),
-            45 => "114514".into(),
+            44 => "1704067200000".into(),
+            45 => "86400".into(),
             46..=49 => "0".into(),
-            50 => "1145141919".into(),
+            50 => "1704067200".into(),
             51 => self.env_data.version.clone(),
             52 => self.env_data.code.clone(),
             68 => "0".into(),
@@ -434,7 +434,7 @@ pub fn build_system_props(d: &DeviceConfig) -> HashMap<String, String> {
     m.insert("ro.build.id".into(), d.build_id.clone());
     m.insert(
         "ro.build.display.id".into(),
-        format!("{} test-keys", d.build_id),
+        format!("{} release-keys", d.build_id),
     );
     m.insert("ro.build.version.codename".into(), "REL".into());
     m.insert("ro.build.date".into(), "Thu Jul 1 00:00:00 CST 2023".into());

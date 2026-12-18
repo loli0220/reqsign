@@ -516,7 +516,7 @@ impl DarwinProfile {
     }
 
     fn apply_macos_qua(&mut self, qua: &str) {
-        if let Some((_, version_raw)) = super::PcPlatform::parse_qua(qua)
+        if let Some((super::PcPlatform::Mac, version_raw)) = super::PcPlatform::parse_qua(qua)
             && let Some((release, build)) = version_raw.rsplit_once('_')
             && !release.is_empty()
             && !build.is_empty()
@@ -4901,7 +4901,7 @@ fn dispatch_ios_delegate_method(
             });
             1
         }
-        "getIsLogin" => 1,
+        "getIsLogin" => u64::from(!ctx.current_uin.is_empty() && ctx.current_uin != "0"),
         "setStringValue:forKey:" => {
             let val = ctx.read_objc_string(uc, a[2]).unwrap_or_default();
             let key = ctx.read_objc_string(uc, a[3]).unwrap_or_default();
@@ -6236,7 +6236,6 @@ impl IosSigner {
             return Ok(());
         }
         self.ctx.current_uin = uin.to_string();
-        self.ctx.profile.apply_macos_qua(qua);
         self.ctx.current_guid = guid.to_string();
         self.ctx.current_q36 = q36.to_string();
         let ctx_obj = self.make_fge_context(qua, uin, guid, q36)?;
@@ -6280,8 +6279,19 @@ impl IosSigner {
             self.ctx
                 .lookup_internal_imp(self.fgesdk_cls, "setIsLogin:uin:", true)
         {
-            let s_uin = self.ctx.alloc_synth(SyntheticObj::String(uin.to_string()));
-            let _ = self.call_arm64_stack(login_imp, &[self.fgesdk_cls, 0, 1, s_uin], &[]);
+            let logged_in = !uin.is_empty() && uin != "0";
+            let s_uin = self
+                .ctx
+                .alloc_synth(SyntheticObj::String(if logged_in {
+                    uin.to_string()
+                } else {
+                    String::new()
+                }));
+            let _ = self.call_arm64_stack(
+                login_imp,
+                &[self.fgesdk_cls, 0, u64::from(logged_in), s_uin],
+                &[],
+            );
         }
         self.last_ctx_key = Some(key);
         Ok(())

@@ -39,6 +39,8 @@ const DT_RELA: u64 = 7;
 const DT_RELASZ: u64 = 8;
 const DT_STRSZ: u64 = 10;
 const DT_JMPREL: u64 = 23;
+const DT_INIT_ARRAY: u64 = 25;
+const DT_INIT_ARRAYSZ: u64 = 27;
 
 const R_X86_64_NONE: u32 = 0;
 const R_X86_64_64: u32 = 1;
@@ -423,6 +425,33 @@ impl LinuxPcSigner {
             apply_rela_table(va, sz)?;
         }
 
+        // Collect FEKit-range .init_array C++ static constructors after relocations are applied.
+        let mut fekit_inits: Vec<u64> = Vec::new();
+        if let (Some(&va), Some(&sz)) = (
+            dyn_tags.get(&DT_INIT_ARRAY),
+            dyn_tags.get(&DT_INIT_ARRAYSZ),
+        ) {
+            let start = va as usize;
+            let len = sz as usize;
+            if start.checked_add(len).is_some_and(|end| end <= img.len()) {
+                for off in (0..len).step_by(8) {
+                    let fn_ptr = le_u64(img, start + off)?;
+                    if fn_ptr >= IMAGE_BASE
+                        && (fn_ptr - IMAGE_BASE).abs_diff(targets.sign_va) <= 0x400_000
+                    {
+                        fekit_inits.push(fn_ptr);
+                    }
+                }
+            }
+            if debug {
+                log::debug!(
+                    target: "pc::linux",
+                    "found {} FEKit .init_array initializers",
+                    fekit_inits.len()
+                );
+            }
+        }
+
         uc.mem_map_host(IMAGE_BASE, image_mem, UC_PROT_ALL)?;
 
         let mut heap = GuestHeap::new(HEAP_BASE, HEAP_SIZE as u64);
@@ -479,12 +508,20 @@ impl LinuxPcSigner {
         uc.add_intr_hook(linux_intr_hook, ctx_ptr)?;
         uc.add_mem_invalid_hook(linux_mem_invalid_hook, ctx_ptr)?;
 
-        Ok(Self {
+        let mut signer = Self {
             uc,
             ctx,
             targets,
             initialized_for: None,
-        })
+        };
+        for fn_ptr in fekit_inits {
+            if let Err(e) = signer.call_sysv(fn_ptr, &[])
+                && debug
+            {
+                log::debug!(target: "pc::linux", "init_array {fn_ptr:#x} err: {e}");
+            }
+        }
+        Ok(signer)
     }
 
     pub fn ensure_init(&mut self, qua: &str, uin: &str, guid: &str, q36: &str) -> Result<()> {
@@ -1366,6 +1403,7 @@ fn dispatch_linux_stub(
             a[0]
         }
         "_ZNSt8ios_baseD2Ev" => a[0],
+        "_ZNSt8ios_base4InitC1Ev" | "_ZNSt8ios_base4InitD1Ev" => 0,
         "getlogin" => SCRATCH_BASE + 0x800,
         "_ZSt7getlineIcSt11char_traitsIcESaIcEERSt13basic_istreamIT_T0_ES7_RNSt7__cxx1112basic_stringIS4_S5_T1_EES4_" =>
         {
