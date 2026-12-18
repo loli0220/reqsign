@@ -49,7 +49,8 @@ fn pc_app_id(p: Platform) -> u32 {
     }
 }
 
-/// Detect `sub_id` (`SubAppId`) from sibling `package.json` `appid.{linux,win32,darwin}` if present.
+/// Detect `sub_id` (`SubAppId`) from sibling `package.json`, installer cache `meta.json`,
+/// or the leading bytes of sibling `major.node` (`QQAppId/<id>`).
 fn detect_pc_sub_id_near_wrapper(wrapper_path: &Path, platform: Platform) -> u32 {
     let key = match platform {
         Platform::Linux => "linux",
@@ -73,6 +74,20 @@ fn detect_pc_sub_id_near_wrapper(wrapper_path: &Path, platform: Platform) -> u32
             if let Some(id) = sub.as_str().and_then(|s| s.parse::<u32>().ok()) {
                 return id;
             }
+        }
+        let meta = d.join("meta.json");
+        if let Ok(raw) = std::fs::read_to_string(&meta)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(id) = val.get("sub_id").and_then(|v| v.as_u64())
+            && id > 0
+        {
+            return id as u32;
+        }
+        let major = d.join("major.node");
+        if let Ok(mut file) = std::fs::File::open(&major)
+            && let Some(id) = crate::pc::installer::scan_qq_app_id_reader(&mut file, 4 * 1024 * 1024)
+        {
+            return id;
         }
         dir = d.parent();
     }
@@ -105,6 +120,7 @@ impl LocalPcBackend {
         wrapper_path: &Path,
         source_path: &Path,
         qua_override: Option<String>,
+        sub_id_override: Option<u32>,
         service: &ServiceConfig,
     ) -> Result<Arc<Self>> {
         let wrapper_path = wrapper_path.canonicalize()?;
@@ -144,7 +160,9 @@ impl LocalPcBackend {
         };
         let instance_name = name.filter(|s| !s.is_empty()).unwrap_or(default_name);
 
-        let sub_id = detect_pc_sub_id_near_wrapper(&wrapper_path, platform);
+        let sub_id = sub_id_override
+            .filter(|&id| id > 0)
+            .unwrap_or_else(|| detect_pc_sub_id_near_wrapper(&wrapper_path, platform));
         let protocol = ProtocolConfig {
             qua: qua.clone(),
             version: release.to_string(),

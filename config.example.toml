@@ -74,11 +74,15 @@ max_files = 5
 # name = "mac-55173"
 # installer = "packages/QQ_7.0.5_261202_01.dmg"
 #
+# [[instances]]
+# name = "mac-55723"
+# installer = "packages/QQ_7.0.6_261216_01.dmg"
+#
 # An already extracted wrapper can be used as a source. A sibling package.json or major.node can supply the QUA.
 # [[instances]]
-# name = "mac-wrapper-55173"
-# wrapper = "txlib/pc/macos-55173/wrapper.node"
-# qua = "V1_MAC_NQ_7.0.5_55173_GW_B"
+# name = "mac-wrapper-55723"
+# wrapper = "txlib/pc/macos-55723/wrapper.node"
+# qua = "V1_MAC_NQ_7.0.6_55723_GW_B"
 
 # Optional `[pc_sign]` section (backwards-compatible; useful if you want a separate key for `/api/sign/*`).
 # [pc_sign]

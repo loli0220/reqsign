@@ -507,6 +507,25 @@ impl DarwinProfile {
         }
     }
 
+    fn macos_near_wrapper(wrapper_path: &Path) -> Self {
+        let mut profile = Self::macos();
+        if let Some(qua) = super::detect_qua_near_wrapper(wrapper_path, super::PcPlatform::Mac) {
+            profile.apply_macos_qua(&qua);
+        }
+        profile
+    }
+
+    fn apply_macos_qua(&mut self, qua: &str) {
+        if let Some((_, version_raw)) = super::PcPlatform::parse_qua(qua)
+            && let Some((release, build)) = version_raw.rsplit_once('_')
+            && !release.is_empty()
+            && !build.is_empty()
+        {
+            self.short_version = release.to_string();
+            self.bundle_version = build.to_string();
+        }
+    }
+
     fn ios(family: IosDeviceFamily, bundle: &IosBundleInfo) -> Self {
         let (machine, hw_model, model, system_name, idiom) = match family {
             IosDeviceFamily::IPhone => ("iPhone15,2", "D73AP", "iPhone", "iOS", 0),
@@ -1089,7 +1108,7 @@ impl MacPcSigner {
             intobj_range: (0, 0),
             arrayobj_range: (0, 0),
             dictobj_range: (0, 0),
-            profile: DarwinProfile::macos(),
+            profile: DarwinProfile::macos_near_wrapper(wrapper_path),
             errno_addr,
             environ_addr,
             exec_path_addr,
@@ -1164,6 +1183,7 @@ impl MacPcSigner {
         if self.initialized_for.as_ref() == Some(&key) {
             return Ok(());
         }
+        self.ctx.profile.apply_macos_qua(qua);
         self.ctx.current_guid = guid.to_string();
         if let Some(reg_storage) = self.targets.reg_storage_va {
             let s = self.ctx.storage_set_cb;
@@ -5667,6 +5687,7 @@ impl IosSigner {
             return Ok(());
         }
         self.ctx.current_uin = uin.to_string();
+        self.ctx.profile.apply_macos_qua(qua);
         self.ctx.current_guid = guid.to_string();
         self.ctx.current_q36 = q36.to_string();
         let ctx_obj = self.make_fge_context(qua, uin, guid, q36)?;

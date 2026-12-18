@@ -512,12 +512,14 @@ fn run() -> Result<()> {
                 .as_ref()
                 .map(|assets| assets.qua.clone())
                 .or_else(|| instance.qua.clone());
+            let sub_id_override = extracted.as_ref().and_then(|assets| assets.sub_id);
             let explicit_name = (!instance.name.is_empty()).then_some(instance.name.clone());
             let backend = LocalPcBackend::load(
                 explicit_name,
                 wrapper_path,
                 source,
                 qua_override.clone(),
+                sub_id_override,
                 &service,
             )?;
             let mut backend_arc: Arc<dyn SignBackend> = backend;
@@ -528,6 +530,7 @@ fn run() -> Result<()> {
                     wrapper_path,
                     source,
                     qua_override,
+                    sub_id_override,
                     &service,
                 )?;
             }
@@ -648,8 +651,14 @@ fn register_legacy_pc_backend(
         bail!("Each pc_sign.backends entry requires exactly one of `wrapper` or `ipa`");
     }
     if let Some(wrapper_path) = backend.wrapper {
-        let loaded =
-            LocalPcBackend::load(None, &wrapper_path, &wrapper_path, backend.qua, service)?;
+        let loaded = LocalPcBackend::load(
+            None,
+            &wrapper_path,
+            &wrapper_path,
+            backend.qua,
+            None,
+            service,
+        )?;
         let unique = registry.unique_name(&loaded.meta().name);
         let b: Arc<dyn SignBackend> = if unique == loaded.meta().name {
             loaded
@@ -659,6 +668,7 @@ fn register_legacy_pc_backend(
                 &wrapper_path,
                 &wrapper_path,
                 Some(loaded.meta().protocol.qua.clone()),
+                None,
                 service,
             )?
         };

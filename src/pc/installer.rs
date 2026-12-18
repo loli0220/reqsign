@@ -5,6 +5,8 @@ mod mmap;
 mod region;
 mod windows;
 
+pub(crate) use mac::scan_qq_app_id_reader;
+
 use super::PcPlatform;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -24,6 +26,8 @@ pub(crate) struct InstallerReport {
     platform: &'static str,
     version: String,
     qua: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sub_id: Option<u32>,
 }
 
 pub(crate) fn inspect(path: &Path) -> Result<Option<InstallerReport>> {
@@ -36,6 +40,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Option<InstallerReport>> {
 pub(crate) struct ExtractedInstaller {
     storage: ExtractedStorage,
     pub qua: String,
+    pub sub_id: Option<u32>,
 }
 
 enum ExtractedStorage {
@@ -81,15 +86,24 @@ pub(crate) fn extract(path: &Path, configured_qua: Option<&str>) -> Result<Extra
         }
     };
     if let Some(cache) = &cache {
-        match cache.lookup().and_then(|cached_dir| {
-            cached_dir
-                .map(|dir| {
-                    validate_assets(&dir, platform, manifest_platform).map(|qua| (dir, qua))
+        match cache.lookup().and_then(|cached| {
+            cached
+                .map(|(dir, sub_id)| {
+                    validate_assets(&dir, platform, manifest_platform)
+                        .map(|qua| (dir, qua, sub_id))
                 })
                 .transpose()
         }) {
-            Ok(Some((dir, qua))) => {
+            Ok(Some((dir, qua, mut sub_id))) => {
                 check_qua(configured_qua, &qua)?;
+                if platform == PcPlatform::Mac
+                    && sub_id.is_none()
+                    && let Ok(mut volume) = mac::open(Arc::clone(&mapped))
+                    && let Some(detected) = mac::detect_sub_app_id(&mut volume)
+                {
+                    let _ = cache.update_sub_id(detected);
+                    sub_id = Some(detected);
+                }
                 log::info!(
                     target: "installer",
                     "Cached assets: {} elapsed_ms={:.2}",
@@ -99,6 +113,7 @@ pub(crate) fn extract(path: &Path, configured_qua: Option<&str>) -> Result<Extra
                 return Ok(ExtractedInstaller {
                     storage: ExtractedStorage::Cached(dir),
                     qua,
+                    sub_id,
                 });
             }
             Ok(None) => {}
@@ -135,11 +150,12 @@ pub(crate) fn extract(path: &Path, configured_qua: Option<&str>) -> Result<Extra
         wrapper.flush()?;
     }
 
+    let sub_id = installer.detect_sub_app_id();
     let qua = validate_assets(staging.path(), platform, manifest_platform)?;
     check_qua(configured_qua, &qua)?;
 
     let storage = if let Some(cache) = &cache {
-        match cache.commit(&path, staging) {
+        match cache.commit(&path, staging, sub_id) {
             Ok(dir) => ExtractedStorage::Cached(dir),
             Err(error) => {
                 log::warn!(target: "installer", "Could not cache assets: {error:#}");
@@ -157,7 +173,11 @@ pub(crate) fn extract(path: &Path, configured_qua: Option<&str>) -> Result<Extra
         path.display(),
         started.elapsed().as_secs_f64() * 1000.0
     );
-    Ok(ExtractedInstaller { storage, qua })
+    Ok(ExtractedInstaller {
+        storage,
+        qua,
+        sub_id,
+    })
 }
 
 fn validate_assets(
@@ -319,6 +339,7 @@ impl Installer {
                 platform: self.platform.as_str(),
                 version: manifest.version,
                 qua,
+                sub_id: None,
             });
         }
 
@@ -327,11 +348,20 @@ impl Installer {
         let manifest: Manifest = serde_json::from_slice(&bytes)
             .with_context(|| format!("Parse QQ package.json from {}", self.path.display()))?;
         let qua = manifest.qua(self.platform, self.manifest_platform)?;
+        let sub_id = self.detect_sub_app_id();
         Ok(InstallerReport {
             platform: self.platform.as_str(),
             version: manifest.version,
             qua,
+            sub_id,
         })
+    }
+
+    fn detect_sub_app_id(&mut self) -> Option<u32> {
+        match &mut self.archive {
+            InstallerArchive::Mac(volume) => mac::detect_sub_app_id(volume),
+            InstallerArchive::Deb(_) | InstallerArchive::Windows(_) => None,
+        }
     }
 
     fn copy_members(&mut self, members: &mut [Member<'_>]) -> Result<()> {

@@ -14,6 +14,7 @@ const APPLE_HFS_GUID: [u8; 16] = [
     0, 0x53, 0x46, 0x48, 0, 0, 0xAA, 0x11, 0xAA, 0x11, 0, 0x30, 0x65, 0x43, 0xEC, 0xAC,
 ];
 const APP_DIR: &str = "/QQ.app/Contents/Resources/app";
+const MAX_SUB_APP_ID_SCAN_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RUN_BYTES: usize = 64 * 1024 * 1024;
 const CACHED_RUNS: usize = 32;
 const PREFETCH_BATCH: usize = 24;
@@ -69,6 +70,74 @@ pub(super) fn copy_members(volume: &mut MacPackage, members: &mut [Member<'_>]) 
         MacPackage::Parallel(v) => copy_members_inner(v, members),
         MacPackage::Fallback(v) => copy_members_inner(v, members),
     }
+}
+
+/// Scan the leading bytes of `major.node` inside the mounted macOS DMG for `QQAppId/<SubAppId>`.
+///
+/// macOS QQNT `package.json` omits `appid`, while `major.node` embeds `QQAppId/<9-digit SubAppId>`
+/// near offset ~500 KiB, so streaming just the first chunk takes ~10 ms without unpacking `major.node`.
+pub(super) fn detect_sub_app_id(volume: &mut MacPackage) -> Option<u32> {
+    match volume {
+        MacPackage::Parallel(v) => detect_sub_app_id_inner(v),
+        MacPackage::Fallback(v) => detect_sub_app_id_inner(v),
+    }
+}
+
+fn detect_sub_app_id_inner<R: Read + Seek>(volume: &mut HfsVolume<R>) -> Option<u32> {
+    let path = format!("{APP_DIR}/major.node");
+    let mut reader = volume.open_file(&path).ok()?;
+    scan_qq_app_id_reader(&mut reader, MAX_SUB_APP_ID_SCAN_BYTES)
+}
+
+/// Stream up to `max_bytes` from `reader` and return the first `QQAppId/<u32>` found.
+pub(crate) fn scan_qq_app_id_reader<R: Read>(reader: &mut R, max_bytes: usize) -> Option<u32> {
+    const NEEDLE: &[u8] = b"QQAppId/";
+    const OVERLAP: usize = 32;
+    let mut buf = vec![0u8; 64 * 1024 + OVERLAP];
+    let mut carry = 0usize;
+    let mut total = 0usize;
+    while total < max_bytes {
+        let to_read = (buf.len() - carry).min(max_bytes - total);
+        let n = match reader.read(&mut buf[carry..carry + to_read]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let valid = carry + n;
+        if let Some(id) = scan_qq_app_id(&buf[..valid]) {
+            return Some(id);
+        }
+        total += n;
+        carry = valid.min(OVERLAP.max(NEEDLE.len()));
+        buf.copy_within(valid - carry..valid, 0);
+    }
+    None
+}
+
+/// Extract a numeric `SubAppId` from a `QQAppId/<digits>` marker inside a byte slice.
+pub(crate) fn scan_qq_app_id(bytes: &[u8]) -> Option<u32> {
+    const NEEDLE: &[u8] = b"QQAppId/";
+    let mut offset = 0usize;
+    while offset + NEEDLE.len() < bytes.len() {
+        let rel = bytes[offset..]
+            .windows(NEEDLE.len())
+            .position(|w| w == NEEDLE)?;
+        let start = offset + rel + NEEDLE.len();
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if (7..=10).contains(&(end - start))
+            && let Ok(s) = std::str::from_utf8(&bytes[start..end])
+            && let Ok(id) = s.parse::<u32>()
+            && id > 0
+        {
+            return Some(id);
+        }
+        offset = start;
+    }
+    None
 }
 
 fn copy_members_inner<R: Read + Seek>(

@@ -35,7 +35,7 @@ cp config.example.toml config.toml
 ./target/release/reqsign --ipa txlib/ios-9.3.95
 
 # PC (Linux / Windows / macOS)
-./target/release/reqsign --pc-installer QQ_7.0.5_261202_01.dmg
+./target/release/reqsign --pc-installer QQ_7.0.6_261216_01.dmg
 ./target/release/reqsign --pc-wrapper txlib/pc/linux-52892/wrapper.node
 
 # Inspect package metadata or run a local signing smoke test
@@ -80,8 +80,8 @@ name = "windows-52892"
 installer = "packages/QQ_9.9.35_260902_x64_01.exe"
 
 [[instances]]
-name = "mac-55173"
-installer = "packages/QQ_7.0.5_261202_01.dmg"
+name = "mac-55723"
+installer = "packages/QQ_7.0.6_261216_01.dmg"
 ```
 
 `installer` uses reqsign's built-in extractors to read the QUA from `package.json` and unpack the matching `wrapper.node` into a temporary directory during startup. The Linux and Windows backends use x86_64 builds. The Windows installer must contain the QQ 7z resource. The macOS installer must contain an HFS+ volume and a wrapper with an ARM64 slice. If you set `qua`, it must match the installer. Use `wrapper` as the source if you already have an extracted `wrapper.node`.
@@ -89,7 +89,7 @@ installer = "packages/QQ_7.0.5_261202_01.dmg"
 Use `inspect` to read the platform, version, and QUA from an installer without starting a backend.
 
 ```bash
-./target/release/reqsign inspect QQ_7.0.5_261202_01.dmg
+./target/release/reqsign inspect QQ_7.0.6_261216_01.dmg
 ```
 
 You can also combine multiple platforms and versions directly via repeatable CLI flags:
@@ -101,7 +101,7 @@ You can also combine multiple platforms and versions directly via repeatable CLI
   --ipa txlib/ios-9.3.95 \
   --pc-installer packages/QQ_3.2.33_260902_amd64_01.deb \
   --pc-installer packages/QQ_9.9.35_260902_x64_01.exe \
-  --pc-installer packages/QQ_7.0.5_261202_01.dmg
+  --pc-installer packages/QQ_7.0.6_261216_01.dmg
 ```
 
 > Backwards compatibility: existing `[pc_sign]` and `[mac_sign]` sections remain fully supported.
@@ -146,7 +146,7 @@ The example permits account `123456789`. An empty `white_list` allows all accoun
 - `--ios-device both|iphone|ipad`: choose which iOS device families to load for CLI `--ipa` (default: `both`).
 - `--pc-installer PATH` loads a PC `.deb`, `.exe`, or `.dmg`. Repeat it to load multiple instances. `--pc-qua QUA` checks the detected QUA when specifying a single installer.
 
-PC installers are extracted directly to obtain `package.json` and `wrapper.node`. Debian and solid 7z archives decode both requested files in one pass. Subsequent starts reuse the extracted files from a cache keyed by the SHA-256 of the installer. The cache lives in `reqsign/pc-installers-v1` under `XDG_CACHE_HOME` (default `~/.cache` on Linux, `~/Library/Caches` on macOS, or `LOCALAPPDATA` on Windows). Cache entries are checked when read, and damaged entries are rebuilt automatically.
+PC installers are extracted directly to obtain `package.json` and `wrapper.node`. Debian and solid 7z archives decode both requested files in one pass, and macOS UDIF `.dmg` chunks decompress in parallel across CPU cores. Subsequent starts reuse the extracted files directly from an atomic directory cache keyed by a parallel Merkle SHA-256 of the installer. The cache lives in `reqsign/pc-installers-v2` under `XDG_CACHE_HOME` (default `~/.cache` on Linux, `~/Library/Caches` on macOS, or `LOCALAPPDATA` on Windows). Cache entries are verified on read, and damaged entries are rebuilt automatically.
 
 ## Logging
 

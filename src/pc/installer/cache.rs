@@ -14,6 +14,8 @@ const META_FILE: &str = "meta.json";
 struct CacheMeta {
     package_size: u64,
     wrapper_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sub_id: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,9 +72,9 @@ impl Entry {
         })
     }
 
-    /// Check if a complete, valid cached directory already exists and return its path directly
-    /// without copying `wrapper.node` out to a fresh `TempDir`.
-    pub(super) fn lookup(&self) -> Result<Option<PathBuf>> {
+    /// Check if a complete, valid cached directory already exists and return its path and optional
+    /// cached `sub_id` directly without copying `wrapper.node` out to a fresh `TempDir`.
+    pub(super) fn lookup(&self) -> Result<Option<(PathBuf, Option<u32>)>> {
         if !self.dir.exists() {
             return Ok(None);
         }
@@ -92,7 +94,19 @@ impl Entry {
             wrap_meta.is_file() && wrap_meta.len() == meta.wrapper_size,
             "Cached wrapper.node size mismatch"
         );
-        Ok(Some(self.dir.clone()))
+        Ok(Some((self.dir.clone(), meta.sub_id)))
+    }
+
+    pub(super) fn update_sub_id(&self, sub_id: u32) -> Result<()> {
+        let meta_path = self.dir.join(META_FILE);
+        let meta_file = File::open(&meta_path).context("Open installer cache meta")?;
+        let mut meta: CacheMeta =
+            serde_json::from_reader(meta_file).context("Parse installer cache meta")?;
+        meta.sub_id = Some(sub_id);
+        let tmp_path = self.dir.join(format!(".{META_FILE}.tmp.{}", std::process::id()));
+        fs::write(&tmp_path, serde_json::to_vec(&meta)?)?;
+        fs::rename(&tmp_path, &meta_path)?;
+        Ok(())
     }
 
     pub(super) fn clear(&self) {
@@ -109,7 +123,12 @@ impl Entry {
 
     /// Atomically publish a validated staging directory into the cache and return the
     /// persistent cache path.
-    pub(super) fn commit(&self, source: &Path, staging: TempDir) -> Result<PathBuf> {
+    pub(super) fn commit(
+        &self,
+        source: &Path,
+        staging: TempDir,
+        sub_id: Option<u32>,
+    ) -> Result<PathBuf> {
         let now_stamp = FileStamp::read(source)?;
         if now_stamp != self.source_stamp {
             let fresh = super::mmap::MappedFile::open(source)?;
@@ -124,6 +143,7 @@ impl Entry {
         let meta = CacheMeta {
             package_size: pkg_size,
             wrapper_size: wrap_size,
+            sub_id,
         };
         fs::write(staging.path().join(META_FILE), serde_json::to_vec(&meta)?)?;
 
@@ -137,7 +157,7 @@ impl Entry {
             Err(err) => {
                 // Another process may have concurrently populated the exact same cache key.
                 let _ = fs::remove_dir_all(&staged_path);
-                if let Ok(Some(existing)) = self.lookup() {
+                if let Ok(Some((existing, _))) = self.lookup() {
                     Ok(existing)
                 } else {
                     Err(err.into())
@@ -233,8 +253,11 @@ mod tests {
         let staging = entry.staging_dir().unwrap();
         fs::write(staging.path().join("package.json"), b"manifest").unwrap();
         fs::write(staging.path().join("wrapper.node"), b"wrapper").unwrap();
-        let cached = entry.commit(&source, staging).unwrap();
-        assert_eq!(entry.lookup().unwrap().as_deref(), Some(cached.as_path()));
+        let cached = entry.commit(&source, staging, Some(537382843)).unwrap();
+        assert_eq!(
+            entry.lookup().unwrap(),
+            Some((cached.clone(), Some(537382843)))
+        );
         assert_eq!(fs::read(cached.join("package.json")).unwrap(), b"manifest");
         assert_eq!(fs::read(cached.join("wrapper.node")).unwrap(), b"wrapper");
 
@@ -247,8 +270,10 @@ mod tests {
         let staging2 = entry.staging_dir().unwrap();
         fs::write(staging2.path().join("package.json"), b"manifest").unwrap();
         fs::write(staging2.path().join("wrapper.node"), b"wrapper").unwrap();
-        let cached2 = entry.commit(&source, staging2).unwrap();
-        assert_eq!(entry.lookup().unwrap().as_deref(), Some(cached2.as_path()));
+        let cached2 = entry.commit(&source, staging2, None).unwrap();
+        assert_eq!(entry.lookup().unwrap(), Some((cached2.clone(), None)));
+        entry.update_sub_id(537404830).unwrap();
+        assert_eq!(entry.lookup().unwrap(), Some((cached2, Some(537404830))));
 
         // Same-size modified source produces a distinct digest and rejects stale commit.
         fs::write(&source, b"new  installer").unwrap();
@@ -260,6 +285,6 @@ mod tests {
         // Force a different mtime/size check path or verify digest inequality directly
         let mut stale = entry;
         stale.source_stamp.len = 0;
-        assert!(stale.commit(&source, staging3).is_err());
+        assert!(stale.commit(&source, staging3, None).is_err());
     }
 }
