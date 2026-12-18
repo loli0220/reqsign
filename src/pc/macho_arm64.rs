@@ -651,6 +651,9 @@ struct MacEmuCtx {
     ios_update_q36_cb: u64,
     tls_keys: HashMap<u64, u64>,
     next_tls_key: u64,
+    tlv_base: u64,
+    tlv_size: u64,
+    tlv_overflow: HashMap<u64, u64>,
     unimpl_logged: HashSet<String>,
     debug: bool,
     last_fault: Option<String>,
@@ -770,6 +773,9 @@ impl MacPcSigner {
         let mut text_sect: Option<(u64, u64)> = None;
         let mut mod_init_sect: Option<(u64, u64)> = None;
         let mut objc_classlist_sect: Option<(u64, u64)> = None;
+        let mut tlv_start: Option<u64> = None;
+        let mut tlv_end: Option<u64> = None;
+        let mut tlv_data_sects: Vec<(u64, u64)> = Vec::new();
         let mut max_va = 0u64;
 
         let mut pos = 32usize;
@@ -795,6 +801,15 @@ impl MacPcSigner {
                         .to_string();
                     let saddr = le_u64(slice, so + 32)?;
                     let ssize = le_u64(slice, so + 40)?;
+                    let sflags = le_u32(slice, so + 64)?;
+                    let stype = sflags & 0xff;
+                    if (stype == 0x11 || stype == 0x12) && ssize > 0 {
+                        tlv_start = Some(tlv_start.map_or(saddr, |v| v.min(saddr)));
+                        tlv_end = Some(tlv_end.map_or(saddr + ssize, |v| v.max(saddr + ssize)));
+                        if stype == 0x11 {
+                            tlv_data_sects.push((saddr, ssize));
+                        }
+                    }
                     match sname.as_str() {
                         "__text" => text_sect = Some((saddr, ssize)),
                         "__mod_init_func" => mod_init_sect = Some((saddr, ssize)),
@@ -1100,10 +1115,28 @@ impl MacPcSigner {
 
         uc.mem_map_host(IMAGE_BASE, image_mem, prot_all)?;
 
+        let mut heap = GuestHeap::new(HEAP_BASE, HEAP_SIZE as u64);
+        let (tlv_base, tlv_size) = if let (Some(ts), Some(te)) = (tlv_start, tlv_end)
+            && te > ts
+        {
+            let size = (te - ts) as usize;
+            let base = heap
+                .alloc(size.max(64), 16)
+                .context("Out of guest heap for Mac TLV block")?;
+            uc.mem_write(base, &vec![0u8; size])?;
+            for (saddr, ssize) in &tlv_data_sects {
+                let data = uc.mem_read_vec(IMAGE_BASE + *saddr, *ssize as usize)?;
+                uc.mem_write(base + (*saddr - ts), &data)?;
+            }
+            (base, size as u64)
+        } else {
+            (0, 0)
+        };
+
         let uc_ptr: *const UcArm64 = &*uc;
         let mut ctx = Box::new(MacEmuCtx {
             uc: uc_ptr,
-            heap: GuestHeap::new(HEAP_BASE, HEAP_SIZE as u64),
+            heap,
             stubs,
             image_base: IMAGE_BASE,
             image_end: IMAGE_BASE + image_size as u64,
@@ -1152,6 +1185,9 @@ impl MacPcSigner {
             ios_update_q36_cb: 0,
             tls_keys: HashMap::new(),
             next_tls_key: 1,
+            tlv_base,
+            tlv_size,
+            tlv_overflow: HashMap::new(),
             unimpl_logged: HashSet::new(),
             debug,
             last_fault: None,
@@ -3468,6 +3504,26 @@ fn dispatch_mac_stub(
             }
             val
         }
+        "__tlv_bootstrap" => {
+            // Apple Mach-O thread_local thunk:
+            // struct tlv_descriptor { void *thunk; uint64_t key; uint64_t offset; };
+            // X0 = &tlv_descriptor; returns address of this thread's TLV variable.
+            let offset = uc.read_u64(a[0] + 16).unwrap_or(0);
+            if ctx.tlv_base != 0 && offset < ctx.tlv_size {
+                ctx.tlv_base + offset
+            } else {
+                *ctx.tlv_overflow.entry(a[0]).or_insert_with(|| {
+                    if let Some(p) = ctx.heap.alloc(256, 16) {
+                        let _ = uc.mem_write(p, &[0u8; 256]);
+                        p
+                    } else {
+                        0
+                    }
+                })
+            }
+        }
+        "__tlv_atexit" => 0,
+
         "___stack_chk_fail" => {
             ctx.last_fault = Some("macOS stack_chk_fail triggered".into());
             uc.emu_stop();
@@ -5211,6 +5267,9 @@ impl IosSigner {
         let mut objc_data_range = (0u64, 0u64);
         let mut doubleobj_range = (0u64, 0u64);
         let mut floatobj_range = (0u64, 0u64);
+        let mut tlv_start: Option<u64> = None;
+        let mut tlv_end: Option<u64> = None;
+        let mut tlv_data_sects: Vec<(u64, u64)> = Vec::new();
         let mut max_va = IMAGE_BASE;
 
         let mut pos = 32usize;
@@ -5237,6 +5296,15 @@ impl IosSigner {
                         .to_string();
                     let saddr = le_u64(&hdr, so + 32)?;
                     let ssize = le_u64(&hdr, so + 40)?;
+                    let sflags = le_u32(&hdr, so + 64)?;
+                    let stype = sflags & 0xff;
+                    if (stype == 0x11 || stype == 0x12) && ssize > 0 {
+                        tlv_start = Some(tlv_start.map_or(saddr, |v| v.min(saddr)));
+                        tlv_end = Some(tlv_end.map_or(saddr + ssize, |v| v.max(saddr + ssize)));
+                        if stype == 0x11 {
+                            tlv_data_sects.push((saddr, ssize));
+                        }
+                    }
                     match sname.as_str() {
                         "__mod_init_func" => mod_init_sect = Some((saddr, ssize)),
                         "__objc_classlist" => objc_classlist_sect = Some((saddr, ssize)),
@@ -5528,10 +5596,29 @@ impl IosSigner {
             uc.mem_map_host(seg.vm_start, seg.mem, seg.prot)?;
         }
 
+        let mut ios_heap = GuestHeap::new(HEAP_BASE, HEAP_SIZE as u64);
+        let (tlv_base, tlv_size) = if let (Some(ts), Some(te)) = (tlv_start, tlv_end)
+            && te > ts
+        {
+            let size = (te - ts) as usize;
+            let base = ios_heap
+                .alloc(size.max(64), 16)
+                .context("Out of guest heap for iOS TLV block")?;
+            uc.mem_write(base, &vec![0u8; size])?;
+            for (saddr, ssize) in &tlv_data_sects {
+                if let Ok(data) = uc.mem_read_vec(*saddr, *ssize as usize) {
+                    let _ = uc.mem_write(base + (*saddr - ts), &data);
+                }
+            }
+            (base, size as u64)
+        } else {
+            (0, 0)
+        };
+
         let uc_ptr: *const UcArm64 = &*uc;
         let mut ctx = Box::new(MacEmuCtx {
             uc: uc_ptr,
-            heap: GuestHeap::new(HEAP_BASE, HEAP_SIZE as u64),
+            heap: ios_heap,
             stubs,
             image_base: IMAGE_BASE,
             image_end: max_va,
@@ -5580,6 +5667,9 @@ impl IosSigner {
             ios_update_q36_cb,
             tls_keys: HashMap::new(),
             next_tls_key: 1,
+            tlv_base,
+            tlv_size,
+            tlv_overflow: HashMap::new(),
             unimpl_logged: HashSet::new(),
             debug,
             last_fault: None,
