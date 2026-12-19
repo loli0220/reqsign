@@ -111,10 +111,10 @@ impl IosAssets {
     }
 }
 
-pub fn is_ipa_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("ipa"))
+pub(crate) fn is_app_info_entry(name: &str) -> bool {
+    name.strip_prefix("Payload/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(dir, tail)| dir.ends_with(".app") && tail == "Info.plist")
 }
 
 fn is_zip_file(path: &Path) -> Result<bool> {
@@ -124,7 +124,7 @@ fn is_zip_file(path: &Path) -> Result<bool> {
     Ok(n == 4 && &magic == b"PK\x03\x04")
 }
 
-fn extract_ipa_to_dir(
+pub(crate) fn extract_ipa_to_dir(
     ipa_path: &Path,
     dest_dir: &Path,
 ) -> Result<(PathBuf, IosBundleInfo, Vec<u32>)> {
@@ -138,11 +138,7 @@ fn extract_ipa_to_dir(
         let Some(Ok(name)) = archive.name_for_index(i) else {
             continue;
         };
-        if let Some(rest) = name.strip_prefix("Payload/")
-            && let Some((app_dir, tail)) = rest.split_once('/')
-            && app_dir.ends_with(".app")
-            && tail == "Info.plist"
-        {
+        if is_app_info_entry(&name) {
             info_entry_name = Some(name.to_string());
             break;
         }
@@ -166,6 +162,10 @@ fn extract_ipa_to_dir(
     let (mut bundle, device_families) = parse_info_plist_xml(&plist_text);
     let exec_name =
         extract_plist_string(&plist_text, "CFBundleExecutable").unwrap_or_else(|| "QQ".to_string());
+    ensure!(
+        Path::new(&exec_name).file_name() == Some(std::ffi::OsStr::new(&exec_name)),
+        "Invalid CFBundleExecutable in IPA"
+    );
 
     std::fs::create_dir_all(dest_dir)?;
     let plist_out = dest_dir.join("Info.plist");
@@ -194,16 +194,6 @@ fn extract_ipa_to_dir(
     Ok((exec_out, bundle, device_families))
 }
 
-pub fn dump_ipa(ipa_path: &Path, output_dir: &Path) -> Result<(PathBuf, IosBundleInfo)> {
-    ensure!(
-        !output_dir.exists(),
-        "Output directory {} already exists",
-        output_dir.display()
-    );
-    let (bin, bundle, _) = extract_ipa_to_dir(ipa_path, output_dir)?;
-    Ok((bin, bundle))
-}
-
 pub fn inspect_ipa(ipa_path: &Path) -> Result<Value> {
     let file = File::open(ipa_path).with_context(|| format!("Open IPA {}", ipa_path.display()))?;
     let mut archive = ZipArchive::new(file)?;
@@ -213,11 +203,7 @@ pub fn inspect_ipa(ipa_path: &Path) -> Result<Value> {
         let Some(Ok(name)) = archive.name_for_index(i) else {
             continue;
         };
-        if let Some(rest) = name.strip_prefix("Payload/")
-            && let Some((app_dir, tail)) = rest.split_once('/')
-            && app_dir.ends_with(".app")
-            && tail == "Info.plist"
-        {
+        if is_app_info_entry(&name) {
             info_entry_name = Some(name.to_string());
             break;
         }

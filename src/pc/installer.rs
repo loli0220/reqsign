@@ -8,7 +8,7 @@ mod windows;
 pub(crate) use mac::scan_qq_app_id_reader;
 
 use super::PcPlatform;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tempfile::TempDir;
+
+use crate::package::{self, Kind};
 
 const MAX_MANIFEST_SIZE: u64 = 64 * 1024;
 const MAX_WRAPPER_SIZE: u64 = 512 * 1024 * 1024;
@@ -30,11 +32,9 @@ pub(crate) struct InstallerReport {
     sub_id: Option<u32>,
 }
 
-pub(crate) fn inspect(path: &Path) -> Result<Option<InstallerReport>> {
-    let Some(mut installer) = Installer::open(path)? else {
-        return Ok(None);
-    };
-    Ok(Some(installer.read_manifest()?))
+pub(crate) fn inspect(path: &Path, platform: PcPlatform) -> Result<InstallerReport> {
+    let mapped = mmap::MappedFile::open(path)?;
+    Installer::open_mapped(path.to_path_buf(), mapped, platform)?.read_manifest()
 }
 
 pub(crate) struct ExtractedInstaller {
@@ -62,12 +62,10 @@ impl ExtractedInstaller {
 
 pub(crate) fn extract(path: &Path, configured_qua: Option<&str>) -> Result<ExtractedInstaller> {
     let started = Instant::now();
-    let (platform, manifest_platform) = Installer::kind(path).with_context(|| {
-        format!(
-            "Unsupported PC installer {} (expected .deb, .exe, or .dmg)",
-            path.display()
-        )
-    })?;
+    let Kind::PcInstaller(platform) = package::detect(path)? else {
+        bail!("Expected a PC installer at {}", path.display());
+    };
+    let manifest_platform = manifest_platform(platform)?;
     let path = path
         .canonicalize()
         .with_context(|| format!("Open PC installer {}", path.display()))?;
@@ -133,8 +131,7 @@ pub(crate) fn extract(path: &Path, configured_qua: Option<&str>) -> Result<Extra
         None => tempfile::Builder::new().prefix("reqsign-pc-").tempdir()?,
     };
 
-    let mut installer =
-        Installer::open_mapped(path.clone(), mapped, platform, manifest_platform)?;
+    let mut installer = Installer::open_mapped(path.clone(), mapped, platform)?;
     {
         let mut manifest = BufWriter::new(File::create(staging.path().join("package.json"))?);
         let mut wrapper = BufWriter::with_capacity(
@@ -270,39 +267,22 @@ enum InstallerArchive {
     Mac(Box<mac::MacPackage>),
 }
 
+pub(super) fn manifest_platform(platform: PcPlatform) -> Result<&'static str> {
+    match platform {
+        PcPlatform::Linux => Ok("linux"),
+        PcPlatform::Windows => Ok("win32"),
+        PcPlatform::Mac => Ok("darwin"),
+        _ => bail!("Expected a desktop QQ platform"),
+    }
+}
+
 impl Installer {
-    fn kind(path: &Path) -> Option<(PcPlatform, &'static str)> {
-        let extension = path.extension().unwrap_or_default().to_ascii_lowercase();
-        match extension.to_str() {
-            Some("deb") => Some((PcPlatform::Linux, "linux")),
-            Some("exe") => Some((PcPlatform::Windows, "win32")),
-            Some("dmg") => Some((PcPlatform::Mac, "darwin")),
-            _ => None,
-        }
-    }
-
-    fn open(path: &Path) -> Result<Option<Self>> {
-        let Some((platform, manifest_platform)) = Self::kind(path) else {
-            return Ok(None);
-        };
-        let path = path
-            .canonicalize()
-            .with_context(|| format!("Open PC installer {}", path.display()))?;
-        ensure!(
-            path.is_file(),
-            "PC installer {} is not a file",
-            path.display()
-        );
-        let mapped = mmap::MappedFile::open(&path)?;
-        Self::open_mapped(path, mapped, platform, manifest_platform).map(Some)
-    }
-
     fn open_mapped(
         path: PathBuf,
         mapped: Arc<mmap::MappedFile>,
         platform: PcPlatform,
-        manifest_platform: &'static str,
     ) -> Result<Self> {
+        let manifest_platform = manifest_platform(platform)?;
         let archive = match platform {
             PcPlatform::Linux => InstallerArchive::Deb(mapped),
             PcPlatform::Windows => InstallerArchive::Windows(Box::new(

@@ -140,12 +140,7 @@ pub(crate) fn resolve_wrapper_qua(
             )
         });
     };
-    let manifest_platform = match platform {
-        PcPlatform::Linux => "linux",
-        PcPlatform::Windows => "win32",
-        PcPlatform::Mac => "darwin",
-        _ => bail!("Expected a desktop QQ wrapper"),
-    };
+    let manifest_platform = installer::manifest_platform(platform)?;
     let manifest_path = wrapper_path.with_file_name("package.json");
     if let Ok(file) = File::open(&manifest_path)
         && let Ok(manifest) = serde_json::from_reader::<_, installer::Manifest>(file)

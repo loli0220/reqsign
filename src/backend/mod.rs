@@ -683,15 +683,6 @@ impl BackendRegistry {
         Ok(())
     }
 
-    /// Register a backend while rejecting duplicate QUAs (used for `[pc_sign]` compatibility).
-    pub fn register_unique_qua(&mut self, backend: Arc<dyn SignBackend>) -> Result<()> {
-        let qua = &backend.meta().protocol.qua;
-        if !qua.is_empty() && self.by_qua.contains_key(qua) {
-            bail!("Duplicate signing backend for QUA {qua:?}");
-        }
-        self.register(backend)
-    }
-
     pub fn is_empty(&self) -> bool {
         self.backends.is_empty()
     }

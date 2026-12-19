@@ -21,7 +21,7 @@ use crate::session::SessionManager;
 mod access;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 pub(crate) mod native_worker;
-mod pc_sign;
+mod sign_v2;
 
 const MAX_HTTP_HEADER_BYTES: usize = 256 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -111,7 +111,7 @@ pub(crate) fn run_server(config: &ServiceConfig, registry: Arc<BackendRegistry>)
         bail!("No QQ signing backends configured");
     }
     let account_policy = config.account_policy();
-    let gateway = pc_sign::V2SignGateway::new(
+    let gateway = sign_v2::V2SignGateway::new(
         Arc::clone(&registry),
         account_policy.clone(),
         Some(config.key.clone()),

@@ -14,7 +14,7 @@ use crate::emu::jni::{DvmObject, JniBridge, JniHandle, JniState, JniValue};
 pub struct SsoPacket {
     pub cmd: String,
     pub body: String,
-    #[serde(rename = "callbackId", alias = "callback_id")]
+    #[serde(rename = "callbackId")]
     pub callback_id: i64,
 }
 

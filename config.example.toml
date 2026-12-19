@@ -9,6 +9,9 @@ black_list = []
 count = 4
 debug = false
 
+# Packages, extracted signing directories, or wrapper.node files. Paths are relative to this file.
+# packages = ["QQ-9.5.0.apk", "com.tencent.mqq_9.3.95.ipa", "QQ_7.0.6_261216_01.dmg"]
+
 [server]
 host = "127.0.0.1"
 port = 8080
@@ -21,49 +24,12 @@ format = "text"
 # Append log output to a file as well as stderr. Relative to this config file.
 # file = "logs/reqsign.log"
 
-# Unified multi-platform, multi-version signing instances.
-# Each entry defines a unique `name` and one local signing source (`apk`, `base_path`, `ipa`, `wrapper`, or `installer`).
-# Paths are relative to this file. All instances run simultaneously in one process.
-#
-# --- Android (APK or extracted directory from `reqsign dump`) ---
+# Use an instance entry in place of a list entry when a package needs overrides.
 # [[instances]]
-# name = "android-9.5.0"
-# apk = "apks/QQ-9.5.0.apk"
+# package = "com.tencent.mqq_9.3.95.ipa"
+# name = "iphone-9.3.95"
+# device = "iphone"
 #
 # [[instances]]
-# name = "android-9.3.90"
-# base_path = "txlib/9.3.90"
-#
-# --- iOS (one entry automatically enables BOTH iPhone and iPad from the same IPA/dir) ---
-# Set `device = "iphone"` or `device = "ipad"` only if you want a single device family.
-# [[instances]]
-# name = "ios-9.3.95"
-# ipa = "com.tencent.mqq_9.3.95.ipa" # or extracted dir from `reqsign dump --ipa ...`
-#
-# --- PC QQNT (Linux / Windows / macOS) ---
-# Installers are unpacked by reqsign and supply the QUA automatically.
-# [[instances]]
-# name = "linux-52892"
-# installer = "packages/QQ_3.2.33_260902_amd64_01.deb"
-#
-# [[instances]]
-# name = "windows-52892"
-# installer = "packages/QQ_9.9.35_260902_x64_01.exe"
-#
-# [[instances]]
-# name = "mac-52892"
-# installer = "packages/QQ_7.0.1_260902_01.dmg"
-#
-# [[instances]]
-# name = "mac-55173"
-# installer = "packages/QQ_7.0.5_261202_01.dmg"
-#
-# [[instances]]
+# package = "txlib/mac-55723"
 # name = "mac-55723"
-# installer = "packages/QQ_7.0.6_261216_01.dmg"
-#
-# An already extracted wrapper can be used as a source. A sibling package.json or major.node can supply the QUA.
-# [[instances]]
-# name = "mac-wrapper-55723"
-# wrapper = "txlib/pc/macos-55723/wrapper.node"
-# qua = "V1_MAC_NQ_7.0.6_55723_GW_B"

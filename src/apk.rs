@@ -7,7 +7,6 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use tempfile::TempDir;
 use zip::{ZipArchive, result::ZipError};
 
 use crate::config::{
@@ -26,33 +25,6 @@ const PROFILE: &str = "qq.toml";
 const TABLES: &str = "dtconfig.toml";
 
 pub(crate) use inspect::inspect;
-
-pub(crate) fn dump(
-    apk: &Path,
-    output: &Path,
-    profile: Option<&Path>,
-    tables: Option<&Path>,
-) -> Result<()> {
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    ensure!(
-        !output.try_exists()?,
-        "Output already exists: {}",
-        output.display()
-    );
-    let staging = TempDir::new_in(parent)?;
-    extract(apk, staging.path(), profile, tables)?;
-    // Reserve the destination so two dumps cannot replace each other's output.
-    fs::create_dir(output)
-        .with_context(|| format!("Create output directory {}", output.display()))?;
-    if let Err(error) = fs::rename(staging.path(), output) {
-        let _ = fs::remove_dir(output);
-        return Err(error).with_context(|| format!("Publish dump to {}", output.display()));
-    }
-    Ok(())
-}
 
 pub(crate) fn extract(
     apk: &Path,

@@ -7,6 +7,7 @@ mod ios;
 mod logging;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 mod native;
+mod package;
 mod pc;
 mod qsec;
 mod server;
@@ -24,16 +25,15 @@ use crate::backend::ios::IosBackend;
 use crate::backend::pc::LocalPcBackend;
 use crate::backend::{BackendRegistry, Platform, SignBackend};
 use crate::config::{
-    EnvData, InstanceConfig, LogConfig, LogFormat, PcSignBackendConfig, QSignConfig, QqConfig,
-    ServiceConfig, ServiceFile,
+    EnvData, InstanceConfig, LogConfig, LogFormat, QSignConfig, QqConfig, ServiceConfig,
+    ServiceFile,
 };
 use crate::crypto::hex;
 use crate::ios::{IosAssets, IosSessionManager};
+use crate::package::Source;
 use crate::pc::macho_arm64::{IosDeviceFamily, IosSigner};
 use crate::qsec::{QSecVm, SharedVmAssets, api};
 use crate::session::SessionManager;
-
-const DEFAULT_BASE_PATH: &str = "txlib/9.3.90";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum Backend {
@@ -55,31 +55,15 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Action>,
 
-    /// Directory containing extracted Android QQ assets (repeatable; default: txlib/9.3.90)
-    #[arg(long = "basePath", alias = "base-path", value_name = "DIR")]
-    base_paths: Vec<PathBuf>,
+    /// QQ APK, IPA, PC installer, wrapper.node, or extracted signing directory (repeatable)
+    #[arg(long = "package", value_name = "PATH")]
+    packages: Vec<PathBuf>,
 
-    /// Android QQ APK file (repeatable)
-    #[arg(long = "apk", value_name = "APK")]
-    apks: Vec<PathBuf>,
-
-    /// Local iOS QQ .ipa archive, extracted directory, or arm64 QQ Mach-O executable (repeatable)
-    #[arg(long = "ipa", value_name = "IPA_OR_BIN")]
-    ipas: Vec<PathBuf>,
-
-    /// iOS device profile(s) to serve when using --ipa (iphone, ipad, or both)
+    /// iOS device profiles to serve from a package (iphone, ipad, or both)
     #[arg(long = "ios-device", value_enum, default_value = "both")]
     ios_device: IosDeviceArg,
 
-    /// Local PC QQNT wrapper.node path (Linux ELF, Windows PE, or macOS Mach-O; repeatable)
-    #[arg(long = "pc-wrapper", value_name = "WRAPPER_NODE")]
-    pc_wrappers: Vec<PathBuf>,
-
-    /// Local PC QQ installer (.deb, .exe, or .dmg, repeatable)
-    #[arg(long = "pc-installer", value_name = "INSTALLER")]
-    pc_installers: Vec<PathBuf>,
-
-    /// Optional QUA for a single PC source. Must match the package when using --pc-installer
+    /// Optional QUA for a single PC source. Must match any available QQ package metadata
     #[arg(long = "pc-qua", value_name = "QUA")]
     pc_qua: Option<String>,
 
@@ -91,7 +75,7 @@ struct Cli {
     #[arg(long)]
     qq_config: Option<PathBuf>,
 
-    /// Override the FEBound tables used with a single --apk
+    /// Override the FEBound tables used with a single APK package
     #[arg(long)]
     dtconfig: Option<PathBuf>,
 
@@ -143,13 +127,10 @@ enum Action {
     /// Inspect an APK, IPA, HAP, HSP, HarmonyOS App Pack, or PC installer
     Inspect { package: PathBuf },
 
-    /// Extract QQ signing assets from an APK or IPA
+    /// Extract QQ signing assets from an APK, IPA, or PC installer
     Dump {
-        #[arg(long, conflicts_with = "ipa", required_unless_present = "ipa")]
-        apk: Option<PathBuf>,
-        /// Extract iOS QQ Mach-O executable and Info.plist from an IPA
-        #[arg(long, conflicts_with = "apk", required_unless_present = "apk")]
-        ipa: Option<PathBuf>,
+        #[arg(long, value_name = "PATH")]
+        package: PathBuf,
         /// Destination directory, which must not already exist
         #[arg(short, long)]
         output: PathBuf,
@@ -197,49 +178,26 @@ fn apply_log_overrides(
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    match cli.command {
-        Some(Action::Inspect { package }) => {
-            let mut log_cfg = LogConfig::default();
-            apply_log_overrides(&mut log_cfg, cli.log_level, cli.log_format, cli.log_file);
-            logging::init(&log_cfg, cli.debug)?;
-            if ios::is_ipa_path(&package) {
-                let report = ios::inspect_ipa(&package)?;
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else if let Some(report) = pc::installer::inspect(&package)? {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else {
-                let report = apk::inspect(&package)?;
+    if let Some(action) = cli.command {
+        let mut log_cfg = LogConfig::default();
+        apply_log_overrides(&mut log_cfg, cli.log_level, cli.log_format, cli.log_file);
+        logging::init(&log_cfg, cli.debug)?;
+        match action {
+            Action::Inspect { package } => {
+                let report = crate::package::inspect(&package)?;
                 println!("{}", serde_json::to_string_pretty(&report)?);
             }
-            return Ok(());
-        }
-        Some(Action::Dump {
-            apk: source_apk,
-            ipa: source_ipa,
-            output,
-            qq_config,
-            dtconfig,
-        }) => {
-            let mut log_cfg = LogConfig::default();
-            apply_log_overrides(&mut log_cfg, cli.log_level, cli.log_format, cli.log_file);
-            logging::init(&log_cfg, cli.debug)?;
-            if let Some(ipa) = source_ipa {
-                let (bin, bundle) = ios::dump_ipa(&ipa, &output)?;
-                println!(
-                    "Extracted iOS QQ {} ({}, qua={}) to {}",
-                    bundle.short_version,
-                    bundle.bundle_version,
-                    bundle.qua,
-                    bin.display()
-                );
-            } else {
-                let source = source_apk.unwrap();
-                apk::dump(&source, &output, qq_config.as_deref(), dtconfig.as_deref())?;
+            Action::Dump {
+                package,
+                output,
+                qq_config,
+                dtconfig,
+            } => {
+                crate::package::dump(&package, &output, qq_config.as_deref(), dtconfig.as_deref())?;
                 println!("Extracted QQ assets to {}", output.display());
             }
-            return Ok(());
         }
-        None => {}
+        return Ok(());
     }
 
     #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
@@ -247,21 +205,21 @@ fn run() -> Result<()> {
         bail!("The native backend requires ARM64 Linux");
     }
 
-    let first_base_path = cli
-        .base_paths
-        .first()
-        .cloned()
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_BASE_PATH));
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     if let Some(uin) = cli.native_worker {
-        return server::native_worker::run_worker(first_base_path, cli.apk_source, uin);
+        let [base_path] = cli.packages.as_slice() else {
+            bail!("The native worker requires one extracted Android directory via --package");
+        };
+        return server::native_worker::run_worker(base_path.clone(), cli.apk_source, uin);
     }
 
+    let cli_instances = collect_cli_instances(&cli)?;
     let ServiceFile {
         mut service,
         mut instances,
-        mut pc_sign,
+        ..
     } = ServiceFile::load(cli.config.as_deref())?;
+    service.resolve_key(cli.key, std::env::var_os("REQSIGN_KEY"))?;
     service.debug |= cli.debug;
     apply_log_overrides(
         &mut service.log,
@@ -275,142 +233,23 @@ fn run() -> Result<()> {
     if let Some(port) = cli.port {
         service.server.port = port;
     }
-    service.resolve_key(cli.key, std::env::var_os("REQSIGN_KEY"))?;
     service.validate()?;
     logging::init(&service.log, service.debug)?;
     service.debug = logging::runtime_debug_enabled();
 
-    let pc_source_count = cli.pc_wrappers.len() + cli.pc_installers.len();
-    if cli.pc_qua.is_some() && pc_source_count != 1 {
-        bail!("--pc-qua requires one PC source specified with --pc-wrapper or --pc-installer");
-    }
-    if cli.dtconfig.is_some() && cli.apks.len() != 1 {
-        bail!("--dtconfig requires exactly one --apk");
-    }
-    if cli.qq_config.is_some() && cli.apks.len() + cli.base_paths.len() > 1 {
-        bail!("--qq-config can only be used with a single --apk or --basePath");
-    }
-
-    let cli_pc_instances: Vec<_> = cli
-        .pc_wrappers
-        .into_iter()
-        .map(|path| InstanceConfig {
-            wrapper: Some(path),
-            qua: cli.pc_qua.clone(),
-            ..InstanceConfig::default()
-        })
-        .chain(cli.pc_installers.into_iter().map(|path| InstanceConfig {
-            installer: Some(path),
-            qua: cli.pc_qua.clone(),
-            ..InstanceConfig::default()
-        }))
-        .collect();
-
-    // Smoke-test shortcuts for PC and iOS packages
-    if cli.smoke_test {
-        if !cli_pc_instances.is_empty() {
-            return run_pc_smoke_test(&cli_pc_instances, service.debug);
-        }
-        if !cli.ipas.is_empty() {
-            let families: &[IosDeviceFamily] = match cli.ios_device {
-                IosDeviceArg::Iphone => &[IosDeviceFamily::IPhone],
-                IosDeviceArg::Ipad => &[IosDeviceFamily::IPad],
-                IosDeviceArg::Both => &[IosDeviceFamily::IPhone, IosDeviceFamily::IPad],
-            };
-            for ipa in &cli.ipas {
-                run_ios_smoke_test(ipa, families, service.debug)?;
-            }
-            return Ok(());
-        }
-    }
-
-    let has_cli_assets = !cli.apks.is_empty()
-        || !cli.base_paths.is_empty()
-        || !cli.ipas.is_empty()
-        || !cli_pc_instances.is_empty();
-
-    // When CLI asset flags are given without an explicit `--config`, serve only the requested CLI
-    // assets (still respecting service settings like `key` / `server` from `./config.toml`).
-    if has_cli_assets && cli.config.is_none() {
+    if !cli_instances.is_empty() && (cli.config.is_none() || cli.smoke_test) {
         instances.clear();
-        if let Some(pc) = &mut pc_sign {
-            pc.backends.clear();
-        }
     }
-
-    // Append CLI Android APKs
-    for apk in &cli.apks {
-        let stem = apk
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("android");
-        instances.push(InstanceConfig {
-            name: sanitize_instance_name(stem, "android"),
-            apk: Some(apk.clone()),
-            qq_config: cli.qq_config.clone(),
-            dtconfig: cli.dtconfig.clone(),
-            ..InstanceConfig::default()
-        });
+    if instances.is_empty() && cli_instances.is_empty() {
+        bail!("Select QQ assets with --package or configure packages in config.toml");
     }
-    // Append CLI Android base_paths
-    for bp in &cli.base_paths {
-        let stem = bp.file_name().and_then(|s| s.to_str()).unwrap_or("android");
-        instances.push(InstanceConfig {
-            name: sanitize_instance_name(stem, "android"),
-            base_path: Some(bp.clone()),
-            qq_config: cli.qq_config.clone(),
-            ..InstanceConfig::default()
-        });
-    }
-    // Append CLI iOS IPAs
-    let ios_families: &[IosDeviceFamily] = match cli.ios_device {
-        IosDeviceArg::Iphone => &[IosDeviceFamily::IPhone],
-        IosDeviceArg::Ipad => &[IosDeviceFamily::IPad],
-        IosDeviceArg::Both => &[IosDeviceFamily::IPhone, IosDeviceFamily::IPad],
-    };
-    for ipa in &cli.ipas {
-        for &family in ios_families {
-            instances.push(InstanceConfig {
-                name: family.as_str().to_ascii_lowercase(),
-                ipa: Some(ipa.clone()),
-                device: Some(family.as_str().to_ascii_lowercase()),
-                ..InstanceConfig::default()
-            });
-        }
-    }
-    // CLI PC instance names are derived from the platform and build.
-    instances.extend(cli_pc_instances);
-
-    let has_legacy_pc = pc_sign.as_ref().is_some_and(|pc| !pc.backends.is_empty());
-    let use_default_android = instances.is_empty()
-        && !has_legacy_pc
-        && (!has_cli_assets
-            || cli.smoke_test
-            || cli.qq_config.is_some()
-            || cli.backend != Backend::Auto);
-    if use_default_android {
-        instances.push(InstanceConfig {
-            name: "default".into(),
-            base_path: Some(first_base_path),
-            qq_config: cli.qq_config.clone(),
-            ..InstanceConfig::default()
-        });
-    } else if cli.qq_config.is_some() && cli.apks.is_empty() && cli.base_paths.is_empty() {
-        bail!("Use qq_config in the instance definition, or specify --apk or --basePath");
-    }
-
-    let total_android_count = instances
-        .iter()
-        .filter(|i| i.apk.is_some() || i.base_path.is_some())
-        .count();
-    if cli.smoke_test && total_android_count != 1 {
-        bail!(
-            "Select assets with --apk, --basePath, --ipa, --pc-wrapper, or --pc-installer for --smoke-test"
-        );
-    }
-    if service.share_token {
-        log::info!(target: "startup", "Legacy share_token configuration uses per-account signing sessions");
-    }
+    let configured_instances = instances.len() + cli_instances.len();
+    let configured = instances.into_iter().map(|instance| -> Result<_> {
+        let source = instance
+            .detect_source()
+            .with_context(|| format!("Resolve signing source for instance {:?}", instance.name))?;
+        Ok((instance, source))
+    });
 
     // Build unified BackendRegistry across ALL platforms & versions!
     let mut registry = BackendRegistry::new();
@@ -420,27 +259,20 @@ fn run() -> Result<()> {
     let startup = Instant::now();
     log::info!(
         target: "startup",
-        "Starting reqsign v{} configured_instances={} legacy_backends={} white_list={} black_list={}",
+        "Starting reqsign v{} configured_instances={} white_list={} black_list={}",
         env!("CARGO_PKG_VERSION"),
-        instances.len(),
-        pc_sign.as_ref().map_or(0, |pc| pc.backends.len()),
+        configured_instances,
         service.white_list.len(),
         service.black_list.len(),
     );
 
-    for instance in instances {
+    for instance in configured.chain(cli_instances.into_iter().map(Ok)) {
+        let (instance, source) = instance?;
         let started = Instant::now();
-        if let Some(source) = instance
-            .apk
-            .as_ref()
-            .or(instance.base_path.as_ref())
-            .or(instance.ipa.as_ref())
-            .or(instance.wrapper.as_ref())
-            .or(instance.installer.as_ref())
-        {
-            log::info!(target: "startup", "Loading instance={:?} source={:?}", instance.name, source);
-        }
-        if let Some(ipa_path) = &instance.ipa {
+        let path = &instance.package;
+        log::info!(target: "startup", "Loading instance={:?} source={path:?}", instance.name);
+        if matches!(source, Source::Ios) {
+            let ipa_path = path;
             let families: &[IosDeviceFamily] = match instance.device.as_deref() {
                 Some(dev) if dev.eq_ignore_ascii_case("both") => {
                     &[IosDeviceFamily::IPhone, IosDeviceFamily::IPad]
@@ -465,6 +297,10 @@ fn run() -> Result<()> {
                     "Instance {:?}: `qua` override requires a single `device` (`iphone` or `ipad`)",
                     instance.name
                 );
+            }
+            if cli.smoke_test {
+                run_ios_smoke_test(ipa_path, families, instance.qua.as_deref(), service.debug)?;
+                continue;
             }
             let mut registered_names = Vec::with_capacity(families.len());
             for &family in families {
@@ -493,25 +329,29 @@ fn run() -> Result<()> {
             continue;
         }
 
-        let extracted = instance
-            .installer
-            .as_deref()
-            .map(|path| pc::installer::extract(path, instance.qua.as_deref()))
+        let extracted = matches!(source, Source::PcInstaller)
+            .then(|| pc::installer::extract(path, instance.qua.as_deref()))
             .transpose()
             .with_context(|| format!("Load PC installer for instance {:?}", instance.name))?;
-        let extracted_wrapper = extracted.as_ref().map(|assets| assets.wrapper_path());
-        if let Some(wrapper_path) = extracted_wrapper.as_deref().or(instance.wrapper.as_deref()) {
-            let source = instance.installer.as_deref().unwrap_or(wrapper_path);
+        let wrapper = match &source {
+            Source::PcWrapper(wrapper) => Some(wrapper.clone()),
+            _ => extracted.as_ref().map(|assets| assets.wrapper_path()),
+        };
+        if let Some(wrapper_path) = wrapper.as_deref() {
             let qua_override = extracted
                 .as_ref()
                 .map(|assets| assets.qua.clone())
                 .or_else(|| instance.qua.clone());
+            if cli.smoke_test {
+                run_pc_smoke_test(path, wrapper_path, qua_override.as_deref(), service.debug)?;
+                continue;
+            }
             let sub_id_override = extracted.as_ref().and_then(|assets| assets.sub_id);
             let explicit_name = (!instance.name.is_empty()).then_some(instance.name.clone());
             let backend = LocalPcBackend::load(
                 explicit_name,
                 wrapper_path,
-                source,
+                path,
                 qua_override.clone(),
                 sub_id_override,
                 &service,
@@ -522,7 +362,7 @@ fn run() -> Result<()> {
                 backend_arc = LocalPcBackend::load(
                     Some(unique),
                     wrapper_path,
-                    source,
+                    path,
                     qua_override,
                     sub_id_override,
                     &service,
@@ -535,16 +375,16 @@ fn run() -> Result<()> {
         }
 
         // Android APK / extracted directory
-        let source_label = instance
-            .apk
-            .as_ref()
-            .or(instance.base_path.as_ref())
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        let (cfg, assets, extracted) = load_instance(&instance, service.clone())
-            .with_context(|| format!("Load Android QQ instance {:?}", instance.name))?;
+        let source_label = path.display().to_string();
+        let (cfg, assets, extracted) =
+            load_android_instance(&instance, &source, service.clone())
+                .with_context(|| format!("Load Android QQ instance {:?}", instance.name))?;
         extracted_dirs.extend(extracted);
-        let name = registry.unique_name(&instance.name);
+        let name = if instance.name.is_empty() {
+            registry.unique_name(&format!("android-{}", cfg.qq.protocol.version))
+        } else {
+            registry.unique_name(&instance.name)
+        };
 
         #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
         if select_native(cli.backend, &assets)
@@ -553,7 +393,8 @@ fn run() -> Result<()> {
             if cli.smoke_test {
                 let start = Instant::now();
                 let vm = QSecVm::new_native(&assets, sample_env(&cfg))?;
-                return run_smoke_test(&cfg, vm, start);
+                run_smoke_test(&cfg, vm, start)?;
+                continue;
             }
             let backend =
                 AndroidBackend::native(name, SessionManager::new(cfg, assets), source_label)?;
@@ -565,7 +406,8 @@ fn run() -> Result<()> {
         if cli.smoke_test {
             let start = Instant::now();
             let vm = QSecVm::new(&assets, sample_env(&cfg))?;
-            return run_smoke_test(&cfg, vm, start);
+            run_smoke_test(&cfg, vm, start)?;
+            continue;
         }
         let backend =
             AndroidBackend::dynarmic(name, SessionManager::new(cfg, assets), source_label);
@@ -573,11 +415,8 @@ fn run() -> Result<()> {
         registry.register(backend)?;
     }
 
-    // Legacy `[pc_sign]` / `[mac_sign]` backends registered into the same unified BackendRegistry!
-    if let Some(pc_cfg) = pc_sign {
-        for b in pc_cfg.backends {
-            register_legacy_pc_backend(&mut registry, &service, &mut ios_assets_cache, b)?;
-        }
+    if cli.smoke_test {
+        return Ok(());
     }
 
     let _keep_extracted = extracted_dirs;
@@ -601,6 +440,55 @@ fn sanitize_instance_name(raw: &str, fallback: &str) -> String {
     } else {
         clean
     }
+}
+
+fn collect_cli_instances(cli: &Cli) -> Result<Vec<(InstanceConfig, Source)>> {
+    let mut instances = Vec::new();
+    let mut apk_count = 0;
+    let mut android_count = 0;
+    let mut pc_count = 0;
+    for path in &cli.packages {
+        let source = Source::detect(path)?;
+        let mut instance = InstanceConfig::new(path.clone());
+        match source {
+            Source::Apk | Source::AndroidDir => {
+                android_count += 1;
+                let label = if matches!(source, Source::Apk) {
+                    apk_count += 1;
+                    instance.dtconfig = cli.dtconfig.clone();
+                    path.file_stem()
+                } else {
+                    path.file_name()
+                };
+                let label = label.and_then(|label| label.to_str()).unwrap_or("android");
+                instance.name = sanitize_instance_name(label, "android");
+                instance.qq_config = cli.qq_config.clone();
+            }
+            Source::Ios => {
+                let device = match cli.ios_device {
+                    IosDeviceArg::Iphone => "iphone",
+                    IosDeviceArg::Ipad => "ipad",
+                    IosDeviceArg::Both => "both",
+                };
+                instance.device = Some(device.to_owned());
+            }
+            Source::PcInstaller | Source::PcWrapper(_) => {
+                pc_count += 1;
+                instance.qua = cli.pc_qua.clone();
+            }
+        }
+        instances.push((instance, source));
+    }
+    if cli.pc_qua.is_some() && pc_count != 1 {
+        bail!("--pc-qua requires exactly one PC signing source");
+    }
+    if cli.dtconfig.is_some() && apk_count != 1 {
+        bail!("--dtconfig requires exactly one APK package");
+    }
+    if cli.qq_config.is_some() && android_count != 1 {
+        bail!("--qq-config requires exactly one Android signing source selected with --package");
+    }
+    Ok(instances)
 }
 
 fn load_cached_ios_assets(
@@ -634,73 +522,13 @@ fn log_registered_backend(backend: &dyn SignBackend, started: Instant) {
     );
 }
 
-fn register_legacy_pc_backend(
-    registry: &mut BackendRegistry,
-    service: &ServiceConfig,
-    ios_cache: &mut HashMap<PathBuf, IosAssets>,
-    backend: PcSignBackendConfig,
-) -> Result<()> {
-    let started = Instant::now();
-    if backend.wrapper.is_some() == backend.ipa.is_some() {
-        bail!("Each pc_sign.backends entry requires exactly one of `wrapper` or `ipa`");
-    }
-    if let Some(wrapper_path) = backend.wrapper {
-        let loaded = LocalPcBackend::load(
-            None,
-            &wrapper_path,
-            &wrapper_path,
-            backend.qua,
-            None,
-            service,
-        )?;
-        let unique = registry.unique_name(&loaded.meta().name);
-        let b: Arc<dyn SignBackend> = if unique == loaded.meta().name {
-            loaded
-        } else {
-            LocalPcBackend::load(
-                Some(unique),
-                &wrapper_path,
-                &wrapper_path,
-                Some(loaded.meta().protocol.qua.clone()),
-                None,
-                service,
-            )?
-        };
-        log_registered_backend(b.as_ref(), started);
-        registry.register_unique_qua(b)?;
-    } else if let Some(ipa_path) = backend.ipa {
-        let family = if let Some(dev) = backend.device.as_deref() {
-            IosDeviceFamily::parse(dev).with_context(|| {
-                format!("Invalid iOS device {dev:?} (expected `iphone` or `ipad`)")
-            })?
-        } else if let Some(q) = backend.qua.as_deref() {
-            match Platform::parse_qua(q) {
-                Some((Platform::IPad, _)) => IosDeviceFamily::IPad,
-                _ => IosDeviceFamily::IPhone,
-            }
-        } else {
-            IosDeviceFamily::IPhone
-        };
-        let assets = load_cached_ios_assets(ios_cache, &ipa_path)?;
-        let qua = backend.qua.unwrap_or_else(|| assets.default_qua(family));
-        let mgr = IosSessionManager::new(service.clone(), assets, family, Some(qua))?;
-        let name = registry.unique_name(&format!(
-            "{}-{}",
-            family.as_str().to_ascii_lowercase(),
-            mgr.protocol.version
-        ));
-        let b = IosBackend::new(name, mgr, ipa_path.display().to_string());
-        log_registered_backend(b.as_ref(), started);
-        registry.register_unique_qua(b)?;
-    }
-    Ok(())
-}
-
-fn load_instance(
+fn load_android_instance(
     instance: &InstanceConfig,
+    source: &Source,
     service: ServiceConfig,
 ) -> Result<(QSignConfig, SharedVmAssets, Option<tempfile::TempDir>)> {
-    let (base_path, source_apk, qq, extracted) = if let Some(path) = &instance.apk {
+    let path = &instance.package;
+    let (base_path, source_apk, qq, extracted) = if matches!(source, Source::Apk) {
         let source = path
             .canonicalize()
             .with_context(|| format!("Resolve APK {}", path.display()))?;
@@ -713,13 +541,9 @@ fn load_instance(
         )?;
         (dir.path().to_path_buf(), Some(source), qq, Some(dir))
     } else {
-        let directory = instance
-            .base_path
-            .as_ref()
-            .context("Missing QQ asset source")?;
-        let profile = directory.join("qq.toml");
+        let profile = path.join("qq.toml");
         let qq = QqConfig::load(instance.qq_config.as_deref().unwrap_or(&profile))?;
-        (directory.clone(), None, qq, None)
+        (path.clone(), None, qq, None)
     };
     let cfg = QSignConfig { service, qq };
     let assets = SharedVmAssets::load(base_path, source_apk, &cfg)?;
@@ -752,80 +576,67 @@ fn sample_env(cfg: &QSignConfig) -> EnvData {
     )
 }
 
-fn run_pc_smoke_test(instances: &[InstanceConfig], debug: bool) -> Result<()> {
+fn run_pc_smoke_test(
+    source: &Path,
+    wrapper: &Path,
+    qua_override: Option<&str>,
+    debug: bool,
+) -> Result<()> {
     let payload = [0x02u8, 0x03, 0x48, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
-    for instance in instances {
-        let t0 = Instant::now();
-        let source = instance
-            .installer
-            .as_deref()
-            .or(instance.wrapper.as_deref())
-            .context("Missing PC asset source")?;
-        let extracted = instance
-            .installer
-            .as_deref()
-            .map(|installer| pc::installer::extract(installer, instance.qua.as_deref()))
-            .transpose()?;
-        let extracted_wrapper = extracted.as_ref().map(|assets| assets.wrapper_path());
-        let wrapper = extracted_wrapper.as_deref().unwrap_or(source);
-        let platform = pc::PcPlatform::detect_binary(wrapper)?;
-        let qua_override = extracted
-            .as_ref()
-            .map(|assets| assets.qua.as_str())
-            .or(instance.qua.as_deref());
-        let qua = match qua_override {
-            Some(q) => pc::resolve_wrapper_qua(wrapper, platform, Some(q))?,
-            None => pc::detect_qua_near_wrapper(wrapper, platform)
-                .unwrap_or_else(|| format!("{}0.0.0_0_GW_B", platform.qua_prefix())),
-        };
-        let mut signer = pc::LocalPcSigner::load(wrapper, debug)
-            .with_context(|| format!("Load PC assets from {}", source.display()))?;
-        println!(
-            "[pc-smoke] loaded {} ({}, qua={}) in {:?}",
-            source.display(),
-            platform.as_str(),
-            qua,
-            t0.elapsed()
-        );
+    let t0 = Instant::now();
+    let platform = pc::PcPlatform::detect_binary(wrapper)?;
+    let qua = match qua_override {
+        Some(q) => pc::resolve_wrapper_qua(wrapper, platform, Some(q))?,
+        None => pc::detect_qua_near_wrapper(wrapper, platform)
+            .unwrap_or_else(|| format!("{}0.0.0_0_GW_B", platform.qua_prefix())),
+    };
+    let mut signer = pc::LocalPcSigner::load(wrapper, debug)
+        .with_context(|| format!("Load PC assets from {}", source.display()))?;
+    println!(
+        "[pc-smoke] loaded {} ({}, qua={}) in {:?}",
+        source.display(),
+        platform.as_str(),
+        qua,
+        t0.elapsed()
+    );
 
-        let t1 = Instant::now();
-        let cold = signer.sign(&pc::PcSignRequest {
-            cmd: "wtlogin.login",
-            body: &payload,
-            seq: 2333,
-            qua: &qua,
-            uin: "114514",
-            guid: "0123456789abcdef0123456789abcdef",
-            q36: "0123456789abcdef0123456789abcdef0123",
-        })?;
-        println!(
-            "[pc-smoke] cold sign: {:?} | sign={}B extra={}B token={}B | sign={}...",
-            t1.elapsed(),
-            cold.sec_sign.len(),
-            cold.sec_extra.len(),
-            cold.sec_token.len(),
-            &hex::encode_lower(&cold.sec_sign)[..24.min(cold.sec_sign.len() * 2)]
-        );
+    let t1 = Instant::now();
+    let cold = signer.sign(&pc::PcSignRequest {
+        cmd: "wtlogin.login",
+        body: &payload,
+        seq: 2333,
+        qua: &qua,
+        uin: "114514",
+        guid: "0123456789abcdef0123456789abcdef",
+        q36: "0123456789abcdef0123456789abcdef0123",
+    })?;
+    println!(
+        "[pc-smoke] cold sign: {:?} | sign={}B extra={}B token={}B | sign={}...",
+        t1.elapsed(),
+        cold.sec_sign.len(),
+        cold.sec_extra.len(),
+        cold.sec_token.len(),
+        &hex::encode_lower(&cold.sec_sign)[..24.min(cold.sec_sign.len() * 2)]
+    );
 
-        let t2 = Instant::now();
-        let warm = signer.sign(&pc::PcSignRequest {
-            cmd: "MessageSvc.PbSendMsg",
-            body: &payload,
-            seq: 2334,
-            qua: &qua,
-            uin: "114514",
-            guid: "0123456789abcdef0123456789abcdef",
-            q36: "0123456789abcdef0123456789abcdef0123",
-        })?;
-        println!(
-            "[pc-smoke] warm sign: {:?} | sign={}B extra={}B token={}B | sign={}...",
-            t2.elapsed(),
-            warm.sec_sign.len(),
-            warm.sec_extra.len(),
-            warm.sec_token.len(),
-            &hex::encode_lower(&warm.sec_sign)[..24.min(warm.sec_sign.len() * 2)]
-        );
-    }
+    let t2 = Instant::now();
+    let warm = signer.sign(&pc::PcSignRequest {
+        cmd: "MessageSvc.PbSendMsg",
+        body: &payload,
+        seq: 2334,
+        qua: &qua,
+        uin: "114514",
+        guid: "0123456789abcdef0123456789abcdef",
+        q36: "0123456789abcdef0123456789abcdef0123",
+    })?;
+    println!(
+        "[pc-smoke] warm sign: {:?} | sign={}B extra={}B token={}B | sign={}...",
+        t2.elapsed(),
+        warm.sec_sign.len(),
+        warm.sec_extra.len(),
+        warm.sec_token.len(),
+        &hex::encode_lower(&warm.sec_sign)[..24.min(warm.sec_sign.len() * 2)]
+    );
     println!("[pc-smoke] Process RSS: {} KB", server::read_self_rss_kb());
     Ok(())
 }
@@ -891,7 +702,12 @@ fn run_smoke_test(cfg: &QSignConfig, mut vm: QSecVm, start: Instant) -> Result<(
     Ok(())
 }
 
-fn run_ios_smoke_test(ipa_path: &Path, families: &[IosDeviceFamily], debug: bool) -> Result<()> {
+fn run_ios_smoke_test(
+    ipa_path: &Path,
+    families: &[IosDeviceFamily],
+    qua: Option<&str>,
+    debug: bool,
+) -> Result<()> {
     let t_extract = Instant::now();
     let assets = IosAssets::load(ipa_path)
         .with_context(|| format!("Load iOS IPA/binary {}", ipa_path.display()))?;
@@ -907,7 +723,9 @@ fn run_ios_smoke_test(ipa_path: &Path, families: &[IosDeviceFamily], debug: bool
 
     for &family in families {
         let mut bundle = assets.bundle.clone();
-        bundle.qua = assets.default_qua(family);
+        bundle.qua = qua
+            .map(str::to_owned)
+            .unwrap_or_else(|| assets.default_qua(family));
         let t0 = Instant::now();
         let mut signer = IosSigner::load(&assets.binary_path, family, bundle.clone(), debug)?;
         let load_dt = t0.elapsed();
@@ -1007,7 +825,7 @@ mod tests {
     #[test]
     #[ignore = "requires the local QQ 9.3.90 fixture"]
     fn test_vm_sign_and_energy() {
-        let source = PathBuf::from(DEFAULT_BASE_PATH)
+        let source = PathBuf::from("txlib/9.3.90")
             .join("QQ.apk")
             .canonicalize()
             .unwrap();

@@ -43,7 +43,7 @@ pub struct ProtocolConfig {
     pub qua: String,
     pub version: String,
     pub code: String,
-    #[serde(default = "default_package_name", alias = "packageName")]
+    #[serde(default = "default_package_name")]
     pub package_name: String,
     /// FEKit report version passed to ChannelManager.initReport (e.g. "6.100.248")
     #[serde(default = "default_fe_version")]
@@ -267,18 +267,15 @@ pub struct ServiceConfig {
     pub log: LogConfig,
     #[serde(default)]
     pub key: String,
-    #[serde(default = "default_true", alias = "autoRegister")]
+    #[serde(default = "default_true")]
     pub auto_register: bool,
-    #[serde(default, alias = "blackList")]
+    #[serde(default)]
     pub black_list: Vec<i64>,
-    #[serde(default, alias = "whiteList")]
+    #[serde(default)]
     pub white_list: Vec<i64>,
     /// Maximum concurrent account sessions per desktop or iOS instance.
     #[serde(default = "default_count")]
     pub count: usize,
-    /// Accepted for compatibility with older config files.
-    #[serde(default, alias = "shareToken")]
-    pub share_token: bool,
     #[serde(default)]
     pub debug: bool,
 }
@@ -293,7 +290,6 @@ impl Default for ServiceConfig {
             black_list: Vec::new(),
             white_list: Vec::new(),
             count: default_count(),
-            share_token: false,
             debug: false,
         }
     }
@@ -391,7 +387,7 @@ pub struct QqConfig {
     pub protocol: ProtocolConfig,
     #[serde(default)]
     pub device: DeviceConfig,
-    #[serde(default, alias = "unidbg")]
+    #[serde(default)]
     pub emulator: EmulatorConfig,
 }
 
@@ -444,50 +440,56 @@ pub(crate) struct ServiceFile {
     #[serde(flatten)]
     pub service: ServiceConfig,
     #[serde(default)]
-    pub instances: Vec<InstanceConfig>,
-    #[serde(alias = "mac_sign")]
-    pub pc_sign: Option<PcSignConfig>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PcSignConfig {
+    packages: Vec<PathBuf>,
     #[serde(default)]
-    pub backends: Vec<PcSignBackendConfig>,
+    pub instances: Vec<InstanceConfig>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PcSignBackendConfig {
-    /// Full QUA (e.g. "V1_MAC_NQ_7.0.1_52892_GW_B" or "V1_IPH_SQ_9.3.95_1_APP_A").
-    /// Optional when `wrapper` has sibling metadata or when `ipa` is used.
-    pub qua: Option<String>,
-    /// Local QQNT `wrapper.node` path (Linux ELF x86_64, Windows PE x86_64, or macOS Mach-O ARM64).
-    pub wrapper: Option<PathBuf>,
-    /// Local iOS QQ `.ipa` archive, extracted directory, or `QQ` arm64 Mach-O binary.
-    pub ipa: Option<PathBuf>,
-    /// Optional iOS device family (`"iphone"` or `"ipad"`) when using `ipa`.
-    pub device: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InstanceConfig {
+    #[serde(default)]
     pub name: String,
-    pub apk: Option<PathBuf>,
-    pub base_path: Option<PathBuf>,
-    /// Local iOS QQ `.ipa` archive, extracted directory, or `QQ` arm64 Mach-O binary.
-    pub ipa: Option<PathBuf>,
-    /// Local PC QQNT `wrapper.node` path (Linux ELF x86_64, Windows PE x86_64, or macOS Mach-O ARM64).
-    pub wrapper: Option<PathBuf>,
-    /// Local desktop QQ installer (`.deb`, `.exe`, or `.dmg`).
-    pub installer: Option<PathBuf>,
-    /// iOS device family when using `ipa` (`"both"` default, `"iphone"`, or `"ipad"`).
+    pub package: PathBuf,
+    /// iOS device family (`"both"` by default, `"iphone"`, or `"ipad"`).
     pub device: Option<String>,
-    /// Optional full QUA for `ipa`, `wrapper`, or `installer`. With `installer` it must match the package.
+    /// Optional desktop or iOS QUA. With an installer it must match the package.
     pub qua: Option<String>,
     pub qq_config: Option<PathBuf>,
     pub dtconfig: Option<PathBuf>,
+}
+
+impl InstanceConfig {
+    pub(crate) fn new(package: PathBuf) -> Self {
+        Self {
+            name: String::new(),
+            package,
+            device: None,
+            qua: None,
+            qq_config: None,
+            dtconfig: None,
+        }
+    }
+
+    pub(crate) fn detect_source(&self) -> Result<crate::package::Source> {
+        use crate::package::Source;
+
+        let source = Source::detect(&self.package)?;
+        let name = &self.name;
+        if self.dtconfig.is_some() && !matches!(source, Source::Apk) {
+            bail!("Instance {name:?}: `dtconfig` requires an APK");
+        }
+        if self.qq_config.is_some() && !matches!(source, Source::Apk | Source::AndroidDir) {
+            bail!("Instance {name:?}: `qq_config` only applies to Android assets");
+        }
+        if self.device.is_some() && !matches!(source, Source::Ios) {
+            bail!("Instance {name:?}: `device` only applies to iOS assets");
+        }
+        if self.qua.is_some() && matches!(source, Source::Apk | Source::AndroidDir) {
+            bail!("Instance {name:?}: `qua` only applies to desktop and iOS assets");
+        }
+        Ok(source)
+    }
 }
 
 impl ServiceFile {
@@ -510,72 +512,30 @@ impl ServiceFile {
             }
             *file = base.join(&*file);
         }
+        self.instances
+            .extend(self.packages.drain(..).map(InstanceConfig::new));
         let mut names = HashSet::new();
         for instance in &mut self.instances {
             let name = &instance.name;
-            if name.is_empty()
-                || matches!(name.as_str(), "." | "..")
+            if matches!(name.as_str(), "." | "..")
                 || !name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
             {
                 bail!("Invalid instance name {name:?} in {source_label}");
             }
-            if !names.insert(name) {
+            if !name.is_empty() && !names.insert(name) {
                 bail!("Duplicate instance name {name:?} in {source_label}");
             }
-            let source_count = usize::from(instance.apk.is_some())
-                + usize::from(instance.base_path.is_some())
-                + usize::from(instance.ipa.is_some())
-                + usize::from(instance.wrapper.is_some())
-                + usize::from(instance.installer.is_some());
-            if source_count != 1 {
-                bail!(
-                    "Instance {name:?} requires exactly one of apk, base_path, ipa, wrapper, or installer"
-                );
+            if instance.package.as_os_str().is_empty() {
+                bail!("Instance {name:?}: `package` must not be empty");
             }
-            if instance.dtconfig.is_some() && instance.apk.is_none() {
-                bail!("Instance {name:?} requires apk to override dtconfig");
-            }
-            if instance.qq_config.is_some()
-                && instance.apk.is_none()
-                && instance.base_path.is_none()
-            {
-                bail!("Instance {name:?} field `qq_config` only applies to Android apk/base_path");
-            }
-            if instance.device.is_some() && instance.ipa.is_none() {
-                bail!("Instance {name:?} field `device` requires `ipa`");
-            }
-            if instance.qua.is_some()
-                && instance.ipa.is_none()
-                && instance.wrapper.is_none()
-                && instance.installer.is_none()
-            {
-                bail!("Instance {name:?} field `qua` applies to ipa, wrapper, or installer");
-            }
-            for asset in [
-                &mut instance.apk,
-                &mut instance.base_path,
-                &mut instance.ipa,
-                &mut instance.wrapper,
-                &mut instance.installer,
-                &mut instance.qq_config,
-                &mut instance.dtconfig,
-            ]
-            .into_iter()
-            .flatten()
+            instance.package = base.join(&instance.package);
+            for asset in [&mut instance.qq_config, &mut instance.dtconfig]
+                .into_iter()
+                .flatten()
             {
                 *asset = base.join(&*asset);
-            }
-        }
-        if let Some(pc_sign) = &mut self.pc_sign {
-            for backend in &mut pc_sign.backends {
-                if let Some(wrapper) = &mut backend.wrapper {
-                    *wrapper = base.join(&*wrapper);
-                }
-                if let Some(ipa) = &mut backend.ipa {
-                    *ipa = base.join(&*ipa);
-                }
             }
         }
         Ok(self)
@@ -640,14 +600,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn account_lists_preserve_legacy_blacklist_and_apply_blacklist_first() {
-        let legacy: ServiceConfig = toml::from_str("blackList = [20]").unwrap();
-        assert!(legacy.account_policy().check(10).is_ok());
-        assert_eq!(
-            legacy.account_policy().check(20),
-            Err(AccountDenial::Blacklisted)
-        );
-
+    fn account_lists_apply_blacklist_first() {
         let configured: ServiceConfig =
             toml::from_str("white_list = [10, 20, 20]\nblack_list = [20, 30]").unwrap();
         let policy = configured.account_policy();
@@ -656,12 +609,6 @@ mod tests {
         assert_eq!(policy.check(30), Err(AccountDenial::Blacklisted));
         assert_eq!(policy.check(40), Err(AccountDenial::NotWhitelisted));
 
-        let aliased: ServiceConfig = toml::from_str("whiteList = [10]").unwrap();
-        assert_eq!(aliased.account_policy().check(10), Ok(()));
-        assert_eq!(
-            aliased.account_policy().check(20),
-            Err(AccountDenial::NotWhitelisted)
-        );
         assert_eq!(ServiceConfig::default().account_policy().check(20), Ok(()));
     }
 
@@ -695,135 +642,110 @@ mod tests {
     }
 
     #[test]
-    fn service_file_parses_unified_multi_platform_instances_and_rejects_invalid() {
-        let valid_toml = r#"
+    fn service_file_resolves_package_paths_and_overrides() {
+        let raw = r#"
 key = "top-secret"
+packages = ["QQ.apk", "QQ.dmg"]
+auto_register = false
+white_list = [10]
+
+[server]
+port = 8081
 
 [[instances]]
-name = "android-9.3.90"
-base_path = "txlib/9.3.90"
-
-[[instances]]
-name = "android-apk"
-apk = "QQ_9.3.95.apk"
-dtconfig = "dtconfig.json"
-
-[[instances]]
-name = "iphone-9.3.95"
-ipa = "com.tencent.mqq_9.3.95.ipa"
+package = "com.tencent.mqq_9.3.95.ipa"
+name = "ios"
 device = "iphone"
 
 [[instances]]
-name = "ipad-9.3.95"
-ipa = "com.tencent.mqq_9.3.95.ipa"
-device = "ipad"
-
-[[instances]]
-name = "linux-52892"
-wrapper = "pc/linux/wrapper.node"
-qua = "V1_LNX_NQ_3.2.33_52892_GW_B"
-
-[[instances]]
-name = "mac-55173"
-wrapper = "pc/mac/wrapper.node"
-
-[[instances]]
-name = "windows-52892"
-installer = "packages/QQ-x64.exe"
-
-[[pc_sign.backends]]
-wrapper = "pc/windows/wrapper.node"
-qua = "V1_WIN_NQ_9.9.35_52892_GW_B"
+package = "packages/QQ_9.3.95.apk"
+qq_config = "qq.toml"
+dtconfig = "dtconfig.json"
 "#;
-        let parsed: ServiceFile = toml::from_str(valid_toml).unwrap();
-        let file = parsed
+        let file = toml::from_str::<ServiceFile>(raw)
+            .unwrap()
             .validate_and_resolve(Path::new("/srv/reqsign"), "test.toml")
             .unwrap();
-        assert_eq!(file.instances.len(), 7);
+        assert_eq!(file.service.key, "top-secret");
+        assert!(!file.service.auto_register);
+        assert_eq!(file.service.white_list, [10]);
+        assert_eq!(file.service.server.port, 8081);
+        let paths: Vec<_> = file.instances.iter().map(|i| i.package.as_path()).collect();
         assert_eq!(
-            file.instances[0].base_path.as_deref(),
-            Some(Path::new("/srv/reqsign/txlib/9.3.90"))
+            paths,
+            [
+                Path::new("/srv/reqsign/com.tencent.mqq_9.3.95.ipa"),
+                Path::new("/srv/reqsign/packages/QQ_9.3.95.apk"),
+                Path::new("/srv/reqsign/QQ.apk"),
+                Path::new("/srv/reqsign/QQ.dmg"),
+            ]
         );
-        assert_eq!(file.instances[2].device.as_deref(), Some("iphone"));
-        assert_eq!(file.instances[3].device.as_deref(), Some("ipad"));
+        assert_eq!(file.instances[0].device.as_deref(), Some("iphone"));
         assert_eq!(
-            file.instances[4].wrapper.as_deref(),
-            Some(Path::new("/srv/reqsign/pc/linux/wrapper.node"))
+            file.instances[1].qq_config.as_deref(),
+            Some(Path::new("/srv/reqsign/qq.toml"))
         );
         assert_eq!(
-            file.instances[6].installer.as_deref(),
-            Some(Path::new("/srv/reqsign/packages/QQ-x64.exe"))
+            file.instances[1].dtconfig.as_deref(),
+            Some(Path::new("/srv/reqsign/dtconfig.json"))
         );
-        assert_eq!(
-            file.pc_sign.unwrap().backends[0].wrapper.as_deref(),
-            Some(Path::new("/srv/reqsign/pc/windows/wrapper.node"))
-        );
-
-        let invalid_cases = [
-            // Two sources simultaneously
-            r#"
-[[instances]]
-name = "bad-two-sources"
-base_path = "txlib/9.3.90"
-wrapper = "wrapper.node"
-"#,
-            r#"
-[[instances]]
-name = "bad-two-pc-sources"
-installer = "QQ.exe"
-wrapper = "wrapper.node"
-"#,
-            // No source
-            r#"
-[[instances]]
-name = "bad-empty"
-"#,
-            // device without ipa
-            r#"
-[[instances]]
-name = "bad-device"
-wrapper = "wrapper.node"
-device = "ipad"
-"#,
-            // Duplicate names
-            r#"
-[[instances]]
-name = "dup"
-base_path = "txlib/9.3.90"
-[[instances]]
-name = "dup"
-wrapper = "wrapper.node"
-"#,
-        ];
-
-        for (idx, raw) in invalid_cases.iter().enumerate() {
-            let parsed: ServiceFile = toml::from_str(raw).unwrap();
-            assert!(
-                parsed
-                    .validate_and_resolve(Path::new("."), "invalid.toml")
-                    .is_err(),
-                "invalid case #{idx} should have been rejected"
-            );
-        }
     }
 
     #[test]
-    fn service_file_rejects_external_signing_config() {
-        for table in ["[[instances]]\nname = 'test'", "[[pc_sign.backends]]"] {
-            for (field, value) in [
-                ("url", "'https://sign.example.com/sign'"),
-                ("token_env", "'REMOTE_SIGN_TOKEN'"),
-                ("api", "'lagrange_v2'"),
-            ] {
-                let config = format!("{table}\nwrapper = 'wrapper.node'\n{field} = {value}");
-                let error = toml::from_str::<ServiceFile>(&config).err().unwrap();
-                assert!(
-                    error
-                        .to_string()
-                        .contains(&format!("unknown field `{field}`"))
-                );
-            }
+    fn service_file_rejects_removed_and_unknown_fields() {
+        for (field, value) in [
+            ("key_env", "'OLD_KEY'"),
+            ("share_token", "true"),
+            ("autoRegister", "false"),
+            ("whiteList", "[10]"),
+            ("blackList", "[10]"),
+            ("pc_sign", "{}"),
+            ("mac_sign", "{}"),
+        ] {
+            let config = format!("{field} = {value}");
+            let error = toml::from_str::<ServiceFile>(&config).err().unwrap();
+            assert!(
+                error
+                    .message()
+                    .contains(&format!("unknown field `{field}`")),
+                "{error}"
+            );
         }
+        for (field, value) in [
+            ("apk", "'QQ.apk'"),
+            ("ipa", "'QQ.ipa'"),
+            ("base_path", "'txlib'"),
+            ("installer", "'QQ.exe'"),
+            ("wrapper", "'wrapper.node'"),
+            ("url", "'https://sign.example.com/sign'"),
+            ("token_env", "'REMOTE_SIGN_TOKEN'"),
+            ("api", "'lagrange_v2'"),
+        ] {
+            let config = format!("[[instances]]\npackage = 'QQ.apk'\n{field} = {value}");
+            let error = toml::from_str::<ServiceFile>(&config).err().unwrap();
+            assert!(
+                error
+                    .message()
+                    .contains(&format!("unknown field `{field}`")),
+                "{error}"
+            );
+        }
+
+        assert!(toml::from_str::<ServiceFile>("[[instances]]\nname = 'test'").is_err());
+        let duplicate = r#"
+[[instances]]
+name = "dup"
+package = "QQ.apk"
+[[instances]]
+name = "dup"
+package = "QQ.ipa"
+"#;
+        let parsed: ServiceFile = toml::from_str(duplicate).unwrap();
+        assert!(
+            parsed
+                .validate_and_resolve(Path::new("."), "test.toml")
+                .is_err()
+        );
     }
 
     #[test]

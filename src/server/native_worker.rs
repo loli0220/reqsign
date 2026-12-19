@@ -114,7 +114,7 @@ impl Worker {
         command
             .arg("--native-worker")
             .arg(uin.to_string())
-            .arg("--basePath")
+            .arg("--package")
             .arg(&mgr.assets.base_path)
             .arg("--apk-source")
             .arg(&mgr.assets.apk_path)
