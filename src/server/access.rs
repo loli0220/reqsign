@@ -13,12 +13,17 @@ const SLOW_REQUEST: Duration = Duration::from_secs(2);
 #[derive(Default)]
 pub(super) struct Context {
     enabled: bool,
+    health_probe: bool,
     instance: Option<String>,
     uin: Option<i64>,
     command: Option<String>,
 }
 
 impl Context {
+    pub(super) fn mark_health_probe(&mut self) {
+        self.health_probe = true;
+    }
+
     pub(super) fn account(&mut self, uin: Option<i64>, command: Option<&str>) {
         if self.enabled {
             self.uin = uin;
@@ -89,10 +94,7 @@ impl RequestLog {
         let queue_ms = self.started_at.duration_since(self.queued_at).as_secs_f64() * 1000.0;
         let elapsed = self.queued_at.elapsed();
         let slow = elapsed >= SLOW_REQUEST;
-        if !failed
-            && !slow
-            && request.is_some_and(|request| is_health_probe(&request.method, &request.path))
-        {
+        if !failed && !slow && self.context.health_probe {
             return;
         }
         let level = classify_level(status, failed, slow);
@@ -128,10 +130,6 @@ impl RequestLog {
         };
         logging::emit_access(level, &entry);
     }
-}
-
-fn is_health_probe(method: &str, path: &str) -> bool {
-    method == "GET" && matches!(path.rsplit('/').next(), Some("ping" | "health"))
 }
 
 fn classify_level(status: u16, failed: bool, slow: bool) -> log::Level {
@@ -232,19 +230,13 @@ mod tests {
     }
 
     #[test]
-    fn classify_level_and_health_probe_behave_as_expected() {
+    fn classify_level_accounts_for_status_and_timing() {
         assert_eq!(classify_level(200, false, false), log::Level::Info);
         assert_eq!(classify_level(200, false, true), log::Level::Warn);
         assert_eq!(classify_level(200, true, false), log::Level::Warn);
         assert_eq!(classify_level(503, true, false), log::Level::Warn);
         assert_eq!(classify_level(500, true, false), log::Level::Error);
         assert_eq!(classify_level(504, true, false), log::Level::Error);
-
-        assert!(is_health_probe("GET", "/health"));
-        assert!(is_health_probe("GET", "/ping"));
-        assert!(is_health_probe("GET", "/instances/android/health"));
-        assert!(!is_health_probe("POST", "/ping"));
-        assert!(!is_health_probe("GET", "/sign"));
     }
 
     #[test]

@@ -26,6 +26,7 @@ mod sign_v2;
 const MAX_HTTP_HEADER_BYTES: usize = 256 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_IDLE_BUFFER_CAPACITY: usize = 8192;
+const HEALTHY: &str = "healthy";
 const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const LISTENER_TOKEN: Token = Token(0);
@@ -40,7 +41,9 @@ struct ApiResult<T: Serialize> {
 
 #[derive(Serialize)]
 struct ApiInfo<'a> {
+    status: &'static str,
     version: &'a str,
+    versions: BTreeMap<&'a str, Vec<String>>,
     platform: &'a str,
     engine: &'a str,
     protocol: &'a ProtocolConfig,
@@ -389,7 +392,7 @@ fn handle_request(
                 data: Value::Null,
             })
             .unwrap_or_default();
-            let write_err = write_raw_json_response(stream, 400, false, &payload)
+            let write_err = write_raw_json_response(stream, 400, false, &payload, false)
                 .err()
                 .map(|error| format!("write response failed: {error:#}"));
             request_log.finish(None, 400, &payload, write_err.as_deref());
@@ -402,9 +405,15 @@ fn handle_request(
         }
     };
     let (status, payload) = route(&req, &mut request_log.context);
-    let write_err = write_raw_json_response(stream, status, req.keep_alive, &payload)
-        .err()
-        .map(|error| format!("write response failed: {error:#}"));
+    let write_err = write_raw_json_response(
+        stream,
+        status,
+        req.keep_alive,
+        &payload,
+        req.method == "GET" && req.path == "/",
+    )
+    .err()
+    .map(|error| format!("write response failed: {error:#}"));
     let sent = write_err.is_none();
     request_log.finish(Some(&req), status, &payload, write_err.as_deref());
     sent && req.keep_alive
@@ -651,6 +660,7 @@ fn write_raw_json_response(
     status: u16,
     keep_alive: bool,
     json_bytes: &[u8],
+    no_store: bool,
 ) -> Result<()> {
     let reason = match status {
         200 => "OK",
@@ -668,8 +678,13 @@ fn write_raw_json_response(
     } else {
         ""
     };
+    let cache_header = if no_store {
+        "Cache-Control: no-store\r\n"
+    } else {
+        ""
+    };
     let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: {}\r\n{auth_header}\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: {}\r\n{cache_header}{auth_header}\r\n",
         status,
         reason,
         json_bytes.len(),
@@ -792,14 +807,17 @@ fn route_request(
     access: &mut access::Context,
 ) -> (u16, Vec<u8>) {
     let method = req.method.as_str();
-    let mut params = match req.merged_params() {
+    let params = req.merged_params();
+    if !is_request_authorized(req, params.as_ref().unwrap_or(&req.query), server_key) {
+        return if (method, req.path.as_str()) == ("GET", "/") {
+            health(access)
+        } else {
+            unauthorized_api_json()
+        };
+    }
+    let mut params = match params {
         Ok(params) => params,
-        Err(message) => {
-            if !is_request_authorized(req, &req.query, server_key) {
-                return unauthorized_api_json();
-            }
-            return err_json(-1, message, Value::Null);
-        }
+        Err(message) => return err_json(-1, message, Value::Null),
     };
     let selector = params.remove("instance");
     let target = req
@@ -812,16 +830,6 @@ fn route_request(
     } else {
         (None, req.path.as_str())
     };
-
-    let is_public_health = prefix.is_none()
-        && selector.is_none()
-        && matches!((method, path), ("GET", "/health" | "/ping"));
-    if !server_key.is_empty()
-        && !is_public_health
-        && !is_request_authorized(req, &params, server_key)
-    {
-        return unauthorized_api_json();
-    }
 
     let command = params.get("cmd").map(String::as_str).or_else(|| {
         matches!(
@@ -865,6 +873,9 @@ fn route_request(
             return err_json(1, "Conflicting instance selectors.", Value::Null);
         }
         return match registry.resolve_instance(name, path, &params) {
+            Some(backend) if (method, path) == ("GET", "/") => {
+                server_info(backend.as_ref(), std::slice::from_ref(backend), access)
+            }
             Some(backend) => dispatch_backend(method, path, &params, backend.as_ref(), access),
             None => (
                 404,
@@ -898,32 +909,23 @@ fn route_request(
         );
     }
 
-    if registry.is_empty() {
-        return match (method, path) {
-            ("GET", "/health" | "/ping") => health(),
-            _ => (
-                404,
-                err_json(
-                    404,
-                    format!("Route not found: {method} {path}"),
-                    Value::Null,
-                )
-                .1,
-            ),
+    if (method, path) == ("GET", "/") {
+        return match registry.default_backend() {
+            Some(backend) => server_info(backend.as_ref(), registry.all(), access),
+            None => health(access),
         };
     }
 
-    if (method, path) == ("GET", "/ver") && registry.len() > 1 {
-        let mut versions: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-        for backend in registry.all() {
-            let meta = backend.meta();
-            let entries = versions.entry(&meta.protocol.package_name).or_default();
-            let ver = meta.display_version();
-            if !entries.contains(&ver) {
-                entries.push(ver);
-            }
-        }
-        return ok_json("success", versions);
+    if registry.is_empty() {
+        return (
+            404,
+            err_json(
+                404,
+                format!("Route not found: {method} {path}"),
+                Value::Null,
+            )
+            .1,
+        );
     }
 
     match registry.select_for_request(path, &params) {
@@ -960,25 +962,37 @@ fn dispatch_backend(
     route_backend(method, path, params, backend)
 }
 
-#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 fn server_info(
-    mgr: &SessionManager,
-    engine: &str,
-    registered: usize,
-    active: usize,
+    backend: &dyn SignBackend,
+    backends: &[Arc<dyn SignBackend>],
+    access: &mut access::Context,
 ) -> (u16, Vec<u8>) {
+    let meta = backend.meta();
+    access.backend(&meta.name);
+    backend.inc_requests();
+    let stats = backend.stats();
+    let mut versions: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for backend in backends {
+        let meta = backend.meta();
+        let entries = versions.entry(&meta.protocol.package_name).or_default();
+        let version = meta.display_version();
+        if !entries.contains(&version) {
+            entries.push(version);
+        }
+    }
+
     let info = ApiInfo {
+        status: HEALTHY,
         version: env!("CARGO_PKG_VERSION"),
-        platform: "Android",
-        engine,
-        protocol: &mgr.config.qq.protocol,
+        versions,
+        platform: meta.platform.as_str(),
+        engine: meta.engine,
+        protocol: &meta.protocol,
         pid: std::process::id(),
-        uptime_secs: mgr.start_time.elapsed().as_secs(),
-        registered_uins: registered,
-        active_vms: active,
-        total_requests: mgr
-            .total_requests
-            .load(std::sync::atomic::Ordering::Relaxed),
+        uptime_secs: stats.uptime_secs,
+        registered_uins: stats.registered_uins,
+        active_vms: stats.active_vms,
+        total_requests: stats.total_requests,
         rss_kb: read_self_rss_kb(),
     };
     ok_json("success", info)
@@ -1001,29 +1015,7 @@ fn route_backend(
     params: &HashMap<String, String>,
     backend: &dyn SignBackend,
 ) -> (u16, Vec<u8>) {
-    let meta = backend.meta();
     match (method, path) {
-        ("GET", "/") => {
-            let stats = backend.stats();
-            let info = ApiInfo {
-                version: env!("CARGO_PKG_VERSION"),
-                platform: meta.platform.as_str(),
-                engine: meta.engine,
-                protocol: &meta.protocol,
-                pid: std::process::id(),
-                uptime_secs: stats.uptime_secs,
-                registered_uins: stats.registered_uins,
-                active_vms: stats.active_vms,
-                total_requests: stats.total_requests,
-                rss_kb: read_self_rss_kb(),
-            };
-            ok_json("success", info)
-        }
-        ("GET", "/health" | "/ping") => health(),
-        ("GET", "/ver") => ok_json(
-            "success",
-            HashMap::from([(&meta.protocol.package_name, [meta.display_version()])]),
-        ),
         ("GET" | "POST", "/register") => handle_register(params, backend),
         ("GET" | "POST", "/destroy") => handle_destroy(params, backend),
         ("GET" | "POST", "/sign") => handle_sign(params, backend),
@@ -1052,10 +1044,11 @@ fn route_backend(
     }
 }
 
-fn health() -> (u16, Vec<u8>) {
+fn health(access: &mut access::Context) -> (u16, Vec<u8>) {
+    access.mark_health_probe();
     ok_json(
         "ok",
-        json!({"status": "healthy", "rss_kb": read_self_rss_kb()}),
+        json!({"status": HEALTHY, "rss_kb": read_self_rss_kb()}),
     )
 }
 
@@ -1768,7 +1761,7 @@ mod tests {
 
     #[test]
     fn reads_health_probe_with_many_headers() {
-        let mut wire = b"GET /health HTTP/1.1\r\nHost: localhost\r\n".to_vec();
+        let mut wire = b"GET / HTTP/1.1\r\nHost: localhost\r\n".to_vec();
         let value = "test".repeat(20);
         for i in 0..80 {
             write!(wire, "X-Forwarded-Test-{i}: {value}\r\n").unwrap();
@@ -1778,7 +1771,7 @@ mod tests {
         let request = read_http_request(&mut wire.as_slice(), &mut Vec::new(), &mut [0; 4096])
             .unwrap()
             .unwrap();
-        assert_eq!((&*request.method, &*request.path), ("GET", "/health"));
+        assert_eq!((&*request.method, &*request.path), ("GET", "/"));
         assert_eq!(request.headers.len(), 81);
     }
 
@@ -1787,7 +1780,7 @@ mod tests {
         for trailers in ["\r\n", "X-Example-Checksum: sample\r\n\r\n"] {
             let first_chunk = "a".repeat(4096);
             let wire = format!(
-                "POST /example HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n1000\r\n{first_chunk}\r\n2\r\nbc\r\n0\r\n{trailers}GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                "POST /example HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n1000\r\n{first_chunk}\r\n2\r\nbc\r\n0\r\n{trailers}GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"
             );
             let mut stream = wire.as_bytes();
             let mut buf = Vec::new();
@@ -1800,7 +1793,7 @@ mod tests {
             let probe = read_http_request(&mut stream, &mut buf, &mut tmp)
                 .unwrap()
                 .unwrap();
-            assert_eq!(probe.path, "/ping");
+            assert_eq!(probe.path, "/");
             assert!(probe.body.is_empty());
         }
     }
@@ -2009,28 +2002,14 @@ mod tests {
     }
 
     #[test]
-    fn route_request_enforces_auth_except_top_level_health() {
+    fn route_request_enforces_auth_on_protected_routes() {
         let secret = "top-secret";
         let reg = BackendRegistry::new();
 
-        for path in ["/health", "/ping"] {
-            let req = make_req("GET", path, &[], b"");
-            let (status, _) = route_request(
-                &req,
-                &reg,
-                secret,
-                &AccountPolicy::default(),
-                &mut access::Context::default(),
-            );
-            assert_eq!(status, 200, "GET {path} should bypass auth");
-        }
-
         for (method, target) in [
-            ("GET", "/"),
-            ("GET", "/ver"),
             ("GET", "/instances"),
-            ("GET", "/instances/foo/health"),
-            ("GET", "/health?instance=foo"),
+            ("GET", "/instances/foo/"),
+            ("POST", "/"),
             ("POST", "/sign"),
             ("POST", "/register"),
             ("POST", "/destroy"),
@@ -2068,6 +2047,83 @@ mod tests {
             assert_eq!(status, 200);
             let parsed: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(parsed["code"], 0);
+        }
+    }
+
+    #[test]
+    fn root_shows_health_publicly_and_versions_to_authorized_requests() {
+        use crate::backend::{Platform, tests::DummyBackend};
+
+        let mut registry = BackendRegistry::new();
+        for (name, version, code) in [
+            ("linux", "3.2.33", "52892"),
+            ("linux-copy", "3.2.33", "52892"),
+            ("linux-next", "3.2.34", "53000"),
+        ] {
+            registry
+                .register(DummyBackend::new(
+                    name,
+                    Platform::Linux,
+                    version,
+                    code,
+                    name,
+                ))
+                .unwrap();
+        }
+        let send = |target: &str, headers: &[(&str, &str)], server_key: &str| {
+            let (status, body) = route_request(
+                &make_req("GET", target, headers, b""),
+                &registry,
+                server_key,
+                &AccountPolicy::default(),
+                &mut access::Context::default(),
+            );
+            (status, serde_json::from_slice::<Value>(&body).unwrap())
+        };
+        let key = "top-secret";
+        for (target, headers) in [
+            ("/", &[][..]),
+            ("/?instance=missing", &[][..]),
+            ("/?key=top-secret", &[("Authorization", "Bearer wrong")][..]),
+        ] {
+            let (status, data) = send(target, headers, key);
+            assert_eq!(status, 200);
+            assert_eq!(data["code"], 0);
+            assert_eq!(data["data"]["status"], "healthy");
+            assert!(data["data"]["rss_kb"].is_u64());
+            assert_eq!(data["data"].as_object().unwrap().len(), 2);
+        }
+
+        let authorized = [("Authorization", "Bearer top-secret")];
+        for (target, headers, server_key) in [
+            ("/", authorized.as_slice(), key),
+            ("/?key=top-secret", &[][..], key),
+            ("/", &[][..], ""),
+        ] {
+            let (status, data) = send(target, headers, server_key);
+            assert_eq!(status, 200);
+            assert_eq!(data["data"]["status"], "healthy");
+            assert_eq!(data["data"]["version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(data["data"]["protocol"]["version"], "3.2.33");
+            assert_eq!(
+                data["data"]["versions"],
+                json!({"com.tencent.test": ["3.2.33-52892", "3.2.34-53000"]})
+            );
+        }
+        for target in ["/instances/linux-next/", "/?instance=linux-next"] {
+            let (status, data) = send(target, &authorized, key);
+            assert_eq!(status, 200);
+            assert_eq!(data["data"]["protocol"]["version"], "3.2.34");
+            assert_eq!(
+                data["data"]["versions"],
+                json!({"com.tencent.test": ["3.2.34-53000"]})
+            );
+        }
+        assert_eq!(send("/?instance=missing", &authorized, key).0, 404);
+        for path in ["/health", "/ping", "/ver"] {
+            assert_eq!(send(path, &authorized, key).0, 404);
+            let named_path = format!("/instances/linux{path}");
+            assert_eq!(send(&named_path, &authorized, key).0, 404);
         }
     }
 
@@ -2174,7 +2230,7 @@ mod tests {
             401
         );
 
-        for path in ["/health", "/ping", "/instances"] {
+        for path in ["/", "/instances"] {
             let (status, body) = route_request(
                 &make_req("GET", path, &[], b""),
                 &registry,

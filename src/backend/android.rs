@@ -89,12 +89,19 @@ impl SignBackend for AndroidBackend {
     }
 
     fn stats(&self) -> BackendStats {
-        BackendStats {
+        let mut stats = BackendStats {
             uptime_secs: self.manager.start_time.elapsed().as_secs(),
-            registered_uins: self.manager.registered_count(),
-            active_vms: self.manager.active_vm_count(),
             total_requests: self.manager.total_requests.load(Ordering::Relaxed),
+            ..BackendStats::default()
+        };
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(router) = &self.native {
+            (stats.registered_uins, stats.active_vms) = router.account_counts();
+            return stats;
         }
+        stats.registered_uins = self.manager.registered_count();
+        stats.active_vms = self.manager.active_vm_count();
+        stats
     }
 
     fn inc_requests(&self) {

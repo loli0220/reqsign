@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::{err_json, ok_json, route_params, server_info};
+use super::{err_json, ok_json, route_params};
 use crate::config::QSignConfig;
 use crate::qsec::SharedVmAssets;
 use crate::session::SessionManager;
@@ -220,6 +220,17 @@ impl Router {
             .is_some_and(|account| account.registered.load(Ordering::Relaxed))
     }
 
+    pub(crate) fn account_counts(&self) -> (usize, usize) {
+        let accounts = self.accounts.lock().unwrap();
+        let mut registered = 0;
+        let mut active = 0;
+        for account in accounts.values() {
+            registered += usize::from(account.registered.load(Ordering::Relaxed));
+            active += usize::from(account.active.load(Ordering::Relaxed));
+        }
+        (registered, active)
+    }
+
     pub(crate) fn route(
         &self,
         method: &str,
@@ -227,19 +238,6 @@ impl Router {
         params: HashMap<String, String>,
         mgr: &Arc<SessionManager>,
     ) -> Response {
-        if (method, path) == ("GET", "/") {
-            let accounts = self.accounts.lock().unwrap();
-            let registered = accounts
-                .values()
-                .filter(|account| account.registered.load(Ordering::Relaxed))
-                .count();
-            let active = accounts
-                .values()
-                .filter(|account| account.active.load(Ordering::Relaxed))
-                .count();
-            return server_info(mgr, ENGINE, registered, active);
-        }
-
         let may_create = match (method, path) {
             ("GET" | "POST", "/register") => true,
             (

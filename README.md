@@ -55,4 +55,4 @@ curl -H "Authorization: Bearer ${REQSIGN_KEY}" http://127.0.0.1:8080/instances
 
 - **QSign** uses `/instances/<name>/` as the base URL for a specific build. Discover names and capabilities with `GET /instances`.
 - **Lagrange V2** uses the server root. Discover the exact QUA for a build with `GET /api/sign/backends`.
-- `GET /health` and `GET /ping` are public health probes.
+- `GET /` returns health status. When a key is configured, send valid credentials to also get the reqsign version, QQ versions, and instance details.

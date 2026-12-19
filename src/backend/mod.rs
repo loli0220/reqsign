@@ -808,9 +808,7 @@ impl BackendRegistry {
         let Some(first) = self.backends.first() else {
             return Err("No QQ instances configured.");
         };
-        if matches!(path, "/" | "/health" | "/ping" | "/ver")
-            || (self.backends.len() == 1 && path != "/profile")
-        {
+        if self.backends.len() == 1 && path != "/profile" {
             return Ok(first);
         }
 
