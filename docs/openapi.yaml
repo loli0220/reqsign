@@ -1,0 +1,1298 @@
+openapi: 3.1.0
+info:
+  title: reqsign HTTP API
+  version: 2.0.0
+  description: |
+    QSign and Lagrange V2 interfaces for the backends loaded by reqsign.
+
+    Both interfaces share the same API key. The server reads it from `--key`, then
+    `REQSIGN_KEY`, then the `key` setting. With a key configured, credentials are
+    required on every endpoint except the top-level GET /health and GET /ping.
+    QSign accepts a Bearer token, X-API-Key, or a `key` query or body field, in that
+    order. Lagrange V2 accepts either header, with Authorization taking precedence.
+
+    QSign POST requests accept JSON or URL-encoded form data. Fields may also be sent
+    in the query string using the corresponding GET parameters. Body fields override
+    duplicate query fields. Required fields may be split between the query and body.
+    QSign clients must check the response `code` even when HTTP status is 200.
+    QSign uses code 0 for success, -1 for invalid requests or backend errors, and
+    1 for account, session, routing, or capacity errors. Energy endpoints may also
+    return -2 for invalid data and -3 for an invalid or undetermined mode.
+
+    Use GET /instances to discover QSign instance names and capabilities. Select an
+    instance with the named-instance server URL or the `instance` parameter. If both
+    are supplied, their names must agree. Without an instance name, routing can use
+    protocol fields, a callback ID on /submit, or a unique account session. With
+    no protocol selector and no session match, the first configured backend is used.
+    A selector matching multiple backends requires a more specific selection.
+    For grouped iOS instances, use the iPhone or iPad backend name, or select a member
+    by QUA or platform on the group URL.
+
+    For Lagrange V2, use the root server URL and an exact QUA from GET /api/sign/backends.
+    Sessions are scoped to a backend and a UIN. Mobile /register replaces an
+    existing session. Use /destroy to release a session. The count setting bounds
+    retained sessions per desktop or iOS instance.
+
+    Send callback replies to QSign /submit on the same instance, with the original
+    command and callback ID. A callback can yield more packets. A negative ID
+    requires no reply. Consuming a callback or ending its session invalidates its ID.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Default local server
+tags:
+  - name: Discovery
+  - name: QSign sessions
+  - name: QSign signing
+  - name: Lagrange V2
+security:
+  - BearerAuth: []
+  - ApiKeyHeader: []
+  - QSignQueryKey: []
+  - {}
+paths:
+  /:
+    servers: &qsignServers
+      - url: http://127.0.0.1:8080
+        description: Default local server
+      - url: 'http://127.0.0.1:8080/instances/{instanceName}'
+        description: Named QSign instance. Use a name from GET /instances.
+        variables:
+          instanceName:
+            default: mac-55723
+    get:
+      tags: [Discovery]
+      operationId: getServerInfo
+      summary: Get server and instance information
+      parameters:
+        - $ref: '#/components/parameters/Instance'
+      responses:
+        '200': { $ref: '#/components/responses/ServerInfo' }
+        '401': { $ref: '#/components/responses/QSignUnauthorized' }
+        '404': { $ref: '#/components/responses/QSignNotFound' }
+  /health:
+    get:
+      tags: [Discovery]
+      operationId: getHealth
+      summary: Check that the server is responding
+      security: []
+      responses:
+        '200': { $ref: '#/components/responses/Health' }
+  /ping:
+    get:
+      tags: [Discovery]
+      operationId: pingServer
+      summary: Check that the server is responding
+      security: []
+      responses:
+        '200': { $ref: '#/components/responses/Health' }
+  /instances/{instanceName}/health:
+    parameters: &instancePath
+      - $ref: '#/components/parameters/InstancePath'
+    get:
+      tags: [Discovery]
+      operationId: getInstanceHealth
+      summary: Check a named instance
+      responses: &instanceHealthResponses
+        '200': { $ref: '#/components/responses/Health' }
+        '401': { $ref: '#/components/responses/QSignUnauthorized' }
+        '404': { $ref: '#/components/responses/QSignNotFound' }
+  /instances/{instanceName}/ping:
+    parameters: *instancePath
+    get:
+      tags: [Discovery]
+      operationId: pingInstance
+      summary: Ping a named instance
+      responses: *instanceHealthResponses
+  /instances:
+    get:
+      tags: [Discovery]
+      operationId: listInstances
+      summary: List configured QSign instances and their capabilities
+      responses:
+        '200': { $ref: '#/components/responses/Instances' }
+        '401': { $ref: '#/components/responses/QSignUnauthorized' }
+  /ver:
+    servers: *qsignServers
+    parameters:
+      - $ref: '#/components/parameters/Instance'
+    get:
+      tags: [Discovery]
+      operationId: listVersions
+      summary: List display versions by QQ package name
+      responses:
+        '200': { $ref: '#/components/responses/Versions' }
+        '401': { $ref: '#/components/responses/QSignUnauthorized' }
+        '404': { $ref: '#/components/responses/QSignNotFound' }
+  /profile:
+    servers: *qsignServers
+    parameters: &buildRouting
+      - $ref: '#/components/parameters/Instance'
+      - $ref: '#/components/parameters/Platform'
+      - $ref: '#/components/parameters/Qua'
+      - $ref: '#/components/parameters/Ver'
+      - $ref: '#/components/parameters/Version'
+      - $ref: '#/components/parameters/BuildCode'
+    get:
+      tags: [Discovery]
+      operationId: getProfile
+      summary: Get the protocol and device profile for a QQ instance
+      parameters:
+        - $ref: '#/components/parameters/OptionalUin'
+        - $ref: '#/components/parameters/SubType'
+      responses: &profileResponses
+        '200': { $ref: '#/components/responses/Profile' }
+        '401': { $ref: '#/components/responses/QSignUnauthorized' }
+        '404': { $ref: '#/components/responses/QSignNotFound' }
+    post:
+      tags: [Discovery]
+      operationId: postProfile
+      summary: Get the protocol and device profile using JSON or form fields
+      requestBody: { $ref: '#/components/requestBodies/Profile' }
+      responses: *profileResponses
+  /register:
+    servers: *qsignServers
+    parameters: *buildRouting
+    get:
+      tags: [QSign sessions]
+      operationId: registerSessionGet
+      summary: Register or replace a mobile account session
+      description: Android requires both guid and android_id. androidId is also accepted.
+      parameters:
+        - $ref: '#/components/parameters/Uin'
+        - $ref: '#/components/parameters/Guid'
+        - $ref: '#/components/parameters/AndroidId'
+        - $ref: '#/components/parameters/Qimei36'
+        - name: o3did
+          in: query
+          schema: { type: string }
+      responses: &sessionResponses
+        '200': { $ref: '#/components/responses/Session' }
+        '401': { $ref: '#/components/responses/QSignUnauthorized' }
+        '404': { $ref: '#/components/responses/QSignNotFound' }
+    post:
+      tags: [QSign sessions]
+      operationId: registerSession
+      summary: Register or replace a mobile account session
+      requestBody: { $ref: '#/components/requestBodies/Register' }
+      responses: *sessionResponses
+  /destroy:
+    servers: *qsignServers
+    parameters: &routing
+      - $ref: '#/components/parameters/Instance'
+      - $ref: '#/components/parameters/Platform'
+      - $ref: '#/components/parameters/Qua'
+      - $ref: '#/components/parameters/Ver'
+    get:
+      tags: [QSign sessions]
+      operationId: destroySessionGet
+      summary: Release an account session on the selected backend
+      parameters:
+        - $ref: '#/components/parameters/Uin'
+      responses: *sessionResponses
+    post:
+      tags: [QSign sessions]
+      operationId: destroySession
+      summary: Release an account session on the selected backend
+      requestBody: { $ref: '#/components/requestBodies/Account' }
+      responses: *sessionResponses
+  /submit:
+    servers: *qsignServers
+    parameters: *routing
+    get:
+      tags: [QSign sessions]
+      operationId: submitCallbackGet
+      summary: Submit a reply to a pending SSO callback
+      description: Supply callback_id or callbackId and buffer or src.
+      parameters:
+        - $ref: '#/components/parameters/OptionalUin'
+        - $ref: '#/components/parameters/Command'
+        - $ref: '#/components/parameters/CallbackId'
+        - $ref: '#/components/parameters/Buffer'
+        - $ref: '#/components/parameters/Src'
+        - $ref: '#/components/parameters/AndroidId'
+        - $ref: '#/components/parameters/Guid'
+      responses: &callbackResponses
+        '200': { $ref: '#/components/responses/Callbacks' }
+        '401': { $ref: '#/components/responses/QSignUnauthorized' }
+        '404': { $ref: '#/components/responses/QSignNotFound' }
+    post:
+      tags: [QSign sessions]
+      operationId: submitCallback
+      summary: Submit a reply to a pending SSO callback
+      requestBody: { $ref: '#/components/requestBodies/Submit' }
+      responses: *callbackResponses
+  /request_token:
+    servers: *qsignServers
+    parameters: *routing
+    get:
+      tags: [QSign sessions]
+      operationId: requestTokenGet
+      summary: Request a token refresh and return any resulting callbacks
+      parameters: &accountDeviceQuery
+        - $ref: '#/components/parameters/Uin'
+        - $ref: '#/components/parameters/AndroidId'
+        - $ref: '#/components/parameters/Guid'
+        - $ref: '#/components/parameters/Qimei36'
+      responses: *callbackResponses
+    post:
+      tags: [QSign sessions]
+      operationId: requestToken
+      summary: Request a token refresh and return any resulting callbacks
+      requestBody: { $ref: '#/components/requestBodies/AccountDevice' }
+      responses: *callbackResponses
+  /sign:
+    servers: *qsignServers
+    parameters: *buildRouting
+    get:
+      tags: [QSign signing]
+      operationId: signPacketGet
+      summary: Sign a packet using QSign query parameters
+      description: Supply buffer or src as hexadecimal. An explicitly empty payload is allowed.
+      parameters:
+        - $ref: '#/components/parameters/Uin'
+        - $ref: '#/components/parameters/Command'
+        - $ref: '#/components/parameters/Sequence'
+        - $ref: '#/components/parameters/Buffer'
+        - $ref: '#/components/parameters/Src'
+        - $ref: '#/components/parameters/AndroidId'
+        - $ref: '#/components/parameters/Guid'
+        - $ref: '#/components/parameters/Qimei36'
+      responses: &signResponses
+        '200': { $ref: '#/components/responses/QSignSignature' }
+        '401': { $ref: '#/components/responses/QSignUnauthorized' }
+        '404': { $ref: '#/components/responses/QSignNotFound' }
+    post:
+      tags: [QSign signing]
+      operationId: signPacket
+      summary: Sign a packet using a QSign request body
+      requestBody: { $ref: '#/components/requestBodies/Sign' }
+      responses: *signResponses
+  /energy:
+    servers: *qsignServers
+    parameters: &energyRouting
+      - $ref: '#/components/parameters/Instance'
+      - $ref: '#/components/parameters/Platform'
+      - $ref: '#/components/parameters/Qua'
+      - $ref: '#/components/parameters/EnergySdkVersion'
+      - $ref: '#/components/parameters/EnergyQqVersion'
+    get:
+      tags: [QSign signing]
+      operationId: getEnergy
+      summary: Get Android TLV 0x544 data
+      description: See the Energy request schema for mode-specific fields.
+      parameters:
+        - $ref: '#/components/parameters/Uin'
+        - $ref: '#/components/parameters/EnergyData'
+        - $ref: '#/components/parameters/Mode'
+        - $ref: '#/components/parameters/AndroidId'
+        - $ref: '#/components/parameters/Guid'
+        - $ref: '#/components/parameters/Phone'
+        - $ref: '#/components/parameters/Receipt'
+        - $ref: '#/components/parameters/ReceiptCode'
+      responses: &hexResponses
+        '200': { $ref: '#/components/responses/Hex' }
+        '401': { $ref: '#/components/responses/QSignUnauthorized' }
+        '404': { $ref: '#/components/responses/QSignNotFound' }
+    post:
+      tags: [QSign signing]
+      operationId: postEnergy
+      summary: Get Android TLV 0x544 data
+      requestBody: { $ref: '#/components/requestBodies/Energy' }
+      responses: *hexResponses
+  /custom_energy:
+    servers: *qsignServers
+    parameters: *energyRouting
+    get:
+      tags: [QSign signing]
+      operationId: getCustomEnergy
+      summary: Get Android energy data with a caller-supplied salt
+      parameters:
+        - $ref: '#/components/parameters/Uin'
+        - $ref: '#/components/parameters/Data'
+        - $ref: '#/components/parameters/Salt'
+        - $ref: '#/components/parameters/AndroidId'
+        - $ref: '#/components/parameters/Guid'
+      responses: *hexResponses
+    post:
+      tags: [QSign signing]
+      operationId: postCustomEnergy
+      summary: Get Android energy data with a caller-supplied salt
+      requestBody: { $ref: '#/components/requestBodies/CustomEnergy' }
+      responses: *hexResponses
+  /get_byte:
+    servers: *qsignServers
+    parameters: *energyRouting
+    get:
+      tags: [QSign signing]
+      operationId: getByte
+      summary: Get Android ByteData output
+      description: Uses the Energy fields and requires guid in every mode.
+      parameters:
+        - $ref: '#/components/parameters/Uin'
+        - $ref: '#/components/parameters/EnergyData'
+        - $ref: '#/components/parameters/Mode'
+        - $ref: '#/components/parameters/AndroidId'
+        - name: guid
+          in: query
+          required: true
+          description: Device GUID as hexadecimal.
+          schema: { $ref: '#/components/schemas/Hex' }
+        - $ref: '#/components/parameters/Phone'
+        - $ref: '#/components/parameters/Receipt'
+        - $ref: '#/components/parameters/ReceiptCode'
+      responses: *hexResponses
+    post:
+      tags: [QSign signing]
+      operationId: postGetByte
+      summary: Get Android ByteData output
+      description: Uses the Energy fields and requires guid in every mode.
+      requestBody: { $ref: '#/components/requestBodies/Energy' }
+      responses: *hexResponses
+  /get_tlv553:
+    servers: *qsignServers
+    parameters: *buildRouting
+    get:
+      tags: [QSign signing]
+      operationId: getTlv553
+      summary: Get Android TLV 0x553 data
+      parameters:
+        - $ref: '#/components/parameters/Uin'
+        - $ref: '#/components/parameters/AndroidId'
+        - $ref: '#/components/parameters/Guid'
+        - name: data
+          in: query
+          description: Optional operation identifier. sub_cmd and cmd are also accepted.
+          schema: { type: string }
+      responses: *hexResponses
+    post:
+      tags: [QSign signing]
+      operationId: postGetTlv553
+      summary: Get Android TLV 0x553 data
+      requestBody: { $ref: '#/components/requestBodies/Tlv553' }
+      responses: *hexResponses
+  /cmd_whitelist:
+    servers: *qsignServers
+    parameters: *routing
+    get:
+      tags: [QSign signing]
+      operationId: listCommands
+      summary: Get the signing command whitelist for a backend
+      parameters:
+        - $ref: '#/components/parameters/OptionalUin'
+      responses:
+        '200': { $ref: '#/components/responses/Commands' }
+        '401': { $ref: '#/components/responses/QSignUnauthorized' }
+        '404': { $ref: '#/components/responses/QSignNotFound' }
+  /est:
+    servers: *qsignServers
+    parameters: *routing
+    get:
+      tags: [QSign signing]
+      operationId: getEst
+      summary: Get Android QSecEst data
+      parameters: *accountDeviceQuery
+      responses: *hexResponses
+  /lite_sign:
+    servers: *qsignServers
+    parameters: *routing
+    get:
+      tags: [QSign signing]
+      operationId: liteSignGet
+      summary: Get a lightweight signature on a mobile backend
+      description: Supply a nonempty hexadecimal buffer or src.
+      parameters:
+        - $ref: '#/components/parameters/Uin'
+        - $ref: '#/components/parameters/Command'
+        - $ref: '#/components/parameters/Buffer'
+        - $ref: '#/components/parameters/Src'
+        - $ref: '#/components/parameters/AndroidId'
+        - $ref: '#/components/parameters/Guid'
+        - $ref: '#/components/parameters/Qimei36'
+      responses: *hexResponses
+    post:
+      tags: [QSign signing]
+      operationId: liteSign
+      summary: Get a lightweight signature on a mobile backend
+      requestBody: { $ref: '#/components/requestBodies/LiteSign' }
+      responses: *hexResponses
+  /attach:
+    servers: *qsignServers
+    parameters: *routing
+    get:
+      tags: [QSign signing]
+      operationId: getAttach
+      summary: Get Android FeKit attachment data
+      parameters:
+        - $ref: '#/components/parameters/Uin'
+        - $ref: '#/components/parameters/Command'
+        - $ref: '#/components/parameters/AndroidId'
+        - $ref: '#/components/parameters/Guid'
+        - name: sub_cmd
+          in: query
+          schema: { type: string }
+      responses: *hexResponses
+    post:
+      tags: [QSign signing]
+      operationId: postAttach
+      summary: Get Android FeKit attachment data
+      requestBody: { $ref: '#/components/requestBodies/Attach' }
+      responses: *hexResponses
+  /friend_sign:
+    servers: *qsignServers
+    parameters: *routing
+    get:
+      tags: [QSign signing]
+      operationId: getFriendSign
+      summary: Get Android add-friend verification data
+      parameters:
+        - $ref: '#/components/parameters/Uin'
+        - name: add_uin
+          in: query
+          required: true
+          description: UIN of the friend to add.
+          schema: { type: integer, format: int64 }
+        - $ref: '#/components/parameters/Source'
+        - $ref: '#/components/parameters/SubSource'
+        - $ref: '#/components/parameters/AndroidId'
+        - $ref: '#/components/parameters/Guid'
+      responses: *hexResponses
+  /group_sign:
+    servers: *qsignServers
+    parameters: *routing
+    get:
+      tags: [QSign signing]
+      operationId: getGroupSign
+      summary: Get Android join-group verification data
+      parameters:
+        - $ref: '#/components/parameters/Uin'
+        - name: group_uin
+          in: query
+          required: true
+          description: UIN of the group to join.
+          schema: { type: integer, format: int64 }
+        - $ref: '#/components/parameters/Source'
+        - $ref: '#/components/parameters/SubSource'
+        - $ref: '#/components/parameters/AndroidId'
+        - $ref: '#/components/parameters/Guid'
+      responses: *hexResponses
+  /api/sign/backends:
+    get:
+      tags: [Lagrange V2]
+      operationId: listSignBackends
+      summary: List the exact QUAs and capabilities of configured V2 backends
+      security: &v2Security
+        - BearerAuth: []
+        - ApiKeyHeader: []
+        - {}
+      responses:
+        '200': { $ref: '#/components/responses/V2Backends' }
+        '401': { $ref: '#/components/responses/V2Unauthorized' }
+  /api/sign/sec-sign:
+    post:
+      tags: [Lagrange V2]
+      operationId: secSign
+      summary: Sign a packet on the backend matching a full QUA
+      security: *v2Security
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/V2SignRequest' }
+            example:
+              command: MessageSvc.PbSendMsg
+              seq: 42
+              body: '01020304'
+              uin: 123456789
+              guid: '0123456789abcdef0123456789abcdef'
+              qua: V1_MAC_NQ_7.0.6_55723_GW_B
+      responses:
+        '200': { $ref: '#/components/responses/V2Signature' }
+        '400':
+          description: Invalid request, unsupported operation, or missing device data.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/V2Failure'
+                  - $ref: '#/components/schemas/QSignFailure'
+        '401': { $ref: '#/components/responses/V2Unauthorized' }
+        '403':
+          description: The account is blacklisted or absent from the configured whitelist.
+          content: &v2ErrorContent
+            application/json:
+              schema: { $ref: '#/components/schemas/V2Failure' }
+        '404':
+          description: No backend matches the QUA or the account session is missing.
+          content: *v2ErrorContent
+        '500':
+          description: Internal signing error.
+          content: *v2ErrorContent
+        '503':
+          description: Backend is busy or its account limit has been reached.
+          content: *v2ErrorContent
+        '504':
+          description: Backend operation timed out.
+          content: *v2ErrorContent
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      description: Send the configured API key as a Bearer token.
+    ApiKeyHeader:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    QSignQueryKey:
+      type: apiKey
+      in: query
+      name: key
+      description: QSign also accepts this field in a JSON or form body.
+  parameters:
+    Instance:
+      name: instance
+      in: query
+      description: Instance name or iOS group name.
+      schema: { type: string }
+    InstancePath:
+      name: instanceName
+      in: path
+      required: true
+      description: Instance name or iOS group name.
+      schema: { type: string }
+    Platform:
+      name: platform
+      in: query
+      description: Platform selector, such as Android, iPhone, iPad, Linux, Windows, or Mac. os is also accepted.
+      schema: { type: string }
+    Qua:
+      name: qua
+      in: query
+      description: Full QQ QUA used for backend selection. Must match the backend on /sign and /register.
+      schema: { type: string, example: V1_MAC_NQ_7.0.6_55723_GW_B }
+    Ver:
+      name: ver
+      in: query
+      description: QQ version, build code, or display version used for routing.
+      schema: { type: string }
+    Version:
+      name: version
+      in: query
+      description: QQ version, build code, or display version used for routing.
+      schema: { type: string }
+    BuildCode:
+      name: code
+      in: query
+      description: QQ build code used for routing.
+      schema: { type: string }
+    EnergySdkVersion:
+      name: ver
+      in: query
+      description: WtLogin SDK version for Yogurt energy requests.
+      schema: { type: string }
+    EnergyQqVersion:
+      name: version
+      in: query
+      description: QQ version when ver is present, or WtLogin SDK version in legacy QSign requests.
+      schema: { type: string }
+    Uin:
+      name: uin
+      in: query
+      required: true
+      description: QQ account UIN.
+      schema: { type: integer, format: int64 }
+    OptionalUin:
+      name: uin
+      in: query
+      description: QQ account UIN. On /profile it adds stable identifiers to the returned device profile.
+      schema: { type: integer, format: int64 }
+    SubType:
+      name: sub_type
+      in: query
+      description: Selects the Android phone or pad profile. device_type is also accepted.
+      schema: { type: string, enum: [phone, pad], default: phone }
+    AndroidId:
+      name: android_id
+      in: query
+      description: Android device ID. /register and /sign also accept androidId.
+      schema: { type: string }
+    Guid:
+      name: guid
+      in: query
+      description: Device GUID as hexadecimal. Some backends require it when starting an account session.
+      schema: { $ref: '#/components/schemas/Hex' }
+    Qimei36:
+      name: qimei36
+      in: query
+      description: Device QIMEI36. q36 is also accepted.
+      schema: { type: string }
+    Command:
+      name: cmd
+      in: query
+      required: true
+      description: SSO command.
+      schema: { type: string, minLength: 1 }
+    Sequence:
+      name: seq
+      in: query
+      required: true
+      description: Sequence number in signed or unsigned 32-bit representation.
+      schema: { $ref: '#/components/schemas/Sequence' }
+    Buffer:
+      name: buffer
+      in: query
+      description: Request payload encoded as hexadecimal.
+      schema: { $ref: '#/components/schemas/Hex' }
+    Src:
+      name: src
+      in: query
+      description: Alternate name for buffer.
+      schema: { $ref: '#/components/schemas/Hex' }
+    CallbackId:
+      name: callback_id
+      in: query
+      description: ID from the callback packet. callbackId is also accepted.
+      schema: { type: integer, format: int64 }
+    EnergyData:
+      name: data
+      in: query
+      required: true
+      schema: { $ref: '#/components/schemas/EnergyData' }
+    Data:
+      name: data
+      in: query
+      required: true
+      description: Energy operation identifier.
+      schema: { type: string, minLength: 1 }
+    Salt:
+      name: salt
+      in: query
+      required: true
+      schema: { $ref: '#/components/schemas/NonemptyHex' }
+    Mode:
+      name: mode
+      in: query
+      description: Energy mode. Omit it when data determines the mode.
+      schema: { $ref: '#/components/schemas/EnergyMode' }
+    Phone:
+      name: phone
+      in: query
+      description: Phone value required by mode v3.
+      schema: { type: string }
+    Receipt:
+      name: receipt
+      in: query
+      description: Receipt required by mode v4.
+      schema: { type: string }
+    ReceiptCode:
+      name: code
+      in: query
+      description: Receipt code required by mode v4.
+      schema: { type: string }
+    Source:
+      name: source
+      in: query
+      required: true
+      description: Request source supplied by the client.
+      schema: { type: integer, format: int32 }
+    SubSource:
+      name: sub_source
+      in: query
+      description: Request sub-source supplied by the client.
+      schema: { type: integer, format: int32, default: 0 }
+  requestBodies:
+    Profile:
+      content:
+        application/json: &profileBody
+          schema: { $ref: '#/components/schemas/ProfileRequest' }
+        application/x-www-form-urlencoded: *profileBody
+    Register:
+      description: Supply uin. Android also requires guid and either android_id or androidId.
+      content:
+        application/json: &registerBody
+          schema: { $ref: '#/components/schemas/RegisterRequest' }
+        application/x-www-form-urlencoded: *registerBody
+    Account:
+      description: Supply uin.
+      content:
+        application/json: &accountBody
+          schema: { $ref: '#/components/schemas/AccountRequest' }
+        application/x-www-form-urlencoded: *accountBody
+    AccountDevice:
+      description: Supply uin and any device fields needed by the selected backend.
+      content:
+        application/json: &accountDeviceBody
+          schema: { $ref: '#/components/schemas/AccountDeviceRequest' }
+        application/x-www-form-urlencoded: *accountDeviceBody
+    Submit:
+      description: Supply cmd, callback_id or callbackId, and buffer or src. Pass the original uin when available.
+      content:
+        application/json: &submitBody
+          schema: { $ref: '#/components/schemas/SubmitRequest' }
+        application/x-www-form-urlencoded: *submitBody
+    Sign:
+      description: Supply uin, cmd, seq, and buffer or src. An explicitly empty payload is allowed.
+      content:
+        application/json: &signBody
+          schema: { $ref: '#/components/schemas/QSignRequest' }
+          example:
+            uin: '123456789'
+            cmd: MessageSvc.PbSendMsg
+            seq: '42'
+            buffer: '01020304'
+            guid: '0123456789abcdef0123456789abcdef'
+        application/x-www-form-urlencoded: *signBody
+    Energy:
+      description: Supply uin, data, and the fields for the selected mode.
+      content:
+        application/json: &energyBody
+          schema: { $ref: '#/components/schemas/EnergyRequest' }
+        application/x-www-form-urlencoded: *energyBody
+    CustomEnergy:
+      description: Supply uin, data, and a nonempty hexadecimal salt.
+      content:
+        application/json: &customEnergyBody
+          schema: { $ref: '#/components/schemas/CustomEnergyRequest' }
+        application/x-www-form-urlencoded: *customEnergyBody
+    Tlv553:
+      description: Supply uin and any device fields needed by the Android session.
+      content:
+        application/json: &tlv553Body
+          schema: { $ref: '#/components/schemas/Tlv553Request' }
+        application/x-www-form-urlencoded: *tlv553Body
+    LiteSign:
+      description: Supply uin, cmd, and a nonempty hexadecimal buffer or src.
+      content:
+        application/json: &liteSignBody
+          schema: { $ref: '#/components/schemas/LiteSignRequest' }
+        application/x-www-form-urlencoded: *liteSignBody
+    Attach:
+      description: Supply uin and cmd.
+      content:
+        application/json: &attachBody
+          schema: { $ref: '#/components/schemas/AttachRequest' }
+        application/x-www-form-urlencoded: *attachBody
+  responses:
+    Health:
+      description: The server is responding. rss_kb is zero when resident memory is unavailable.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/QSignSuccess'
+              - properties:
+                  data:
+                    type: object
+                    required: [status, rss_kb]
+                    properties:
+                      status: { const: healthy }
+                      rss_kb: { type: integer, minimum: 0 }
+          example: { code: 0, msg: ok, data: { status: healthy, rss_kb: 32768 } }
+    ServerInfo:
+      description: Server counters and metadata for the selected backend, or a QSign application error.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/QSignFailure'
+              - allOf:
+                  - $ref: '#/components/schemas/QSignSuccess'
+                  - properties:
+                      data: { $ref: '#/components/schemas/ServerInfo' }
+    Instances:
+      description: Default instance name and metadata for each configured backend.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/QSignSuccess'
+              - properties:
+                  data:
+                    type: object
+                    required: [default, instances]
+                    properties:
+                      default: { type: [string, 'null'] }
+                      instances:
+                        type: array
+                        items: { $ref: '#/components/schemas/Instance' }
+    Versions:
+      description: Versions indexed by package name, or a QSign application error.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/QSignFailure'
+              - allOf:
+                  - $ref: '#/components/schemas/QSignSuccess'
+                  - properties:
+                      data:
+                        type: object
+                        additionalProperties:
+                          type: array
+                          items: { type: string }
+          example:
+            code: 0
+            msg: success
+            data:
+              com.tencent.qq.macos: ['7.0.6-55723']
+    Profile:
+      description: Protocol and device details, or a QSign application error.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/QSignFailure'
+              - allOf:
+                  - $ref: '#/components/schemas/QSignSuccess'
+                  - properties:
+                      data: { $ref: '#/components/schemas/Profile' }
+    Session:
+      description: Session operation completed with an empty data string, or a QSign application error.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/QSignFailure'
+              - allOf:
+                  - $ref: '#/components/schemas/QSignSuccess'
+                  - properties:
+                      data: { const: '' }
+    Callbacks:
+      description: An array of callback packets, which may be empty, or a QSign application error.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/QSignFailure'
+              - allOf:
+                  - $ref: '#/components/schemas/QSignSuccess'
+                  - properties:
+                      data: { $ref: '#/components/schemas/CallbackPackets' }
+    QSignSignature:
+      description: Signature data and pending callbacks, or a QSign application error.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/QSignFailure'
+              - allOf:
+                  - $ref: '#/components/schemas/QSignSuccess'
+                  - properties:
+                      data: { $ref: '#/components/schemas/QSignSignature' }
+    Hex:
+      description: Hexadecimal data or a QSign application error.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/QSignFailure'
+              - allOf:
+                  - $ref: '#/components/schemas/QSignSuccess'
+                  - properties:
+                      data: { $ref: '#/components/schemas/Hex' }
+    Commands:
+      description: Command whitelist or a QSign application error.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: '#/components/schemas/QSignFailure'
+              - allOf:
+                  - $ref: '#/components/schemas/QSignSuccess'
+                  - properties:
+                      data:
+                        type: object
+                        required: [list]
+                        properties:
+                          list:
+                            type: array
+                            items: { type: string }
+    QSignUnauthorized:
+      description: The configured API key is missing or invalid.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/QSignFailure' }
+          example: { code: 401, msg: Missing or invalid API key, data: null }
+    QSignNotFound:
+      description: The requested named instance or route does not exist.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/QSignFailure' }
+    V2Backends:
+      description: Backend metadata sorted by platform, QUA, and name.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/V2Success'
+              - properties:
+                  value:
+                    type: object
+                    required: [backends]
+                    properties:
+                      backends:
+                        type: array
+                        items: { $ref: '#/components/schemas/V2Backend' }
+    V2Signature:
+      description: Hexadecimal signature fields, backend metadata, and any pending callbacks.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/V2SignResponse' }
+    V2Unauthorized:
+      description: The configured API key is missing or invalid.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/V2Failure' }
+          example: { code: 401, message: Missing or invalid API key, value: null }
+  schemas:
+    Hex:
+      type: string
+      pattern: '^(?:[0-9A-Fa-f]{2})*$'
+      description: Hexadecimal bytes without a prefix or separators.
+    NonemptyHex:
+      allOf:
+        - $ref: '#/components/schemas/Hex'
+        - minLength: 2
+    Sequence:
+      type: integer
+      minimum: -2147483648
+      maximum: 4294967295
+    QSignInteger:
+      description: An integer or decimal integer string.
+      oneOf:
+        - { type: integer, format: int64 }
+        - { type: string, pattern: '^[+-]?[0-9]+$' }
+    EnergyData:
+      type: string
+      pattern: '^(810|812)_'
+      description: Energy operation identifier, starting with 810_ or 812_.
+    EnergyMode:
+      type: string
+      enum: [v1, v2, v3, v4]
+    QSignSelectors:
+      type: object
+      description: Backend selectors accepted by the corresponding endpoint and optional QSign body credentials.
+      properties:
+        instance: { type: string }
+        platform: { type: string }
+        os: { type: string, description: Alias for platform. }
+        device: { type: string, description: Platform selector on /profile or for a named iOS group. }
+        qua: { type: string }
+        ver: { type: string }
+        version: { type: string }
+        code: { type: string }
+        key: { type: string, description: QSign API key when neither authentication header is sent. }
+    ProfileRequest:
+      allOf:
+        - $ref: '#/components/schemas/QSignSelectors'
+        - type: object
+          properties:
+            uin: { $ref: '#/components/schemas/QSignInteger' }
+            sub_type: { type: string, enum: [phone, pad], default: phone }
+            device_type: { type: string, enum: [phone, pad] }
+    AccountRequest:
+      allOf:
+        - $ref: '#/components/schemas/QSignSelectors'
+        - type: object
+          properties:
+            uin: { $ref: '#/components/schemas/QSignInteger' }
+    AccountDeviceRequest:
+      allOf:
+        - $ref: '#/components/schemas/AccountRequest'
+        - type: object
+          properties:
+            android_id: { type: string }
+            guid: { $ref: '#/components/schemas/Hex' }
+            qimei36: { type: string }
+            q36: { type: string, description: Alias for qimei36. }
+    RegisterRequest:
+      allOf:
+        - $ref: '#/components/schemas/AccountDeviceRequest'
+        - type: object
+          properties:
+            androidId: { type: string, description: Alias for android_id. }
+            o3did: { type: string }
+    LiteSignRequest:
+      allOf:
+        - $ref: '#/components/schemas/AccountDeviceRequest'
+        - type: object
+          properties:
+            cmd: { type: string, minLength: 1 }
+            buffer: { $ref: '#/components/schemas/NonemptyHex' }
+            src: { $ref: '#/components/schemas/NonemptyHex' }
+    QSignRequest:
+      allOf:
+        - $ref: '#/components/schemas/AccountDeviceRequest'
+        - type: object
+          properties:
+            cmd: { type: string, minLength: 1 }
+            seq:
+              oneOf:
+                - { $ref: '#/components/schemas/Sequence' }
+                - { type: string, pattern: '^[+-]?[0-9]+$' }
+            buffer: { $ref: '#/components/schemas/Hex' }
+            src: { $ref: '#/components/schemas/Hex' }
+            androidId: { type: string, description: Alias for android_id. }
+    SubmitRequest:
+      allOf:
+        - $ref: '#/components/schemas/AccountRequest'
+        - type: object
+          properties:
+            cmd: { type: string, minLength: 1 }
+            callback_id: { $ref: '#/components/schemas/QSignInteger' }
+            callbackId: { $ref: '#/components/schemas/QSignInteger' }
+            buffer: { $ref: '#/components/schemas/Hex' }
+            src: { $ref: '#/components/schemas/Hex' }
+            guid: { $ref: '#/components/schemas/Hex' }
+            android_id: { type: string }
+    EnergyRequest:
+      description: |
+        Modes v1 and v2 require guid and the WtLogin SDK version.
+        Mode v3 requires phone and the WtLogin SDK version. Mode v4 requires receipt and code.
+        Supply the SDK version in ver when also supplying the QQ version in version.
+        If ver is absent, version supplies the SDK version.
+        For known data values, the server can infer mode. For other values supply mode explicitly.
+      allOf:
+        - $ref: '#/components/schemas/AccountRequest'
+        - type: object
+          properties:
+            data: { $ref: '#/components/schemas/EnergyData' }
+            mode: { $ref: '#/components/schemas/EnergyMode' }
+            android_id: { type: string }
+            guid: { $ref: '#/components/schemas/Hex' }
+            phone: { type: string }
+            receipt: { type: string }
+            code: { type: string, description: Receipt code for mode v4. }
+    CustomEnergyRequest:
+      allOf:
+        - $ref: '#/components/schemas/AccountRequest'
+        - type: object
+          properties:
+            data: { type: string, minLength: 1 }
+            salt: { $ref: '#/components/schemas/NonemptyHex' }
+            android_id: { type: string }
+            guid: { $ref: '#/components/schemas/Hex' }
+    Tlv553Request:
+      allOf:
+        - $ref: '#/components/schemas/AccountRequest'
+        - type: object
+          properties:
+            data: { type: string }
+            sub_cmd: { type: string, description: Alias for data. }
+            cmd: { type: string, description: Alias for data. }
+            android_id: { type: string }
+            guid: { $ref: '#/components/schemas/Hex' }
+    AttachRequest:
+      allOf:
+        - $ref: '#/components/schemas/AccountRequest'
+        - type: object
+          properties:
+            cmd: { type: string, minLength: 1 }
+            sub_cmd: { type: string }
+            android_id: { type: string }
+            guid: { $ref: '#/components/schemas/Hex' }
+    QSignSuccess:
+      type: object
+      required: [code, msg, data]
+      properties:
+        code: { const: 0 }
+        msg: { type: string }
+        data: {}
+    QSignFailure:
+      type: object
+      required: [code, msg, data]
+      properties:
+        code: { type: integer, not: { const: 0 } }
+        msg: { type: string }
+        data: { type: 'null' }
+    Platform:
+      type: string
+      enum: [Android, iPhone, iPad, Linux, Windows, Mac]
+    Capabilities:
+      type: object
+      required:
+        [sign, register, submit, request_token, cmd_whitelist, energy, tlv553,
+         est, lite_sign, attach, get_byte, friend_group_sign]
+      properties:
+        sign: { type: boolean }
+        register: { type: boolean }
+        submit: { type: boolean }
+        request_token: { type: boolean }
+        cmd_whitelist: { type: boolean }
+        energy: { type: boolean }
+        tlv553: { type: boolean }
+        est: { type: boolean }
+        lite_sign: { type: boolean }
+        attach: { type: boolean }
+        get_byte: { type: boolean }
+        friend_group_sign: { type: boolean }
+    Protocol:
+      type: object
+      required: [qua, version, code, package_name, fe_version, apk_signature_md5, cmd_whitelist]
+      properties:
+        qua: { type: string }
+        version: { type: string }
+        code: { type: string }
+        package_name: { type: string }
+        fe_version: { type: string }
+        apk_signature_md5: { $ref: '#/components/schemas/Hex' }
+        cmd_whitelist:
+          type: array
+          items: { type: string }
+        app_id: { type: integer }
+        sub_id: { type: integer }
+        pad_sub_id: { type: integer }
+        sdk_ver: { type: string }
+        build_time: { type: integer, format: int64, description: Package build time in Unix seconds. }
+        revision: { type: string }
+    InstanceIdentity:
+      type: object
+      required: [name, path, platform, engine, capabilities]
+      properties:
+        name: { type: string }
+        path: { type: string, example: /instances/mac-55723/ }
+        platform: { $ref: '#/components/schemas/Platform' }
+        engine: { type: string }
+        capabilities: { $ref: '#/components/schemas/Capabilities' }
+    Instance:
+      allOf:
+        - $ref: '#/components/schemas/InstanceIdentity'
+        - type: object
+          required: [protocol]
+          properties:
+            protocol: { $ref: '#/components/schemas/Protocol' }
+    ServerInfo:
+      type: object
+      required:
+        [version, platform, engine, protocol, pid, uptime_secs, registered_uins,
+         active_vms, total_requests, rss_kb]
+      properties:
+        version: { type: string, description: reqsign server version. }
+        platform: { $ref: '#/components/schemas/Platform' }
+        engine: { type: string }
+        protocol: { $ref: '#/components/schemas/Protocol' }
+        pid: { type: integer, minimum: 0 }
+        uptime_secs: { type: integer, minimum: 0 }
+        registered_uins: { type: integer, minimum: 0 }
+        active_vms: { type: integer, minimum: 0 }
+        total_requests: { type: integer, minimum: 0 }
+        rss_kb: { type: integer, minimum: 0 }
+    Profile:
+      type: object
+      required: [instance, protocol, device]
+      properties:
+        instance: { $ref: '#/components/schemas/InstanceIdentity' }
+        protocol: { $ref: '#/components/schemas/ProfileProtocol' }
+        device:
+          type: [object, 'null']
+          description: |
+            Platform-specific device profile. When uin is supplied, an existing device
+            object includes guid if absent, plus android_id and qimei36 on Android.
+          properties:
+            brand: { type: string }
+            manufacturer: { type: string }
+            model: { type: string }
+            os: { type: string }
+            vendor_os: { type: string }
+            guid: { $ref: '#/components/schemas/Hex' }
+            android_id: { type: string }
+            qimei36: { type: string }
+    ProfileProtocol:
+      allOf:
+        - $ref: '#/components/schemas/Protocol'
+        - type: object
+          required:
+            [app_id, sub_id, pad_sub_id, sdk_ver, build_time, revision, current_version,
+             pt_version, app_client_version, apk_signature_md5_bytes, sso_version,
+             misc_bitmap, main_sig_map, sub_sig_map, nt_login_type]
+          properties:
+            current_version: { type: string }
+            pt_version: { type: string }
+            app_client_version: { type: integer }
+            apk_signature_md5_bytes:
+              type: array
+              items: { type: integer, minimum: 0, maximum: 255 }
+            sso_version: { type: integer }
+            misc_bitmap: { type: integer }
+            main_sig_map: { type: integer }
+            sub_sig_map: { type: integer }
+            nt_login_type: { type: integer }
+    CallbackPacket:
+      type: object
+      required: [cmd, body, callbackId]
+      properties:
+        cmd: { type: string }
+        body: { $ref: '#/components/schemas/Hex' }
+        callbackId:
+          type: integer
+          format: int64
+          description: Pending callback ID. A negative value does not require a reply.
+    CallbackPackets:
+      type: array
+      items: { $ref: '#/components/schemas/CallbackPacket' }
+    QSignSignature:
+      type: object
+      required: [sign, token, extra, o3did, requestCallback]
+      properties:
+        sign: { $ref: '#/components/schemas/Hex' }
+        token: { $ref: '#/components/schemas/Hex' }
+        extra: { $ref: '#/components/schemas/Hex' }
+        o3did: { type: string }
+        requestCallback: { $ref: '#/components/schemas/CallbackPackets' }
+    V2SignRequest:
+      type: object
+      required: [command, seq, body, uin, guid, qua]
+      properties:
+        command: { type: string, minLength: 1 }
+        seq: { $ref: '#/components/schemas/Sequence' }
+        body: { $ref: '#/components/schemas/Hex' }
+        uin: { type: integer, format: int64 }
+        guid: { $ref: '#/components/schemas/Hex' }
+        qua:
+          type: string
+          minLength: 1
+          description: Full QQ QUA as listed by GET /api/sign/backends.
+          example: V1_MAC_NQ_7.0.6_55723_GW_B
+    V2Success:
+      type: object
+      required: [code, message, value]
+      properties:
+        code: { const: 0 }
+        message: { const: '' }
+        value: {}
+    V2Failure:
+      type: object
+      required: [code, message, value]
+      properties:
+        code: { type: integer, minimum: 400, maximum: 599 }
+        message: { type: string }
+        value: { type: 'null' }
+    V2Backend:
+      type: object
+      required: [name, qua, platform, version, engine, source, capabilities]
+      properties:
+        name: { type: string }
+        qua: { type: string }
+        platform: { $ref: '#/components/schemas/Platform' }
+        version: { type: string }
+        engine: { type: string }
+        source: { type: string, description: Asset source as configured on the server. }
+        capabilities: { $ref: '#/components/schemas/Capabilities' }
+    V2SignResponse:
+      allOf:
+        - $ref: '#/components/schemas/V2Success'
+        - type: object
+          required: [name, platform, version, qua]
+          properties:
+            name: { type: string }
+            platform: { $ref: '#/components/schemas/Platform' }
+            version: { type: string }
+            qua: { type: string }
+            value:
+              type: object
+              required: [sec_sign, sec_token, sec_extra]
+              properties:
+                sec_sign: { $ref: '#/components/schemas/Hex' }
+                sec_token: { $ref: '#/components/schemas/Hex' }
+                sec_extra: { $ref: '#/components/schemas/Hex' }
+                requestCallback: { $ref: '#/components/schemas/CallbackPackets' }
