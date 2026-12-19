@@ -13,17 +13,12 @@ const SLOW_REQUEST: Duration = Duration::from_secs(2);
 #[derive(Default)]
 pub(super) struct Context {
     enabled: bool,
-    health_probe: bool,
     instance: Option<String>,
     uin: Option<i64>,
     command: Option<String>,
 }
 
 impl Context {
-    pub(super) fn mark_health_probe(&mut self) {
-        self.health_probe = true;
-    }
-
     pub(super) fn account(&mut self, uin: Option<i64>, command: Option<&str>) {
         if self.enabled {
             self.uin = uin;
@@ -94,9 +89,6 @@ impl RequestLog {
         let queue_ms = self.started_at.duration_since(self.queued_at).as_secs_f64() * 1000.0;
         let elapsed = self.queued_at.elapsed();
         let slow = elapsed >= SLOW_REQUEST;
-        if !failed && !slow && self.context.health_probe {
-            return;
-        }
         let level = classify_level(status, failed, slow);
         if !log::log_enabled!(target: "access", level) {
             return;

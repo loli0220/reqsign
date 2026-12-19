@@ -179,7 +179,7 @@ fn route_request(
 ) -> (u16, Vec<u8>) {
     let method = req.method.as_str();
     if (method, req.path.as_str()) == ("GET", "/") {
-        return health(access);
+        return health();
     }
 
     let params = req.merged_params();
@@ -364,8 +364,7 @@ fn route_params(
     route_backend(method, path, params, backend.as_ref())
 }
 
-fn health(access: &mut access::Context) -> (u16, Vec<u8>) {
-    access.mark_health_probe();
+fn health() -> (u16, Vec<u8>) {
     ok_json(
         "ok",
         json!({"status": HEALTHY, "rss_kb": read_self_rss_kb()}),
