@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Format staged Rust files and run Clippy on the proposed commit."""
+
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+def git(*args, data=None):
+    return subprocess.check_output(["git", *args], input=data)
+
+
+def staged_entries(paths):
+    entries = {}
+    output = git("--literal-pathspecs", "ls-files", "--stage", "-z", "--", *paths)
+    for entry in output.split(b"\0"):
+        if entry:
+            metadata, path = entry.split(b"\t", 1)
+            mode, oid, stage = metadata.split()
+            if stage == b"0" and mode in (b"100644", b"100755"):
+                entries[os.fsdecode(path)] = (mode, oid)
+    return entries
+
+
+def sync_worktree(path, original, formatted):
+    try:
+        mode = path.lstat().st_mode
+        if not stat.S_ISREG(mode) or path.read_bytes() != original:
+            return
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+            replacement = Path(file.name)
+            try:
+                file.write(formatted)
+                file.close()
+                replacement.chmod(stat.S_IMODE(mode))
+                if not path.is_symlink() and path.read_bytes() == original:
+                    replacement.replace(path)
+            finally:
+                replacement.unlink(missing_ok=True)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        print(f"pre-commit fmt: could not update {path}: {error}", file=sys.stderr)
+
+
+def main():
+    changed = git(
+        "diff", "--cached", "--name-only", "-z", "--",
+        "*.rs", "Cargo.toml", "Cargo.lock", "clippy.toml", ".clippy.toml",
+        ".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml",
+    )
+    if not changed:
+        return
+
+    original_tree = git("write-tree")
+    rust_paths = [os.fsdecode(path) for path in changed.split(b"\0") if path.endswith(b".rs")]
+    entries = staged_entries(rust_paths) if rust_paths else {}
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve()
+    originals = {}
+    formatted = {}
+
+    with tempfile.TemporaryDirectory(prefix="reqsign-pre-commit-") as directory:
+        snapshot = Path(directory)
+        prefix = f"--prefix={snapshot}/"
+        git("checkout-index", "--all", prefix)
+        if entries:
+            originals = {path: (snapshot / path).read_bytes() for path in entries}
+            subprocess.run(
+                ["cargo", "fmt", "--all", "--manifest-path", snapshot / "Cargo.toml"],
+                check=True,
+            )
+            for path, before in originals.items():
+                result = (snapshot / path).read_bytes()
+                if result != before:
+                    formatted[path] = result
+
+            # Restore untouched files so Clippy sees only changes going into this commit.
+            git("checkout-index", "--all", "--force", prefix)
+            for path, result in formatted.items():
+                (snapshot / path).write_bytes(result)
+
+        subprocess.run(
+            ["cargo", "clippy", "--all-targets", "--locked", "--message-format=short",
+             "--target-dir", target_dir],
+            cwd=snapshot,
+            check=True,
+        )
+        if git("write-tree") != original_tree:
+            sys.exit("pre-commit: the index changed during the checks. Retry the commit.")
+
+    updates = []
+    staged = []
+    for path, result in formatted.items():
+        mode, old_oid = entries[path]
+        oid = git("hash-object", "-w", f"--path={path}", "--stdin", data=result).strip()
+        if oid != old_oid:
+            updates.append(mode + b" " + oid + b"\t" + os.fsencode(path) + b"\0")
+            staged.append(path)
+
+    if updates:
+        git("update-index", "-z", "--index-info", data=b"".join(updates))
+        for path in staged:
+            sync_worktree(Path(path), originals[path], formatted[path])
+        print(f"pre-commit fmt: formatted {len(updates)} staged Rust file(s).")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"pre-commit: {error}")

@@ -45,6 +45,16 @@ Use `[[instances]]` for a package that needs a custom name or device profile. Us
 - Set `white_list` and `black_list` to control account access. The blacklist takes precedence. An empty whitelist permits all accounts outside the blacklist.
 - Set `log.level`, `log.format` (`text` or `json`), and optionally `log.file`. Use `RUST_LOG` for per-target filters.
 
+## Development
+
+Enable the pre-commit hook with Python 3.8 or newer, Rustfmt, and Clippy available.
+
+```sh
+git config --local core.hooksPath .githooks
+```
+
+The hook formats staged Rust files and runs Clippy on the proposed commit.
+
 ## HTTP API
 
 Import the [OpenAPI 3.1 specification](docs/openapi.yaml) into Swagger UI or an API client for routes, parameters, response schemas, and examples.
