@@ -347,8 +347,11 @@ impl FastDmg {
             BLK_LZMA => {
                 let s = run.file_offset as usize;
                 let e = s + run.file_len as usize;
-                let mut dec =
-                    lzma_rust2::XzReader::new_mem_limit(&self.file.as_slice()[s..e], true, 64 * 1024);
+                let mut dec = lzma_rust2::XzReader::new_mem_limit(
+                    &self.file.as_slice()[s..e],
+                    true,
+                    64 * 1024,
+                );
                 let mut out = Vec::with_capacity(expected);
                 dec.read_to_end(&mut out)?;
                 Ok(out)
@@ -559,9 +562,11 @@ impl Read for ParallelDmgVolume {
             return Ok(0);
         }
         let virt = self.part_start + self.position;
-        if let Some(pos) = self.cache.iter().position(|c| {
-            virt >= c.virt_start && (virt - c.virt_start) < c.bytes.len() as u64
-        }) {
+        if let Some(pos) = self
+            .cache
+            .iter()
+            .position(|c| virt >= c.virt_start && (virt - c.virt_start) < c.bytes.len() as u64)
+        {
             if pos > 0 {
                 let hit = self.cache.remove(pos).unwrap();
                 self.cache.push_front(hit);

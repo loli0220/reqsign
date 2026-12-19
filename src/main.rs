@@ -871,7 +871,9 @@ mod tests {
         let attach = api::qsec_get_fekit_attach(&mut vm, "114514", "wtlogin.login", "").unwrap();
         assert!(!attach.is_empty());
 
-        let bytedata = api::bytedata_get_byte(&mut vm, "114514", "810_9", &[2u8; 16], &cfg.qq.protocol.qua).unwrap();
+        let bytedata =
+            api::bytedata_get_byte(&mut vm, "114514", "810_9", &[2u8; 16], &cfg.qq.protocol.qua)
+                .unwrap();
         assert!(!bytedata.is_empty());
     }
 }

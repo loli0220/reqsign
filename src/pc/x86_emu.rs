@@ -465,7 +465,12 @@ impl GuestHeap {
             .find_map(|&(cap, block_addr)| {
                 let aligned_addr = align_up_u64(block_addr, align);
                 let prefix = (aligned_addr - block_addr) as usize;
-                (cap >= prefix.saturating_add(sz)).then_some((cap, block_addr, aligned_addr, prefix))
+                (cap >= prefix.saturating_add(sz)).then_some((
+                    cap,
+                    block_addr,
+                    aligned_addr,
+                    prefix,
+                ))
             });
 
         if let Some((cap, block_addr, aligned_addr, prefix)) = candidate {

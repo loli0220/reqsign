@@ -572,7 +572,9 @@ fn discover_windows_targets(img: &[u8], sections: &[PeSection]) -> Result<WinSig
                 && img[t + 7] == 0xe9
             {
                 let jd = le_i32(img, t + 8)?;
-                let tgt = (t as u64 + 7).wrapping_add(5).wrapping_add(jd as i64 as u64);
+                let tgt = (t as u64 + 7)
+                    .wrapping_add(5)
+                    .wrapping_add(jd as i64 as u64);
                 if tgt.abs_diff(sign_rva) < 0x40000 && tgt != sign_rva {
                     update_cmd_list_rva = Some(tgt);
                 }
@@ -631,8 +633,9 @@ fn discover_windows_targets(img: &[u8], sections: &[PeSection]) -> Result<WinSig
                         && img[j + 5] == 0xe8
                     {
                         let ld = le_i32(img, j + 6)?;
-                        let ltgt =
-                            (j as u64 + 5).wrapping_add(5).wrapping_add(ld as i64 as u64);
+                        let ltgt = (j as u64 + 5)
+                            .wrapping_add(5)
+                            .wrapping_add(ld as i64 as u64);
                         if ltgt.abs_diff(sign_rva) < 0x40000 && ltgt != sign_rva {
                             set_channel_proxy_rva = Some(tgt);
                             is_login_rva = Some(ltgt);
@@ -652,7 +655,9 @@ fn discover_windows_targets(img: &[u8], sections: &[PeSection]) -> Result<WinSig
         if img[pos] == 0x41 && img[pos + 1] == 0xb1 && img[pos + 2] == 0x01 && img[pos + 3] == 0xe8
         {
             let d = le_i32(img, pos + 4)?;
-            let tgt = (pos as u64 + 3).wrapping_add(5).wrapping_add(d as i64 as u64);
+            let tgt = (pos as u64 + 3)
+                .wrapping_add(5)
+                .wrapping_add(d as i64 as u64);
             if tgt.abs_diff(sign_rva) < 0x40000 && tgt != sign_rva {
                 on_receive_rva = Some(tgt);
                 break;

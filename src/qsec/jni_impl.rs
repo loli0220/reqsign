@@ -229,7 +229,8 @@ impl QSecJni {
             .unwrap_or_default()
             .as_millis() as u64;
         // Stable past install timestamp (7..37 days ago) instead of drifting `now - 10s`.
-        let install_offset_ms = (7 + fastrand::u64(..30)) * 86_400_000 + fastrand::u64(..86_400_000);
+        let install_offset_ms =
+            (7 + fastrand::u64(..30)) * 86_400_000 + fastrand::u64(..86_400_000);
         let install_time_ms = now_ms.saturating_sub(install_offset_ms);
 
         Self {
@@ -929,8 +930,7 @@ impl JniBridge for QSecJni {
                 // Dtc returns the Android process UID as a decimal string.
                 JniValue::Object(jni.new_string(crate::emu::syscall::ANDROID_UID.to_string()))
             }
-            "com/tencent/mobileqq/dt/app/Dtc->getAppInstallTime(Ljava/lang/String;)Ljava/lang/String;" =>
-            {
+            "com/tencent/mobileqq/dt/app/Dtc->getAppInstallTime(Ljava/lang/String;)Ljava/lang/String;" => {
                 JniValue::Object(jni.new_string(self.install_time_ms.to_string()))
             }
             "com/tencent/mobileqq/dt/app/Dtc->getDensity(Ljava/lang/String;)Ljava/lang/String;" => {

@@ -87,8 +87,7 @@ pub(crate) fn extract(path: &Path, configured_qua: Option<&str>) -> Result<Extra
         match cache.lookup().and_then(|cached| {
             cached
                 .map(|(dir, sub_id)| {
-                    validate_assets(&dir, platform, manifest_platform)
-                        .map(|qua| (dir, qua, sub_id))
+                    validate_assets(&dir, platform, manifest_platform).map(|qua| (dir, qua, sub_id))
                 })
                 .transpose()
         }) {

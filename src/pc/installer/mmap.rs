@@ -14,7 +14,10 @@ pub(super) struct MappedFile {
 
 enum Mapping {
     #[cfg(unix)]
-    Mmap { ptr: *mut libc::c_void, len: usize },
+    Mmap {
+        ptr: *mut libc::c_void,
+        len: usize,
+    },
     Owned(Vec<u8>),
 }
 

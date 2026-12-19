@@ -225,11 +225,7 @@ impl WindowsPackage {
         let bcj2_in_base = coder_to_in_start[main_coder_idx];
         for k in 0..4 {
             let in_stream = (bcj2_in_base + k) as u64;
-            if let Some(p) = wiring
-                .packed_streams
-                .iter()
-                .position(|&id| id == in_stream)
-            {
+            if let Some(p) = wiring.packed_streams.iter().position(|&id| id == in_stream) {
                 bcj2_inputs.push(Bcj2Input::Raw(pack_slices[p]));
                 continue;
             }
@@ -350,7 +346,8 @@ impl WindowsPackage {
             let mut discard = vec![0u8; PIPE_CHUNK_BYTES];
 
             for &(file_idx, file_size, expected_crc) in &block_files {
-                if let Some(&(_, _, member_idx)) = group.iter().find(|&&(_, idx, _)| idx == file_idx)
+                if let Some(&(_, _, member_idx)) =
+                    group.iter().find(|&&(_, idx, _)| idx == file_idx)
                 {
                     let mut limited = (&mut bcj2).take(file_size);
                     let mut crc_reader = CrcReader::new(&mut limited);
@@ -631,7 +628,8 @@ fn decode_7z_header_bytes(archive: &[u8]) -> Option<Vec<u8>> {
             let mut out = Vec::with_capacity(unpack_sz as usize);
             if cid == EncoderMethod::ID_LZMA && props.len() >= 5 {
                 let dict = u32::from_le_bytes(props[1..5].try_into().ok()?);
-                let mut dec = LzmaReader::new_with_props(comp, unpack_sz, props[0], dict, None).ok()?;
+                let mut dec =
+                    LzmaReader::new_with_props(comp, unpack_sz, props[0], dict, None).ok()?;
                 dec.read_to_end(&mut out).ok()?;
                 Some(out)
             } else if cid == EncoderMethod::ID_LZMA2 && props.len() == 1 {
@@ -743,8 +741,7 @@ fn parse_7z_block_wiring(archive: &[u8], target_block_idx: usize) -> Option<Bloc
         let num_packed = total_in.checked_sub(num_bind as u64)? as usize;
         let mut packed_streams = Vec::with_capacity(num_packed);
         if num_packed == 1 {
-            let idx = (0..total_in)
-                .find(|&i| !bind_pairs.iter().any(|&(bi, _)| bi == i))?;
+            let idx = (0..total_in).find(|&i| !bind_pairs.iter().any(|&(bi, _)| bi == i))?;
             packed_streams.push(idx);
         } else {
             for _ in 0..num_packed {
