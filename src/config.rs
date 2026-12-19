@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,8 +267,6 @@ pub struct ServiceConfig {
     pub log: LogConfig,
     #[serde(default)]
     pub key: String,
-    #[serde(default)]
-    pub key_env: Option<String>,
     #[serde(default = "default_true", alias = "autoRegister")]
     pub auto_register: bool,
     #[serde(default, alias = "blackList")]
@@ -290,7 +289,6 @@ impl Default for ServiceConfig {
             server: ServerConfig::default(),
             log: LogConfig::default(),
             key: String::new(),
-            key_env: None,
             auto_register: true,
             black_list: Vec::new(),
             white_list: Vec::new(),
@@ -302,21 +300,22 @@ impl Default for ServiceConfig {
 }
 
 impl ServiceConfig {
-    pub fn resolve_key(&mut self, cli_key: Option<String>) -> Result<()> {
+    pub fn resolve_key(
+        &mut self,
+        cli_key: Option<String>,
+        env_key: Option<OsString>,
+    ) -> Result<()> {
         if let Some(key) = cli_key {
             validate_secret_token(&key, "--key")?;
             self.key = key;
-            self.key_env = None;
-            return Ok(());
-        }
-        if let Some(env_name) = self.key_env.take() {
-            if !self.key.is_empty() {
-                bail!("Specify at most one of `key` and `key_env` in config");
-            }
-            self.key = read_secret_env(&env_name)?;
-            return Ok(());
-        }
-        if !self.key.is_empty() {
+        } else if let Some(key) = env_key {
+            let key = key
+                .into_string()
+                .ok()
+                .context("REQSIGN_KEY is not valid UTF-8")?;
+            validate_secret_token(&key, "REQSIGN_KEY")?;
+            self.key = key;
+        } else if !self.key.is_empty() {
             validate_secret_token(&self.key, "key")?;
         }
         Ok(())
@@ -387,16 +386,6 @@ pub(crate) fn validate_secret_token(token: &str, source: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_secret_env(name: &str) -> Result<String> {
-    if name.is_empty() || name.contains(['=', '\0']) {
-        bail!("Invalid secret key environment variable name");
-    }
-    let token = std::env::var(name)
-        .with_context(|| format!("Read secret key from environment variable {name}"))?;
-    validate_secret_token(&token, name)?;
-    Ok(token)
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QqConfig {
     pub protocol: ProtocolConfig,
@@ -450,6 +439,7 @@ pub(crate) fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T
 }
 
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ServiceFile {
     #[serde(flatten)]
     pub service: ServiceConfig,
@@ -463,29 +453,7 @@ pub(crate) struct ServiceFile {
 #[serde(deny_unknown_fields)]
 pub(crate) struct PcSignConfig {
     #[serde(default)]
-    pub key_env: Option<String>,
-    #[serde(default)]
-    pub key: Option<String>,
-    #[serde(default)]
     pub backends: Vec<PcSignBackendConfig>,
-}
-
-impl PcSignConfig {
-    pub(crate) fn resolve_key(&self, fallback_key: Option<&str>) -> Result<Option<String>> {
-        if self.key_env.is_some() && self.key.is_some() {
-            bail!("Specify at most one of pc_sign.key_env and pc_sign.key");
-        }
-        if let Some(env_name) = &self.key_env {
-            return Ok(Some(read_secret_env(env_name)?));
-        }
-        if let Some(literal) = self.key.as_deref().filter(|k| !k.is_empty()) {
-            validate_secret_token(literal, "pc_sign.key")?;
-            return Ok(Some(literal.to_string()));
-        }
-        Ok(fallback_key
-            .filter(|k| !k.is_empty())
-            .map(ToOwned::to_owned))
-    }
 }
 
 #[derive(Deserialize)]
@@ -698,61 +666,37 @@ mod tests {
     }
 
     #[test]
-    fn resolve_key_handles_literal_cli_and_validation() {
-        let mut empty = ServiceConfig::default();
-        empty.resolve_key(None).unwrap();
-        assert!(empty.key.is_empty());
-
-        let mut literal = ServiceConfig {
-            key: "s3cr3t-key!".into(),
-            ..ServiceConfig::default()
-        };
-        literal.resolve_key(None).unwrap();
-        assert_eq!(literal.key, "s3cr3t-key!");
-
-        let mut cli_override = ServiceConfig {
-            key: "old-key".into(),
-            key_env: Some("NONEXISTENT_REQSIGN_TEST_ENV".into()),
-            ..ServiceConfig::default()
-        };
-        cli_override.resolve_key(Some("cli-key".into())).unwrap();
-        assert_eq!(cli_override.key, "cli-key");
-        assert!(cli_override.key_env.is_none());
-
-        let mut conflict = ServiceConfig {
-            key: "literal".into(),
-            key_env: Some("SOME_ENV".into()),
-            ..ServiceConfig::default()
-        };
-        assert!(conflict.resolve_key(None).is_err());
+    fn resolve_key_uses_cli_then_reqsign_key_then_config() {
+        for (cli, env, literal, expected) in [
+            (Some("cli-key"), Some("env-key"), "config-key", "cli-key"),
+            (None, Some("env-key"), "config-key", "env-key"),
+            (None, None, "config-key", "config-key"),
+            (None, None, "", ""),
+        ] {
+            let mut config = ServiceConfig {
+                key: literal.into(),
+                ..ServiceConfig::default()
+            };
+            config
+                .resolve_key(cli.map(String::from), env.map(OsString::from))
+                .unwrap();
+            assert_eq!(config.key, expected);
+        }
 
         for bad in ["", "has space", "has\nnewline", "has\ttab"] {
-            let mut cfg = ServiceConfig::default();
-            assert!(
-                cfg.resolve_key(Some(bad.into())).is_err(),
-                "expected {bad:?} to fail"
-            );
+            let mut config = ServiceConfig {
+                key: "config-key".into(),
+                ..ServiceConfig::default()
+            };
+            assert!(config.resolve_key(Some(bad.into()), None).is_err());
+            let error = config.resolve_key(None, Some(bad.into())).unwrap_err();
+            assert!(error.to_string().contains("REQSIGN_KEY"));
         }
-    }
-
-    #[test]
-    fn resolve_key_reads_env_var() {
-        const VAR: &str = "REQSIGN_TEST_RESOLVE_KEY_ENV";
-        unsafe { std::env::set_var(VAR, "env-secret-123") };
-        let mut cfg = ServiceConfig {
-            key_env: Some(VAR.into()),
-            ..ServiceConfig::default()
-        };
-        let res = cfg.resolve_key(None);
-        unsafe { std::env::remove_var(VAR) };
-        res.unwrap();
-        assert_eq!(cfg.key, "env-secret-123");
     }
 
     #[test]
     fn service_file_parses_unified_multi_platform_instances_and_rejects_invalid() {
         let valid_toml = r#"
-[service]
 key = "top-secret"
 
 [[instances]]

@@ -106,21 +106,18 @@ impl HttpRequest {
     }
 }
 
-pub(crate) fn run_server(
-    config: &ServiceConfig,
-    registry: Arc<BackendRegistry>,
-    v2_key: Option<String>,
-) -> Result<()> {
+pub(crate) fn run_server(config: &ServiceConfig, registry: Arc<BackendRegistry>) -> Result<()> {
     if registry.is_empty() {
         bail!("No QQ signing backends configured");
     }
     let account_policy = config.account_policy();
-    let gateway =
-        pc_sign::V2SignGateway::new(Arc::clone(&registry), account_policy.clone(), v2_key);
+    let gateway = pc_sign::V2SignGateway::new(
+        Arc::clone(&registry),
+        account_policy.clone(),
+        Some(config.key.clone()),
+    );
     let auth_mode = if !config.key.is_empty() {
         "enabled"
-    } else if gateway.has_key() {
-        "v2_only"
     } else {
         "disabled"
     };

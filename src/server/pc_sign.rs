@@ -47,10 +47,6 @@ impl V2SignGateway {
         }
     }
 
-    pub(super) fn has_key(&self) -> bool {
-        self.key.is_some()
-    }
-
     fn authorize(&self, auth: Option<&str>, api_key: Option<&str>) -> bool {
         let Some(expected_key) = &self.key else {
             return true;
@@ -245,7 +241,6 @@ mod tests {
             AccountPolicy::default(),
             Some("global-key".into()),
         );
-        assert!(authed.has_key());
         assert_eq!(authed.list_backends(None, None).0, 401);
         assert_eq!(authed.list_backends(Some("Bearer wrong"), None).0, 401);
         assert_eq!(
@@ -284,7 +279,6 @@ mod tests {
         );
 
         let open = V2SignGateway::new(reg, AccountPolicy::default(), None);
-        assert!(!open.has_key());
         assert_eq!(open.list_backends(None, None).0, 200);
     }
 

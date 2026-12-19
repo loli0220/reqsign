@@ -113,7 +113,7 @@ struct Cli {
     #[arg(long)]
     port: Option<u16>,
 
-    /// Optional API secret key override (overrides config.toml key / key_env)
+    /// Override the shared API key from REQSIGN_KEY or config.toml
     #[arg(long)]
     key: Option<String>,
 
@@ -275,7 +275,7 @@ fn run() -> Result<()> {
     if let Some(port) = cli.port {
         service.server.port = port;
     }
-    service.resolve_key(cli.key)?;
+    service.resolve_key(cli.key, std::env::var_os("REQSIGN_KEY"))?;
     service.validate()?;
     logging::init(&service.log, service.debug)?;
     service.debug = logging::runtime_debug_enabled();
@@ -411,12 +411,6 @@ fn run() -> Result<()> {
     if service.share_token {
         log::info!(target: "startup", "Legacy share_token configuration uses per-account signing sessions");
     }
-
-    let fallback_key = (!service.key.is_empty()).then_some(service.key.as_str());
-    let v2_key = match &pc_sign {
-        Some(pc) => pc.resolve_key(fallback_key)?,
-        None => fallback_key.map(ToOwned::to_owned),
-    };
 
     // Build unified BackendRegistry across ALL platforms & versions!
     let mut registry = BackendRegistry::new();
@@ -588,7 +582,7 @@ fn run() -> Result<()> {
 
     let _keep_extracted = extracted_dirs;
     log::info!(target: "startup", "Initialized {} backends in {:.2}s", registry.len(), startup.elapsed().as_secs_f64());
-    server::run_server(&service, Arc::new(registry), v2_key)
+    server::run_server(&service, Arc::new(registry))
 }
 
 fn sanitize_instance_name(raw: &str, fallback: &str) -> String {

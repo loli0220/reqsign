@@ -1,7 +1,6 @@
 # Global API secret key (protects all endpoints except GET /health and GET /ping).
-# Supports literal `key = "..."`, `key_env = "REQSIGN_KEY"`, or CLI `--key <secret>`. Leave empty to disable.
+# Precedence: --key, then the REQSIGN_KEY environment variable, then this setting.
 key = ""
-# key_env = "REQSIGN_KEY"
 auto_register = true
 # Account UINs. An empty white_list permits all accounts except those in black_list.
 white_list = []
@@ -68,7 +67,3 @@ format = "text"
 # name = "mac-wrapper-55723"
 # wrapper = "txlib/pc/macos-55723/wrapper.node"
 # qua = "V1_MAC_NQ_7.0.6_55723_GW_B"
-
-# Optional `[pc_sign]` section (backwards-compatible; useful if you want a separate key for `/api/sign/*`).
-# [pc_sign]
-# key_env = "REQSIGN_PC_KEY"

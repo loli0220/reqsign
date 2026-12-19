@@ -124,7 +124,7 @@ PC signing uses the full QUA of the client's active protocol build. For Mac 7.0.
 
 Protect all signing endpoints using constant-time key verification (keys must be printable ASCII without whitespace):
 
-- **Configuration**: set top-level `key = "..."` or `key_env = "REQSIGN_KEY"` in `config.toml`, or pass `--key <secret>` via CLI (CLI takes precedence). To use a separate secret for `/api/sign/*`, set `key` or `key_env` under `[pc_sign]`.
+- The server uses one key for both QSign and Lagrange V2. It checks `--key`, the `REQSIGN_KEY` environment variable, then the top-level `key` in `config.toml`, in that order.
 - **Client Credentials**: send `Authorization: Bearer <key>`, `X-API-Key: <key>`, or the `key` query/form/JSON parameter on QSign endpoints.
 - **Public Health Probes**: only `GET /health` and `GET /ping` bypass authentication; all other requests return HTTP `401` on missing or invalid credentials.
 
