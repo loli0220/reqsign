@@ -1,14 +1,14 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use super::HttpRequest;
-use crate::config::LogConfig;
 use crate::logging::{self, AccessLogEntry, RequestScope};
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+const SLOW_REQUEST: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub(super) struct Context {
@@ -42,8 +42,6 @@ pub(super) struct RequestLog {
     peer: SocketAddr,
     queued_at: Instant,
     started_at: Instant,
-    log_health: bool,
-    slow_ms: u64,
 }
 
 #[derive(Deserialize)]
@@ -58,8 +56,8 @@ struct ResponseError {
 }
 
 impl RequestLog {
-    pub(super) fn new(config: &LogConfig, peer: SocketAddr, queued_at: Instant) -> Self {
-        let enabled = config.access && log::log_enabled!(target: "access", log::Level::Error);
+    pub(super) fn new(peer: SocketAddr, queued_at: Instant) -> Self {
+        let enabled = log::log_enabled!(target: "access", log::Level::Error);
         let id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
         let scope = RequestScope::enter(id);
         Self {
@@ -72,8 +70,6 @@ impl RequestLog {
             peer,
             queued_at,
             started_at: Instant::now(),
-            log_health: config.health,
-            slow_ms: config.slow_ms,
         }
     }
 
@@ -91,10 +87,9 @@ impl RequestLog {
         let code = extract_response_code(payload);
         let failed = status >= 400 || code.is_some_and(|code| code != 0) || !sent;
         let queue_ms = self.started_at.duration_since(self.queued_at).as_secs_f64() * 1000.0;
-        let elapsed_ms = self.queued_at.elapsed().as_secs_f64() * 1000.0;
-        let slow = self.slow_ms > 0 && elapsed_ms >= self.slow_ms as f64;
-        if !self.log_health
-            && !failed
+        let elapsed = self.queued_at.elapsed();
+        let slow = elapsed >= SLOW_REQUEST;
+        if !failed
             && !slow
             && request.is_some_and(|request| is_health_probe(&request.method, &request.path))
         {
@@ -126,7 +121,7 @@ impl RequestLog {
             request_bytes: request.map_or(0, |request| request.body.len()),
             response_bytes: payload.len(),
             queue_ms,
-            elapsed_ms,
+            elapsed_ms: elapsed.as_secs_f64() * 1000.0,
             sent,
             slow,
             error: owned_error.as_deref(),

@@ -12,10 +12,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::config::{LogColor, LogConfig, LogFormat};
+use crate::config::{LogConfig, LogFormat};
 
 const INODE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const REOPEN_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const LOG_FILE_MAX_BYTES: u64 = 50 * 1024 * 1024;
+const LOG_FILE_BACKUPS: usize = 5;
 
 const RUNTIME_DEBUG_TARGETS: &[&str] = &[
     "emu",
@@ -86,21 +88,26 @@ pub(crate) struct AccessLogEntry<'a> {
 }
 
 pub(crate) fn init(config: &LogConfig, debug: bool) -> Result<()> {
-    let filter = build_filter(config, debug, std::env::var("RUST_LOG").ok().as_deref());
+    let filter = build_filter(
+        config.level,
+        debug,
+        std::env::var("RUST_LOG").ok().as_deref(),
+    );
     let max_level = filter.filter();
     let file = match &config.file {
         Some(path) => Some(Mutex::new(RotatingFile::open(
             path.clone(),
-            config.max_size_mb.saturating_mul(1024 * 1024),
-            config.max_files,
+            LOG_FILE_MAX_BYTES,
+            LOG_FILE_BACKUPS,
         )?)),
         None => None,
     };
-    let use_color = resolve_color(config.color, config.format, io::stderr().is_terminal());
+    let use_color = config.format == LogFormat::Text
+        && io::stderr().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none();
     let logger = ReqsignLogger {
         filter,
         format: config.format,
-        stderr: config.stderr,
         use_color,
         pid: std::process::id(),
         file,
@@ -137,37 +144,18 @@ pub(crate) fn emit_access(level: Level, entry: &AccessLogEntry<'_>) {
     }
 }
 
-fn build_filter(config: &LogConfig, debug: bool, env_rust_log: Option<&str>) -> env_logger::Logger {
+fn build_filter(level: LevelFilter, debug: bool, env_rust_log: Option<&str>) -> env_logger::Logger {
     let level = if debug {
-        config.level.max(LevelFilter::Debug)
+        level.max(LevelFilter::Debug)
     } else {
-        config.level
+        level
     };
     let mut builder = Builder::new();
     builder.filter_level(level);
-    if let Some(directives) = config
-        .filter
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        builder.parse_filters(directives);
-    }
     if let Some(rust_log) = env_rust_log {
         builder.parse_filters(rust_log);
     }
     builder.build()
-}
-
-fn resolve_color(mode: LogColor, format: LogFormat, is_terminal: bool) -> bool {
-    if format != LogFormat::Text {
-        return false;
-    }
-    match mode {
-        LogColor::Always => true,
-        LogColor::Never => false,
-        LogColor::Auto => is_terminal && std::env::var_os("NO_COLOR").is_none(),
-    }
 }
 
 fn install_panic_hook() {
@@ -214,7 +202,6 @@ fn panic_payload<'a>(info: &'a std::panic::PanicHookInfo<'a>) -> &'a str {
 struct ReqsignLogger {
     filter: env_logger::Logger,
     format: LogFormat,
-    stderr: bool,
     use_color: bool,
     pid: u32,
     file: Option<Mutex<RotatingFile>>,
@@ -222,14 +209,14 @@ struct ReqsignLogger {
 
 impl ReqsignLogger {
     fn write_outputs(&self, plain_line: &[u8], colored_line: Option<&[u8]>) {
-        if self.stderr {
+        {
             let mut stderr = io::stderr().lock();
             let _ = stderr.write_all(colored_line.unwrap_or(plain_line));
         }
         if let Some(file) = &self.file
             && let Ok(mut guard) = file.lock()
         {
-            guard.write_line(plain_line, self.stderr);
+            guard.write_line(plain_line);
         }
     }
 
@@ -299,9 +286,7 @@ impl Log for ReqsignLogger {
     }
 
     fn flush(&self) {
-        if self.stderr {
-            let _ = io::stderr().flush();
-        }
+        let _ = io::stderr().flush();
         if let Some(file) = &self.file
             && let Ok(mut guard) = file.lock()
         {
@@ -582,14 +567,14 @@ impl RotatingFile {
         })
     }
 
-    fn write_line(&mut self, bytes: &[u8], stderr_enabled: bool) {
+    fn write_line(&mut self, bytes: &[u8]) {
         if self.file.is_none() {
             if self.last_reopen_attempt.elapsed() < REOPEN_RETRY_INTERVAL {
                 return;
             }
             self.last_reopen_attempt = Instant::now();
             if let Err(err) = self.reopen() {
-                self.report_failure(&err, stderr_enabled);
+                self.report_failure(&err);
                 return;
             }
         }
@@ -604,7 +589,7 @@ impl RotatingFile {
             && self.current_size.saturating_add(bytes.len() as u64) > self.max_bytes
             && let Err(err) = self.rotate()
         {
-            self.report_failure(&err, stderr_enabled);
+            self.report_failure(&err);
         }
 
         let Some(file) = self.file.as_mut() else {
@@ -622,7 +607,7 @@ impl RotatingFile {
                     self.file_id = None;
                 }
                 self.last_reopen_attempt = Instant::now();
-                self.report_failure(&err, stderr_enabled);
+                self.report_failure(&err);
             }
         }
     }
@@ -726,15 +711,13 @@ impl RotatingFile {
         result
     }
 
-    fn report_failure(&mut self, error: &dyn fmt::Display, stderr_enabled: bool) {
+    fn report_failure(&mut self, error: &dyn fmt::Display) {
         if !self.reported_failure {
-            if stderr_enabled {
-                let _ = writeln!(
-                    io::stderr(),
-                    "[logging] Could not write to log file {}: {error}",
-                    self.path.display()
-                );
-            }
+            let _ = writeln!(
+                io::stderr(),
+                "[logging] Could not write to log file {}: {error}",
+                self.path.display()
+            );
             self.reported_failure = true;
         }
     }
@@ -912,13 +895,8 @@ mod tests {
     }
 
     #[test]
-    fn filter_precedence_respects_config_filter_debug_and_rust_log() {
-        let cfg = LogConfig {
-            level: LevelFilter::Info,
-            filter: Some("access=warn,session=debug".into()),
-            ..LogConfig::default()
-        };
-        let filter = build_filter(&cfg, false, None);
+    fn rust_log_sets_target_filters_and_overrides_the_default_level() {
+        let filter = build_filter(LevelFilter::Info, false, Some("access=warn,session=debug"));
         assert!(
             filter.enabled(
                 &Metadata::builder()
@@ -952,8 +930,7 @@ mod tests {
             )
         );
 
-        // RUST_LOG overrides config.filter
-        let overridden = build_filter(&cfg, true, Some("error,access=info"));
+        let overridden = build_filter(LevelFilter::Info, true, Some("error,access=info"));
         assert!(
             !overridden.enabled(
                 &Metadata::builder()
@@ -995,7 +972,7 @@ mod tests {
 
         for i in 0..6 {
             let line = format!("line-{i:02}-0123456789abcdef0123456789\n");
-            sink.write_line(line.as_bytes(), false);
+            sink.write_line(line.as_bytes());
         }
         sink.flush();
 
@@ -1014,12 +991,12 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("reqsign.log");
         let mut sink = RotatingFile::open(path.clone(), 0, 0).unwrap();
-        sink.write_line(b"before-logrotate\n", false);
+        sink.write_line(b"before-logrotate\n");
 
         let moved = dir.path().join("reqsign.log.moved");
         fs::rename(&path, &moved).unwrap();
         sink.sync_external_file_state();
-        sink.write_line(b"after-logrotate\n", false);
+        sink.write_line(b"after-logrotate\n");
         sink.flush();
 
         assert_eq!(fs::read_to_string(&moved).unwrap(), "before-logrotate\n");

@@ -12,7 +12,7 @@ use subtle::ConstantTimeEq;
 
 use crate::backend::android::AndroidBackend;
 use crate::backend::{BackendError, BackendRegistry, RegisterInput, SignBackend, SignInput};
-use crate::config::{AccountPolicy, LogConfig, ProtocolConfig, ServerConfig, ServiceConfig};
+use crate::config::{AccountPolicy, ProtocolConfig, ServerConfig, ServiceConfig};
 use crate::crypto::{crypt, hex};
 use crate::qsec::jni_impl::SsoPacket;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -127,7 +127,6 @@ pub(crate) fn run_server(
     let server_key = config.key.clone();
     serve(
         &config.server,
-        &config.log,
         auth_mode,
         registry.len(),
         move |request, access| {
@@ -148,7 +147,6 @@ pub(crate) fn run_server(
 
 fn serve(
     config: &ServerConfig,
-    logging: &LogConfig,
     auth_mode: &str,
     backend_count: usize,
     route: impl Fn(&HttpRequest, &mut access::Context) -> (u16, Vec<u8>) + Send + Sync + 'static,
@@ -163,16 +161,12 @@ fn serve(
     let num_workers = config.workers.max(4);
 
     log::info!(target: "server",
-        "reqsign v{} listening on http://{} (workers={}, backends={}, auth={}, log_format={}, access_log={}, health_log={}, slow_ms={})",
+        "reqsign v{} listening on http://{} (workers={}, backends={}, auth={})",
         env!("CARGO_PKG_VERSION"),
         listener.local_addr()?,
         num_workers,
         backend_count,
         auth_mode,
-        logging.format.as_str(),
-        logging.access,
-        logging.access && logging.health,
-        logging.slow_ms,
     );
 
     listener.set_nonblocking(true)?;
@@ -190,14 +184,13 @@ fn serve(
         let route = Arc::clone(&route);
         let return_to_poll = return_to_poll.clone();
         let wake = Arc::clone(&wake);
-        let logging = logging.clone();
         std::thread::Builder::new()
             .name(format!("http-worker-{}", i))
             .spawn(move || {
                 let mut tmp = [0; 4096];
                 loop {
                     let mut connection = queue.next();
-                    if handle_request(&mut connection, &mut tmp, &logging, &*route)
+                    if handle_request(&mut connection, &mut tmp, &*route)
                         && (return_to_poll.send(connection).is_err() || wake.wake().is_err())
                     {
                         break;
@@ -381,10 +374,9 @@ impl IdleConnections {
 fn handle_request(
     connection: &mut Connection,
     tmp: &mut [u8; 4096],
-    logging: &LogConfig,
     route: &impl Fn(&HttpRequest, &mut access::Context) -> (u16, Vec<u8>),
 ) -> bool {
-    let mut request_log = access::RequestLog::new(logging, connection.peer, connection.queued_at);
+    let mut request_log = access::RequestLog::new(connection.peer, connection.queued_at);
     let stream = &mut connection.stream;
     let mut reader = RequestReader {
         stream,

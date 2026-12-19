@@ -240,61 +240,20 @@ pub enum LogFormat {
     Json,
 }
 
-impl LogFormat {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Json => "json",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LogColor {
-    #[default]
-    Auto,
-    Always,
-    Never,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LogConfig {
     pub level: log::LevelFilter,
-    /// Optional per-component filter directives (same syntax as `RUST_LOG`).
-    pub filter: Option<String>,
-    /// Output format (`text` or `json`).
     pub format: LogFormat,
-    /// ANSI color mode for stderr in text format (`auto`, `always`, or `never`).
-    pub color: LogColor,
-    /// Emit logs to stderr. May be disabled when `file` is configured.
-    pub stderr: bool,
-    pub access: bool,
-    pub health: bool,
-    /// Warn on requests taking at least this many milliseconds (0 disables).
-    pub slow_ms: u64,
     pub file: Option<PathBuf>,
-    /// Rotate the log file once it reaches this size in MiB (0 disables built-in rotation).
-    pub max_size_mb: u64,
-    /// Maximum number of rotated backup files (`<file>.1` .. `<file>.N`) to retain.
-    pub max_files: usize,
 }
 
 impl Default for LogConfig {
     fn default() -> Self {
         Self {
             level: log::LevelFilter::Info,
-            filter: None,
             format: LogFormat::Text,
-            color: LogColor::Auto,
-            stderr: true,
-            access: true,
-            health: false,
-            slow_ms: 2000,
             file: None,
-            max_size_mb: 50,
-            max_files: 5,
         }
     }
 }
@@ -374,9 +333,6 @@ impl ServiceConfig {
             && file.as_os_str().is_empty()
         {
             bail!("log.file must not be empty");
-        }
-        if !self.log.stderr && self.log.file.is_none() && self.log.level != log::LevelFilter::Off {
-            bail!("log.stderr cannot be false when log.file is unset");
         }
         Ok(())
     }
@@ -931,16 +887,8 @@ wrapper = "wrapper.node"
         let raw = r#"
 [log]
 level = "debug"
-filter = "access=warn,session=info"
 format = "json"
-color = "never"
-stderr = false
-access = true
-health = true
-slow_ms = 750
 file = "logs/reqsign.log"
-max_size_mb = 25
-max_files = 3
 "#;
         let parsed: ServiceFile = toml::from_str(raw).unwrap();
         let resolved = parsed
@@ -949,34 +897,36 @@ max_files = 3
         resolved.service.validate().unwrap();
         let log = &resolved.service.log;
         assert_eq!(log.level, log::LevelFilter::Debug);
-        assert_eq!(log.filter.as_deref(), Some("access=warn,session=info"));
         assert_eq!(log.format, LogFormat::Json);
-        assert_eq!(log.color, LogColor::Never);
-        assert!(!log.stderr);
-        assert!(log.health);
-        assert_eq!(log.slow_ms, 750);
         assert_eq!(
             log.file.as_deref(),
             Some(Path::new("/srv/reqsign/logs/reqsign.log"))
         );
-        assert_eq!(log.max_size_mb, 25);
-        assert_eq!(log.max_files, 3);
 
-        // Reject stderr=false with no file when level != off
-        let mut no_sink = ServiceConfig::default();
-        no_sink.log.stderr = false;
-        assert!(no_sink.validate().is_err());
-
-        // Allow stderr=false with no file when level == off
-        no_sink.log.level = log::LevelFilter::Off;
-        assert!(no_sink.validate().is_ok());
-
-        // Reject empty file path
-        let empty_file: ServiceFile = toml::from_str("[log]\nfile = \"\"\n").unwrap();
+        let empty_file: ServiceFile = toml::from_str("[log]\nfile = ''").unwrap();
         assert!(
             empty_file
                 .validate_and_resolve(Path::new("/srv/reqsign"), "config.toml")
                 .is_err()
         );
+        for (field, value) in [
+            ("color", "'never'"),
+            ("filter", "'access=off'"),
+            ("stderr", "false"),
+            ("access", "false"),
+            ("health", "true"),
+            ("slow_ms", "10"),
+            ("max_size_mb", "100"),
+            ("max_files", "3"),
+        ] {
+            let raw = format!("[log]\n{field} = {value}");
+            let error = toml::from_str::<ServiceFile>(&raw).err().unwrap();
+            assert!(
+                error
+                    .message()
+                    .contains(&format!("unknown field `{field}`")),
+                "{error}"
+            );
+        }
     }
 }

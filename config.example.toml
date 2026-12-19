@@ -17,25 +17,10 @@ workers = 16
 
 [log]
 level = "info"
-# Optional per-component filter directives (overridden by RUST_LOG when set).
-# filter = "access=warn,session=debug"
 # Output format: "text" (default) or "json" (JSON Lines).
 format = "text"
-# ANSI color mode on stderr in text format: "auto", "always", or "never".
-color = "auto"
-# Write logs to stderr. May be set to false when `file` is configured.
-stderr = true
-access = true
-# Include successful GET /health and GET /ping in the access log.
-health = false
-# Warn and tag requests whose total duration reaches or exceeds this threshold in ms (0 disables).
-slow_ms = 2000
 # Append log output to a file as well as stderr. Relative to this config file.
 # file = "logs/reqsign.log"
-# Rotate the log file once it reaches this size in MiB (0 disables built-in rotation).
-max_size_mb = 50
-# Number of rotated backup files (`<file>.1` .. `<file>.N`) to retain.
-max_files = 5
 
 # Unified multi-platform, multi-version signing instances.
 # Each entry defines a unique `name` and one local signing source (`apk`, `base_path`, `ipa`, `wrapper`, or `installer`).

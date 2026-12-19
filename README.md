@@ -152,27 +152,17 @@ PC installers are extracted directly to obtain `package.json` and `wrapper.node`
 
 ## Logging
 
-Service logs include a UTC timestamp, severity, component, process ID, and request ID (`req=<id>`) while handling HTTP requests (including across ARM64 native worker processes). Startup logs report instance readiness, installer extraction or cache hits, and the HTTP listener configuration. Runtime logs cover session lifecycle, backend errors/timeouts, native worker exit status/signals, and thread panics.
-
 ```toml
 [log]
 level = "info"
-# filter = "access=warn,session=debug"
-format = "text"     # "text" or "json"
-color = "auto"      # "auto", "always", or "never" (stderr only; files never include ANSI escapes)
-stderr = true       # may be set to false when `file` is configured
-access = true
-health = false
-slow_ms = 2000      # warn when total request duration >= slow_ms (0 disables)
+format = "text"
 # file = "logs/reqsign.log"
-max_size_mb = 50    # rotate when the file reaches this size in MiB (0 disables)
-max_files = 5       # rotated backups to keep (<file>.1 .. <file>.N)
 ```
 
-- `level` accepts `off`, `error`, `warn`, `info`, `debug`, and `trace`. `--debug` and the top-level `debug = true` raise the default level to at least `debug`. Optional `filter` sets per-component rules in `config.toml`; `RUST_LOG` (e.g. `RUST_LOG=info,access=warn`) overrides both. CLI flags `--log-level`, `--log-format`, and `--log-file` override the corresponding settings.
-- Logs go to stderr by default (colored automatically on TTYs unless `NO_COLOR` is set or `color = "never"`). Set `file` to also append to a file with built-in size-based rotation and automatic reopen after external `logrotate` or multi-process rotation. Relative paths resolve against the config file directory.
+- `level` accepts `off`, `error`, `warn`, `info`, `debug`, and `trace`. `--debug` and the top-level `debug = true` raise the default level to at least `debug`. Use `RUST_LOG=info,access=warn` to override levels by target. CLI flags `--log-level`, `--log-format`, and `--log-file` override the corresponding settings.
+- Logs go to stderr. Text output on a terminal uses colors unless `NO_COLOR` is set. Set `file` to also write to a file with 50 MiB rotation and five backups. Relative log paths resolve against the config file directory.
 - With `format = "json"`, logs are emitted as single-line JSON objects (JSON Lines) with native structured fields on `access` entries. In `text` format, control characters and newlines are escaped to prevent log injection.
-- With `access = true`, entries include the request ID, TCP peer, method, path, HTTP status, application code, selected instance, account UIN and command (or energy `data`) when available, body sizes, queue and total durations, response write status, slow flag, and error summary on failures. Queries, authentication headers, and raw bodies are omitted. Successful `GET /health` and `GET /ping` probes are included when `health = true`.
+- Access logs include the request ID, route, status, selected instance, account and command when available, body sizes, timings, and errors. Requests lasting at least two seconds generate a warning. Successful health probes under two seconds are skipped.
 
 ## HTTP API Reference
 
