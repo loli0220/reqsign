@@ -466,8 +466,22 @@ fn random_uuid_v4_upper() -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     format!(
         "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
-        b[14], b[15]
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
     )
 }
 
@@ -4063,10 +4077,10 @@ fn dispatch_objc_msg_send(
                 _ => 0,
             },
             SyntheticObj::Null => 0,
-            SyntheticObj::Singleton(name) => dispatch_singleton_method(ctx, uc, &name, &sel, a),
-            SyntheticObj::IosDelegate => {
-                dispatch_ios_delegate_method(ctx, uc, &sel, a, tail_call)
+            SyntheticObj::Singleton(name) => {
+                dispatch_singleton_method(ctx, uc, &name, &sel, a)
             }
+            SyntheticObj::IosDelegate => dispatch_ios_delegate_method(ctx, uc, &sel, a, tail_call),
         };
     }
 
@@ -5107,27 +5121,49 @@ fn simple_format_c(uc: &UcArm64, fmt: &str, args: &[u64]) -> String {
         }
         // Parse flags/width/precision/length
         let mut zero_pad = false;
+        let mut left_align = false;
         let mut width: usize = 0;
         while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
             if bytes[i] == b'0' {
                 zero_pad = true;
+            } else if bytes[i] == b'-' {
+                left_align = true;
             }
             i += 1;
         }
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            width = width * 10 + (bytes[i] - b'0') as usize;
+        if i < bytes.len() && bytes[i] == b'*' {
+            width = args.get(arg_idx).copied().unwrap_or(0) as usize;
+            arg_idx += 1;
             i += 1;
-        }
-        if i < bytes.len() && bytes[i] == b'.' {
-            i += 1;
+        } else {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
+                width = width.saturating_mul(10) + (bytes[i] - b'0') as usize;
                 i += 1;
             }
         }
+        let mut precision: Option<usize> = None;
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'*' {
+                precision = Some(args.get(arg_idx).copied().unwrap_or(0) as usize);
+                arg_idx += 1;
+                i += 1;
+            } else {
+                let mut p = 0usize;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    p = p.saturating_mul(10) + (bytes[i] - b'0') as usize;
+                    i += 1;
+                }
+                precision = Some(p);
+            }
+        }
         let mut is_long = false;
+        let mut is_short = 0u8;
         while i < bytes.len() && matches!(bytes[i], b'l' | b'h' | b'z' | b'j' | b't') {
-            if matches!(bytes[i], b'l' | b'z') {
+            if matches!(bytes[i], b'l' | b'z' | b'j' | b't') {
                 is_long = true;
+            } else if bytes[i] == b'h' {
+                is_short = is_short.saturating_add(1);
             }
             i += 1;
         }
@@ -5138,47 +5174,99 @@ fn simple_format_c(uc: &UcArm64, fmt: &str, args: &[u64]) -> String {
         i += 1;
         let v = args.get(arg_idx).copied().unwrap_or(0);
         arg_idx += 1;
+        let is_int_spec = matches!(spec, b'd' | b'i' | b'u' | b'x' | b'X' | b'o');
+        let apply_int_prec = |prefix: &str, digits: String, is_zero: bool| -> String {
+            if let Some(p) = precision {
+                if p == 0 && is_zero {
+                    return prefix.to_string();
+                }
+                if digits.len() < p {
+                    let mut s = String::with_capacity(prefix.len() + p);
+                    s.push_str(prefix);
+                    for _ in 0..(p - digits.len()) {
+                        s.push('0');
+                    }
+                    s.push_str(&digits);
+                    return s;
+                }
+            }
+            if prefix.is_empty() {
+                digits
+            } else {
+                format!("{prefix}{digits}")
+            }
+        };
         let piece = match spec {
             b'd' | b'i' => {
-                if is_long {
-                    format!("{}", v as i64)
+                let signed = if is_long {
+                    v as i64
+                } else if is_short >= 2 {
+                    v as i8 as i64
+                } else if is_short == 1 {
+                    v as i16 as i64
                 } else {
-                    format!("{}", v as i32)
-                }
+                    v as i32 as i64
+                };
+                let (prefix, mag) = if signed < 0 {
+                    ("-", signed.unsigned_abs())
+                } else {
+                    ("", signed as u64)
+                };
+                apply_int_prec(prefix, format!("{mag}"), mag == 0)
             }
-            b'u' => {
-                if is_long {
-                    format!("{v}")
+            b'u' | b'x' | b'X' | b'o' => {
+                let val = if is_long {
+                    v
+                } else if is_short >= 2 {
+                    v as u8 as u64
+                } else if is_short == 1 {
+                    v as u16 as u64
                 } else {
-                    format!("{}", v as u32)
-                }
-            }
-            b'x' => {
-                if is_long {
-                    format!("{v:x}")
-                } else {
-                    format!("{:x}", v as u32)
-                }
-            }
-            b'X' => {
-                if is_long {
-                    format!("{v:X}")
-                } else {
-                    format!("{:X}", v as u32)
-                }
+                    v as u32 as u64
+                };
+                let digits = match spec {
+                    b'u' => format!("{val}"),
+                    b'x' => format!("{val:x}"),
+                    b'X' => format!("{val:X}"),
+                    _ => format!("{val:o}"),
+                };
+                apply_int_prec("", digits, val == 0)
             }
             b'p' => format!("{v:#x}"),
             b'c' => ((v as u8) as char).to_string(),
-            b's' => uc.read_cstr(v, 4096).unwrap_or_default(),
+            b's' => {
+                let s = uc.read_cstr(v, 4096).unwrap_or_default();
+                if let Some(p) = precision {
+                    s.chars().take(p).collect()
+                } else {
+                    s
+                }
+            }
             _ => String::new(),
         };
         if width > piece.len() {
-            let pad_ch = if zero_pad { '0' } else { ' ' };
-            for _ in 0..(width - piece.len()) {
-                out.push(pad_ch);
+            let effective_zero = zero_pad && !left_align && !(is_int_spec && precision.is_some());
+            let pad_ch = if effective_zero { '0' } else { ' ' };
+            if left_align {
+                out.push_str(&piece);
+                for _ in 0..(width - piece.len()) {
+                    out.push(' ');
+                }
+            } else if effective_zero && piece.starts_with('-') {
+                out.push('-');
+                for _ in 0..(width - piece.len()) {
+                    out.push('0');
+                }
+                out.push_str(&piece[1..]);
+            } else {
+                for _ in 0..(width - piece.len()) {
+                    out.push(pad_ch);
+                }
+                out.push_str(&piece);
             }
+        } else {
+            out.push_str(&piece);
         }
-        out.push_str(&piece);
     }
     out
 }

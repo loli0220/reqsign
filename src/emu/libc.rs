@@ -928,11 +928,12 @@ fn format_printf(uc: &Dynarmic, fmt: &str, va: &mut VaReader<'_>) -> String {
             }
         }
         let mut is_long = 0u8;
+        let mut is_short = 0u8;
         while i < bytes.len() {
             match bytes[i] {
                 b'l' => is_long = is_long.saturating_add(1),
                 b'z' | b't' | b'j' => is_long = 2,
-                b'h' => {}
+                b'h' => is_short = is_short.saturating_add(1),
                 _ => break,
             }
             i += 1;
@@ -947,6 +948,28 @@ fn format_printf(uc: &Dynarmic, fmt: &str, va: &mut VaReader<'_>) -> String {
                 va.next_u64()
             } else {
                 va.next_word()
+            }
+        };
+        let is_int_spec = matches!(spec, b'd' | b'i' | b'u' | b'x' | b'X' | b'o');
+        let apply_int_prec = |prefix: &str, digits: String, is_zero: bool| -> String {
+            if let Some(p) = precision {
+                if p == 0 && is_zero {
+                    return prefix.to_string();
+                }
+                if digits.len() < p {
+                    let mut s = String::with_capacity(prefix.len() + p);
+                    s.push_str(prefix);
+                    for _ in 0..(p - digits.len()) {
+                        s.push('0');
+                    }
+                    s.push_str(&digits);
+                    return s;
+                }
+            }
+            if prefix.is_empty() {
+                digits
+            } else {
+                format!("{prefix}{digits}")
             }
         };
         let piece = match spec {
@@ -966,45 +989,40 @@ fn format_printf(uc: &Dynarmic, fmt: &str, va: &mut VaReader<'_>) -> String {
             }
             b'd' | b'i' => {
                 let v = read_int(va);
-                if is_long >= 2 || (is_long == 1 && uc.abi() == ArmAbi::Arm64) {
-                    format!("{}", v as i64)
+                let signed = if is_long >= 2 || (is_long == 1 && uc.abi() == ArmAbi::Arm64) {
+                    v as i64
+                } else if is_short >= 2 {
+                    v as i8 as i64
+                } else if is_short == 1 {
+                    v as i16 as i64
                 } else {
-                    format!("{}", v as i32)
-                }
-            }
-            b'u' => {
-                let v = read_int(va);
-                if is_long >= 2 || (is_long == 1 && uc.abi() == ArmAbi::Arm64) {
-                    format!("{}", v)
-                } else {
-                    format!("{}", v as u32)
-                }
-            }
-            b'x' => {
-                let v = read_int(va);
-                let core = if is_long >= 2 || (is_long == 1 && uc.abi() == ArmAbi::Arm64) {
-                    format!("{:x}", v)
-                } else {
-                    format!("{:x}", v as u32)
+                    v as i32 as i64
                 };
-                if alt && v != 0 {
-                    format!("0x{core}")
+                let (prefix, mag) = if signed < 0 {
+                    ("-", signed.unsigned_abs())
                 } else {
-                    core
-                }
-            }
-            b'X' => {
-                let v = read_int(va);
-                let core = if is_long >= 2 || (is_long == 1 && uc.abi() == ArmAbi::Arm64) {
-                    format!("{:X}", v)
-                } else {
-                    format!("{:X}", v as u32)
+                    ("", signed as u64)
                 };
-                if alt && v != 0 {
-                    format!("0X{core}")
+                apply_int_prec(prefix, format!("{mag}"), mag == 0)
+            }
+            b'u' | b'x' | b'X' | b'o' => {
+                let v = read_int(va);
+                let val = if is_long >= 2 || (is_long == 1 && uc.abi() == ArmAbi::Arm64) {
+                    v
+                } else if is_short >= 2 {
+                    v as u8 as u64
+                } else if is_short == 1 {
+                    v as u16 as u64
                 } else {
-                    core
-                }
+                    v as u32 as u64
+                };
+                let (prefix, digits) = match spec {
+                    b'u' => ("", format!("{val}")),
+                    b'x' => (if alt && val != 0 { "0x" } else { "" }, format!("{val:x}")),
+                    b'X' => (if alt && val != 0 { "0X" } else { "" }, format!("{val:X}")),
+                    _ => (if alt && val != 0 { "0" } else { "" }, format!("{val:o}")),
+                };
+                apply_int_prec(prefix, digits, val == 0)
             }
             b'p' => format!("0x{:x}", va.next_word()),
             b'c' => ((va.next_word() & 0xFF) as u8 as char).to_string(),
@@ -1017,15 +1035,28 @@ fn format_printf(uc: &Dynarmic, fmt: &str, va: &mut VaReader<'_>) -> String {
         };
         if piece.len() < width {
             let pad = width - piece.len();
-            let ch = if zero_pad && !left_align { '0' } else { ' ' };
+            let effective_zero = zero_pad && !left_align && !(is_int_spec && precision.is_some());
             if left_align {
                 out.push_str(&piece);
                 for _ in 0..pad {
                     out.push(' ');
                 }
+            } else if effective_zero {
+                let prefix_len = if piece.starts_with("0x") || piece.starts_with("0X") {
+                    2
+                } else if piece.starts_with('-') {
+                    1
+                } else {
+                    0
+                };
+                out.push_str(&piece[..prefix_len]);
+                for _ in 0..pad {
+                    out.push('0');
+                }
+                out.push_str(&piece[prefix_len..]);
             } else {
                 for _ in 0..pad {
-                    out.push(ch);
+                    out.push(' ');
                 }
                 out.push_str(&piece);
             }
