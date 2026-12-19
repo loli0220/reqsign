@@ -2,3 +2,7 @@
 /config.toml
 /examples
 *.apk
+*.dmg
+*.ipa
+*.deb
+*.exe
