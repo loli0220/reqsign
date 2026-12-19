@@ -6,9 +6,8 @@ info:
     QSign and Lagrange V2 interfaces for the backends loaded by reqsign.
 
     Both interfaces share the same API key. The server reads it from `--key`, then
-    `REQSIGN_KEY`, then the `key` setting. With a key configured, top-level GET /
-    returns health status without credentials and includes version and instance
-    details when the credentials are valid. Other endpoints require valid credentials.
+    `REQSIGN_KEY`, then the `key` setting. GET / is a public health check. When
+    a key is configured, instance discovery and signing require valid credentials.
     QSign accepts a Bearer token, X-API-Key, or a `key` query or body field, in that
     order. Lagrange V2 accepts either header, with Authorization taking precedence.
 
@@ -54,19 +53,11 @@ paths:
   /:
     get:
       tags: [Discovery]
-      operationId: getServerInfo
-      summary: Check server health and get version information when authorized
-      description: |
-        With an API key configured, missing or invalid credentials return only health
-        status. Valid credentials, or a deployment with authentication disabled, also
-        return the reqsign version, versions grouped by QQ package name, and details
-        for the default instance. Supply instance to scope the details and the version
-        list to that instance.
-      parameters:
-        - $ref: '#/components/parameters/Instance'
+      operationId: getHealth
+      summary: Check server health
+      security: []
       responses:
-        '200': { $ref: '#/components/responses/RootInfo' }
-        '404': { $ref: '#/components/responses/QSignNotFound' }
+        '200': { $ref: '#/components/responses/Health' }
   /instances/{instanceName}/:
     parameters:
       - $ref: '#/components/parameters/InstancePath'
@@ -76,14 +67,14 @@ paths:
       summary: Get the selected instance's health, versions, and runtime counters
       description: Requires valid credentials when an API key is configured.
       responses:
-        '200': { $ref: '#/components/responses/ServerInfo' }
+        '200': { $ref: '#/components/responses/InstanceStatus' }
         '401': { $ref: '#/components/responses/QSignUnauthorized' }
         '404': { $ref: '#/components/responses/QSignNotFound' }
   /instances:
     get:
       tags: [Discovery]
       operationId: listInstances
-      summary: List configured QSign instances and their capabilities
+      summary: Get the reqsign version and list configured QSign instances
       responses:
         '200': { $ref: '#/components/responses/Instances' }
         '401': { $ref: '#/components/responses/QSignUnauthorized' }
@@ -744,27 +735,22 @@ components:
           schema: { $ref: '#/components/schemas/AttachRequest' }
         application/x-www-form-urlencoded: *attachBody
   responses:
-    RootInfo:
-      description: Public health status, authorized server information, or a QSign application error.
+    Health:
+      description: Server health and resident memory.
       headers:
         Cache-Control:
-          description: Requests to the root may have a different response depending on their credentials.
+          description: Serve a fresh health reading.
           schema: { const: no-store }
       content:
         application/json:
           schema:
-            oneOf:
-              - $ref: '#/components/schemas/QSignFailure'
-              - allOf:
-                  - $ref: '#/components/schemas/QSignSuccess'
-                  - properties:
-                      data:
-                        oneOf:
-                          - $ref: '#/components/schemas/HealthStatus'
-                          - $ref: '#/components/schemas/ServerInfo'
+            allOf:
+              - $ref: '#/components/schemas/QSignSuccess'
+              - properties:
+                  data: { $ref: '#/components/schemas/HealthStatus' }
           example: { code: 0, msg: ok, data: { status: healthy, rss_kb: 32768 } }
-    ServerInfo:
-      description: Server counters and metadata for the selected backend, or a QSign application error.
+    InstanceStatus:
+      description: Runtime counters and protocol metadata for the selected backend, or a QSign application error.
       content:
         application/json:
           schema:
@@ -773,9 +759,9 @@ components:
               - allOf:
                   - $ref: '#/components/schemas/QSignSuccess'
                   - properties:
-                      data: { $ref: '#/components/schemas/ServerInfo' }
+                      data: { $ref: '#/components/schemas/InstanceStatus' }
     Instances:
-      description: Default instance name and metadata for each configured backend.
+      description: The reqsign version, default instance name, and metadata for each configured backend.
       content:
         application/json:
           schema:
@@ -784,8 +770,9 @@ components:
               - properties:
                   data:
                     type: object
-                    required: [default, instances]
+                    required: [version, default, instances]
                     properties:
+                      version: { type: string, description: reqsign server version. }
                       default: { type: [string, 'null'] }
                       instances:
                         type: array
@@ -1113,8 +1100,9 @@ components:
       allOf:
         - $ref: '#/components/schemas/InstanceIdentity'
         - type: object
-          required: [protocol]
+          required: [version, protocol]
           properties:
+            version: { type: string, description: QQ version with build code when available. }
             protocol: { $ref: '#/components/schemas/Protocol' }
     HealthStatus:
       type: object
@@ -1123,7 +1111,7 @@ components:
       properties:
         status: { const: healthy }
         rss_kb: { type: integer, minimum: 0, description: Zero when resident memory is unavailable. }
-    ServerInfo:
+    InstanceStatus:
       type: object
       required:
         [status, version, versions, platform, engine, protocol, pid, uptime_secs,
@@ -1133,7 +1121,7 @@ components:
         version: { type: string, description: reqsign server version. }
         versions:
           type: object
-          description: Loaded QQ versions grouped by package name.
+          description: QQ builds for this instance grouped by package name.
           additionalProperties:
             type: array
             items: { type: string }

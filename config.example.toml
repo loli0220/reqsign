@@ -1,4 +1,4 @@
-# Shared API secret key. GET / returns health status without credentials and version details with a valid key.
+# Shared API secret key for instance discovery and signing. GET / is public.
 # Precedence: --key, then the REQSIGN_KEY environment variable, then this setting.
 key = ""
 auto_register = true

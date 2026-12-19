@@ -230,7 +230,7 @@ fn route_request_enforces_auth_on_protected_routes() {
 }
 
 #[test]
-fn root_shows_health_publicly_and_versions_to_authorized_requests() {
+fn root_returns_only_health_and_instances_list_versions() {
     use crate::backend::{Platform, tests::DummyBackend};
 
     let mut registry = BackendRegistry::new();
@@ -245,7 +245,7 @@ fn root_shows_health_publicly_and_versions_to_authorized_requests() {
                 Platform::Linux,
                 version,
                 code,
-                name,
+                version,
             ))
             .unwrap();
     }
@@ -260,45 +260,46 @@ fn root_shows_health_publicly_and_versions_to_authorized_requests() {
         (status, serde_json::from_slice::<Value>(&body).unwrap())
     };
     let key = "top-secret";
-    for (target, headers) in [
-        ("/", &[][..]),
-        ("/?instance=missing", &[][..]),
-        ("/?key=top-secret", &[("Authorization", "Bearer wrong")][..]),
+    let authorized = [("Authorization", "Bearer top-secret")];
+    for (target, headers, server_key) in [
+        ("/", &[][..], key),
+        ("/", &[][..], ""),
+        ("/", authorized.as_slice(), key),
+        ("/?key=top-secret", &[][..], key),
+        ("/?instance=linux-next", authorized.as_slice(), key),
+        ("/?instance=missing", authorized.as_slice(), key),
+        ("/", &[("Authorization", "Bearer wrong")][..], key),
     ] {
-        let (status, data) = send(target, headers, key);
+        let (status, data) = send(target, headers, server_key);
         assert_eq!(status, 200);
         assert_eq!(data["code"], 0);
+        assert_eq!(data["msg"], "ok");
         assert_eq!(data["data"]["status"], "healthy");
         assert!(data["data"]["rss_kb"].is_u64());
         assert_eq!(data["data"].as_object().unwrap().len(), 2);
     }
 
-    let authorized = [("Authorization", "Bearer top-secret")];
-    for (target, headers, server_key) in [
-        ("/", authorized.as_slice(), key),
-        ("/?key=top-secret", &[][..], key),
-        ("/", &[][..], ""),
-    ] {
-        let (status, data) = send(target, headers, server_key);
-        assert_eq!(status, 200);
-        assert_eq!(data["data"]["status"], "healthy");
-        assert_eq!(data["data"]["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(data["data"]["protocol"]["version"], "3.2.33");
-        assert_eq!(
-            data["data"]["versions"],
-            json!({"com.tencent.test": ["3.2.33-52892", "3.2.34-53000"]})
-        );
-    }
-    for target in ["/instances/linux-next/", "/?instance=linux-next"] {
-        let (status, data) = send(target, &authorized, key);
-        assert_eq!(status, 200);
-        assert_eq!(data["data"]["protocol"]["version"], "3.2.34");
-        assert_eq!(
-            data["data"]["versions"],
-            json!({"com.tencent.test": ["3.2.34-53000"]})
-        );
-    }
-    assert_eq!(send("/?instance=missing", &authorized, key).0, 404);
+    assert_eq!(send("/instances", &[], key).0, 401);
+    let (status, listing) = send("/instances", &authorized, key);
+    assert_eq!(status, 200);
+    assert_eq!(listing["data"]["version"], env!("CARGO_PKG_VERSION"));
+    let instances = listing["data"]["instances"].as_array().unwrap();
+    assert_eq!(instances.len(), 3);
+    assert_eq!(instances[0]["name"], "linux");
+    assert_eq!(instances[1]["name"], "linux-copy");
+    assert_eq!(instances[1]["version"], "3.2.33-52892");
+    assert_eq!(instances[2]["version"], "3.2.34-53000");
+    assert_eq!(instances[2]["protocol"]["code"], "53000");
+
+    let (status, named) = send("/instances/linux-next/", &authorized, key);
+    assert_eq!(status, 200);
+    assert_eq!(
+        named["data"]["versions"],
+        json!({"com.tencent.test": ["3.2.34-53000"]})
+    );
+    assert_eq!(named["data"]["protocol"]["version"], "3.2.34");
+    assert!(named["data"]["total_requests"].is_u64());
+    assert_eq!(send("/instances/missing/", &authorized, key).0, 404);
     for path in ["/health", "/ping", "/ver"] {
         assert_eq!(send(path, &authorized, key).0, 404);
         let named_path = format!("/instances/linux{path}");

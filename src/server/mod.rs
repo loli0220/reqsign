@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
 
@@ -34,10 +34,10 @@ struct ApiResult<T: Serialize> {
 }
 
 #[derive(Serialize)]
-struct ApiInfo<'a> {
+struct InstanceStatus<'a> {
     status: &'static str,
-    version: &'a str,
-    versions: BTreeMap<&'a str, Vec<String>>,
+    version: &'static str,
+    versions: HashMap<&'a str, [String; 1]>,
     platform: &'a str,
     engine: &'a str,
     protocol: &'a ProtocolConfig,
@@ -178,13 +178,13 @@ fn route_request(
     access: &mut access::Context,
 ) -> (u16, Vec<u8>) {
     let method = req.method.as_str();
+    if (method, req.path.as_str()) == ("GET", "/") {
+        return health(access);
+    }
+
     let params = req.merged_params();
     if !is_request_authorized(req, params.as_ref().unwrap_or(&req.query), server_key) {
-        return if (method, req.path.as_str()) == ("GET", "/") {
-            health(access)
-        } else {
-            unauthorized_api_json()
-        };
+        return unauthorized_api_json();
     }
     let mut params = match params {
         Ok(params) => params,
@@ -245,7 +245,7 @@ fn route_request(
         }
         return match registry.resolve_instance(name, path, &params) {
             Some(backend) if (method, path) == ("GET", "/") => {
-                server_info(backend.as_ref(), std::slice::from_ref(backend), access)
+                instance_status(backend.as_ref(), access)
             }
             Some(backend) => dispatch_backend(method, path, &params, backend.as_ref(), access),
             None => (
@@ -266,6 +266,7 @@ fn route_request(
                     "path": format!("/instances/{}/", meta.name),
                     "platform": meta.platform.as_str(),
                     "engine": meta.engine,
+                    "version": meta.display_version(),
                     "capabilities": meta.capabilities,
                     "protocol": meta.protocol,
                 })
@@ -274,17 +275,11 @@ fn route_request(
         return ok_json(
             "success",
             json!({
+                "version": env!("CARGO_PKG_VERSION"),
                 "default": registry.default_backend().map(|b| &b.meta().name),
                 "instances": listing,
             }),
         );
-    }
-
-    if (method, path) == ("GET", "/") {
-        return match registry.default_backend() {
-            Some(backend) => server_info(backend.as_ref(), registry.all(), access),
-            None => health(access),
-        };
     }
 
     if registry.is_empty() {
@@ -333,29 +328,18 @@ fn dispatch_backend(
     route_backend(method, path, params, backend)
 }
 
-fn server_info(
-    backend: &dyn SignBackend,
-    backends: &[Arc<dyn SignBackend>],
-    access: &mut access::Context,
-) -> (u16, Vec<u8>) {
+fn instance_status(backend: &dyn SignBackend, access: &mut access::Context) -> (u16, Vec<u8>) {
     let meta = backend.meta();
     access.backend(&meta.name);
     backend.inc_requests();
     let stats = backend.stats();
-    let mut versions: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for backend in backends {
-        let meta = backend.meta();
-        let entries = versions.entry(&meta.protocol.package_name).or_default();
-        let version = meta.display_version();
-        if !entries.contains(&version) {
-            entries.push(version);
-        }
-    }
-
-    let info = ApiInfo {
+    let info = InstanceStatus {
         status: HEALTHY,
         version: env!("CARGO_PKG_VERSION"),
-        versions,
+        versions: HashMap::from([(
+            meta.protocol.package_name.as_str(),
+            [meta.display_version()],
+        )]),
         platform: meta.platform.as_str(),
         engine: meta.engine,
         protocol: &meta.protocol,
