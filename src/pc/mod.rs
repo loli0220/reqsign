@@ -127,6 +127,39 @@ pub fn detect_qua_near_wrapper(wrapper_path: &Path, platform: PcPlatform) -> Opt
     None
 }
 
+pub(crate) fn resolve_wrapper_qua(
+    wrapper_path: &Path,
+    platform: PcPlatform,
+    configured: Option<&str>,
+) -> Result<String> {
+    let Some(configured) = configured.filter(|qua| !qua.is_empty()) else {
+        return detect_qua_near_wrapper(wrapper_path, platform).with_context(|| {
+            format!(
+                "Could not auto-detect QUA near {}; specify `qua`",
+                wrapper_path.display()
+            )
+        });
+    };
+    let manifest_platform = match platform {
+        PcPlatform::Linux => "linux",
+        PcPlatform::Windows => "win32",
+        PcPlatform::Mac => "darwin",
+        _ => bail!("Expected a desktop QQ wrapper"),
+    };
+    let manifest_path = wrapper_path.with_file_name("package.json");
+    if let Ok(file) = File::open(&manifest_path)
+        && let Ok(manifest) = serde_json::from_reader::<_, installer::Manifest>(file)
+        && let Ok(detected) = manifest.qua(platform, manifest_platform)
+        && configured != detected
+    {
+        bail!(
+            "Configured QUA {configured:?} differs from QQ package QUA {detected:?} in {}",
+            manifest_path.display()
+        );
+    }
+    Ok(configured.to_owned())
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PcSignRequest<'a> {
     pub cmd: &'a str,
@@ -173,7 +206,8 @@ impl LocalPcSigner {
         }
     }
 
-    pub fn platform(&self) -> PcPlatform {
+    #[cfg(test)]
+    fn platform(&self) -> PcPlatform {
         match self {
             Self::Linux(_) => PcPlatform::Linux,
             Self::Windows(_) => PcPlatform::Windows,
@@ -220,6 +254,36 @@ mod tests {
     use crate::crypto::hex;
     use std::path::Path;
     use std::time::Instant;
+
+    #[test]
+    fn explicit_wrapper_qua_must_match_qq_manifest_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = dir.path().join("wrapper.node");
+        let manifest = dir.path().join("package.json");
+        let current = "V1_MAC_NQ_7.0.6_55723_GW_B";
+        let previous = "V1_MAC_NQ_7.0.5_55173_GW_B";
+        assert_eq!(
+            resolve_wrapper_qua(&wrapper, PcPlatform::Mac, Some(current)).unwrap(),
+            current
+        );
+        std::fs::write(
+            &manifest,
+            r#"{"name":"qq-chat","platform":"darwin","version":"7.0.6-55723"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_wrapper_qua(&wrapper, PcPlatform::Mac, None).unwrap(),
+            current
+        );
+        assert_eq!(
+            resolve_wrapper_qua(&wrapper, PcPlatform::Mac, Some(current)).unwrap(),
+            current
+        );
+        let message = resolve_wrapper_qua(&wrapper, PcPlatform::Mac, Some(previous))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains(current) && message.contains(previous));
+    }
 
     fn run_platform_fixture(label: &str, path: &str, expected_qua: &str) {
         let p = Path::new(path);

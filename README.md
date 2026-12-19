@@ -118,6 +118,8 @@ Every loaded instance is exposed on both the **QSign HTTP API** and the **Lagran
   - **Android**: point `protocol.signApiUrl` to `http://127.0.0.1:8080` (or `/instances/<name>`). Supports `/sign`, `/energy` (TLV 0x544), and `/get_tlv553` (TLV 0x553).
   - **PC (Linux / Windows / macOS)**: point `protocol.signApiUrl` to `http://127.0.0.1:8080` and set `protocol.pcLagrangeSignToken` to the configured API key.
 
+PC signing uses the full QUA of the client's active protocol build. For Mac 7.0.6-55723, use `V1_MAC_NQ_7.0.6_55723_GW_B`. The name of a saved login session directory has no effect on signing routes. If a signer is unavailable for a valid QUA, the V2 error lists any configured QUAs for the requested platform.
+
 ## API Key Authentication
 
 Protect all signing endpoints using constant-time key verification (keys must be printable ASCII without whitespace):

@@ -9,7 +9,7 @@ use crate::backend::{
     SignBackend, SignInput, SignOutput,
 };
 use crate::config::{AccountPolicy, ProtocolConfig, ServiceConfig};
-use crate::pc::{LocalPcSigner, PcPlatform, PcSignOutput, detect_qua_near_wrapper};
+use crate::pc::{LocalPcSigner, PcPlatform, PcSignOutput, resolve_wrapper_qua};
 use crate::qsec::jni_impl::{CallbackHandles, SsoPacket};
 
 fn map_pc_platform(p: PcPlatform) -> Platform {
@@ -141,20 +141,10 @@ impl LocalPcBackend {
         service: &ServiceConfig,
     ) -> Result<Arc<Self>> {
         let wrapper_path = wrapper_path.canonicalize()?;
-        let mut signer = LocalPcSigner::load(&wrapper_path, service.debug)
-            .with_context(|| format!("Load local PC wrapper {}", wrapper_path.display()))?;
-        let pc_plat = signer.platform();
+        let pc_plat = PcPlatform::detect_binary(&wrapper_path)?;
         let platform = map_pc_platform(pc_plat);
 
-        let qua = match qua_override.filter(|s| !s.is_empty()) {
-            Some(q) => q,
-            None => detect_qua_near_wrapper(&wrapper_path, pc_plat).with_context(|| {
-                format!(
-                    "Could not auto-detect QUA near {}; specify `qua`",
-                    wrapper_path.display()
-                )
-            })?,
-        };
+        let qua = resolve_wrapper_qua(&wrapper_path, pc_plat, qua_override.as_deref())?;
         let Some((qua_platform, version_raw)) = Platform::parse_qua(&qua) else {
             bail!(
                 "Expected a full PC QUA for wrapper {}, got {qua:?}",
@@ -180,6 +170,8 @@ impl LocalPcBackend {
         let sub_id = sub_id_override
             .filter(|&id| id > 0)
             .unwrap_or_else(|| detect_pc_sub_id_near_wrapper(&wrapper_path, platform));
+        let mut signer = LocalPcSigner::load(&wrapper_path, service.debug)
+            .with_context(|| format!("Load local PC wrapper {}", wrapper_path.display()))?;
         let cmd_whitelist = signer.cmd_whitelist();
         let protocol = ProtocolConfig {
             qua: qua.clone(),

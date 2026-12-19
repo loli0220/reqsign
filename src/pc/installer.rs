@@ -385,7 +385,7 @@ pub(super) struct Manifest {
 }
 
 impl Manifest {
-    fn qua(&self, platform: PcPlatform, manifest_platform: &str) -> Result<String> {
+    pub(super) fn qua(&self, platform: PcPlatform, manifest_platform: &str) -> Result<String> {
         ensure!(
             self.name.eq_ignore_ascii_case("qq") || self.name.eq_ignore_ascii_case("qq-chat"),
             "Expected a QQ package, found {:?}",

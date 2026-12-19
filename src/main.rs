@@ -774,18 +774,18 @@ fn run_pc_smoke_test(instances: &[InstanceConfig], debug: bool) -> Result<()> {
             .transpose()?;
         let extracted_wrapper = extracted.as_ref().map(|assets| assets.wrapper_path());
         let wrapper = extracted_wrapper.as_deref().unwrap_or(source);
-        let mut signer = pc::LocalPcSigner::load(wrapper, debug)
-            .with_context(|| format!("Load PC assets from {}", source.display()))?;
-        let platform = signer.platform();
+        let platform = pc::PcPlatform::detect_binary(wrapper)?;
         let qua_override = extracted
             .as_ref()
             .map(|assets| assets.qua.as_str())
             .or(instance.qua.as_deref());
         let qua = match qua_override {
-            Some(q) => q.to_string(),
+            Some(q) => pc::resolve_wrapper_qua(wrapper, platform, Some(q))?,
             None => pc::detect_qua_near_wrapper(wrapper, platform)
                 .unwrap_or_else(|| format!("{}0.0.0_0_GW_B", platform.qua_prefix())),
         };
+        let mut signer = pc::LocalPcSigner::load(wrapper, debug)
+            .with_context(|| format!("Load PC assets from {}", source.display()))?;
         println!(
             "[pc-smoke] loaded {} ({}, qua={}) in {:?}",
             source.display(),

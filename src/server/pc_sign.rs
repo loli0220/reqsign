@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 use super::access::Context;
-use crate::backend::{BackendError, BackendRegistry, SignInput};
+use crate::backend::{BackendError, BackendRegistry, Platform, SignInput};
 use crate::config::{AccountDenial, AccountPolicy};
 use crate::crypto::hex;
 use crate::qsec::jni_impl::SsoPacket;
@@ -126,7 +126,28 @@ impl V2SignGateway {
             };
         }
         let Some(backend) = self.registry.get_by_qua(&request.qua) else {
-            return error(404, "No signer configured for this QUA");
+            let Some((platform, _)) = Platform::parse_qua(&request.qua) else {
+                return error(400, "Expected a full QQ QUA");
+            };
+            let mut available: Vec<_> = self
+                .registry
+                .all()
+                .iter()
+                .map(|backend| backend.meta())
+                .filter(|meta| meta.platform == platform && !meta.protocol.qua.is_empty())
+                .map(|meta| meta.protocol.qua.as_str())
+                .collect();
+            available.sort_unstable();
+            available.dedup();
+            let mut message = format!("No signer configured for QUA {:?}.", request.qua);
+            if !available.is_empty() {
+                message.push_str(&format!(
+                    " Configured {} QUAs are {}.",
+                    platform.as_str(),
+                    available.join(", ")
+                ));
+            }
+            return error(404, &message);
         };
         access.backend(&backend.meta().name);
         let Ok(body_bytes) = hex::decode(&request.body) else {
@@ -204,7 +225,6 @@ pub(super) fn error(status: u16, message: &str) -> (u16, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::Platform;
     use crate::backend::tests::DummyBackend;
 
     #[test]
@@ -334,5 +354,48 @@ mod tests {
                 status
             );
         }
+    }
+
+    #[test]
+    fn v2_reports_configured_quas_for_the_requested_platform() {
+        let mac_qua = "V1_MAC_NQ_7.0.6_55723_GW_B";
+        let old_mac_qua = "V1_MAC_NQ_7.0.5_55173_GW_B";
+        let linux_qua = "V1_LNX_NQ_3.2.33_52892_GW_B";
+        let mut registry = BackendRegistry::new();
+        registry
+            .register(DummyBackend::new(
+                "mac",
+                Platform::Mac,
+                "7.0.6",
+                "55723",
+                mac_qua,
+            ))
+            .unwrap();
+        registry
+            .register(DummyBackend::new(
+                "linux",
+                Platform::Linux,
+                "3.2.33",
+                "52892",
+                linux_qua,
+            ))
+            .unwrap();
+        let gateway = V2SignGateway::new(Arc::new(registry), AccountPolicy::default(), None);
+        let sign = |qua| {
+            let body = serde_json::to_vec(&json!({
+                "command": "test", "seq": 1, "uin": 7, "body": "", "guid": "", "qua": qua,
+            }))
+            .unwrap();
+            let (status, reply) = gateway.sign(None, None, &body, &mut Context::default());
+            (status, serde_json::from_slice::<Value>(&reply).unwrap())
+        };
+        let (status, response) = sign(old_mac_qua);
+        assert_eq!(status, 404);
+        assert!(response["value"].is_null());
+        let message = response["message"].as_str().unwrap();
+        assert!(message.contains(old_mac_qua) && message.contains(mac_qua));
+        assert!(!message.contains(linux_qua));
+        assert_eq!(sign("7.0.6").0, 400);
+        assert_eq!(sign(mac_qua).0, 200);
     }
 }
