@@ -11,7 +11,7 @@ use super::PcPlatform;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -225,7 +225,8 @@ impl<'a> Member<'a> {
             ));
         }
         check_size(size, self.limit).map_err(io::Error::other)?;
-        let copied = copy_large(&mut reader.take(self.limit + 1), self.output)?;
+        let mut reader = BufReader::with_capacity(256 * 1024, reader.take(self.limit + 1));
+        let copied = io::copy(&mut reader, self.output)?;
         if copied != size {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -234,22 +235,6 @@ impl<'a> Member<'a> {
         }
         self.copied = true;
         Ok(())
-    }
-}
-
-fn copy_large(reader: &mut dyn Read, writer: &mut dyn Write) -> io::Result<u64> {
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut total = 0u64;
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => return Ok(total),
-            Ok(n) => {
-                writer.write_all(&buf[..n])?;
-                total += n as u64;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
     }
 }
 

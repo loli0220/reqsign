@@ -14,29 +14,8 @@ pub(super) struct MappedFile {
 
 enum Mapping {
     #[cfg(unix)]
-    Mmap {
-        ptr: *mut libc::c_void,
-        len: usize,
-    },
+    Mmap(memmap2::Mmap),
     Owned(Vec<u8>),
-}
-
-// SAFETY: The underlying mapping is read-only (`PROT_READ`, `MAP_PRIVATE`) and lives until `Drop`.
-unsafe impl Send for Mapping {}
-unsafe impl Sync for Mapping {}
-
-#[cfg(unix)]
-impl Drop for Mapping {
-    fn drop(&mut self) {
-        if let Self::Mmap { ptr, len } = *self
-            && len > 0
-            && !ptr.is_null()
-        {
-            unsafe {
-                let _ = libc::munmap(ptr, len);
-            }
-        }
-    }
 }
 
 impl MappedFile {
@@ -56,26 +35,16 @@ impl MappedFile {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file too large to map"))?;
 
         #[cfg(unix)]
-        {
-            use std::os::fd::AsRawFd;
-            let ptr = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len_usize,
-                    libc::PROT_READ,
-                    libc::MAP_PRIVATE,
-                    file.as_raw_fd(),
-                    0,
-                )
-            };
-            if ptr != libc::MAP_FAILED {
-                return Ok(Arc::new(Self {
-                    inner: Mapping::Mmap {
-                        ptr,
-                        len: len_usize,
-                    },
-                }));
-            }
+        // SAFETY: As with any file-backed mapping, the input file must remain
+        // unchanged while its bytes are being accessed.
+        if let Ok(mapping) = unsafe {
+            memmap2::MmapOptions::new()
+                .len(len_usize)
+                .map_copy_read_only(file)
+        } {
+            return Ok(Arc::new(Self {
+                inner: Mapping::Mmap(mapping),
+            }));
         }
 
         let mut buf = Vec::with_capacity(len_usize);
@@ -90,14 +59,7 @@ impl MappedFile {
     pub(super) fn as_slice(&self) -> &[u8] {
         match &self.inner {
             #[cfg(unix)]
-            Mapping::Mmap { ptr, len } => {
-                if *len == 0 {
-                    &[]
-                } else {
-                    // SAFETY: valid read-only mapping of `len` bytes for the lifetime of `&self`.
-                    unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), *len) }
-                }
-            }
+            Mapping::Mmap(mapping) => mapping,
             Mapping::Owned(v) => v,
         }
     }
@@ -119,12 +81,8 @@ impl MappedFile {
 
     #[cfg(unix)]
     pub(super) fn advise_sequential(&self) {
-        if let Mapping::Mmap { ptr, len } = self.inner
-            && len > 0
-        {
-            unsafe {
-                let _ = libc::madvise(ptr, len, libc::MADV_SEQUENTIAL);
-            }
+        if let Mapping::Mmap(mapping) = &self.inner {
+            let _ = mapping.advise(memmap2::Advice::Sequential);
         }
     }
 
@@ -191,5 +149,33 @@ impl io::Seek for MappedCursor {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek outside mapped region"))?;
         self.pos = next as usize;
         Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom};
+
+    #[test]
+    fn mapped_file_handles_empty_and_bounded_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, []).unwrap();
+        assert!(MappedFile::open(&empty).unwrap().as_slice().is_empty());
+
+        let path = dir.path().join("bytes");
+        std::fs::write(&path, b"abcdef").unwrap();
+        let file = MappedFile::open(&path).unwrap();
+        file.advise_sequential();
+        assert_eq!(file.slice(1, 3).unwrap(), b"bcd");
+        assert!(file.slice(4, 3).is_err());
+
+        let mut cursor = MappedCursor::new(file, 1, 3).unwrap();
+        assert_eq!(cursor.seek(SeekFrom::End(-1)).unwrap(), 2);
+        assert!(cursor.seek(SeekFrom::Current(2)).is_err());
+        let mut remaining = Vec::new();
+        cursor.read_to_end(&mut remaining).unwrap();
+        assert_eq!(remaining, b"d");
     }
 }

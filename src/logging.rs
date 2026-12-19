@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use chrono::{DateTime, SecondsFormat};
 use env_logger::Builder;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use serde::Serialize;
@@ -496,32 +497,12 @@ pub(crate) fn format_access_fields(out: &mut String, entry: &AccessLogEntry<'_>)
 
 /// Format a `SystemTime` as UTC ISO-8601 with millisecond precision (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
 fn format_utc_millis(time: SystemTime) -> String {
-    let (secs, millis) = match time.duration_since(UNIX_EPOCH) {
-        Ok(d) => (d.as_secs() as i64, d.subsec_millis()),
-        Err(_) => (0, 0),
-    };
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400);
-    let hour = sod / 3_600;
-    let minute = (sod % 3_600) / 60;
-    let second = sod % 60;
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
-}
-
-/// Howard Hinnant's civil-from-days conversion (proleptic Gregorian calendar, days since 1970-01-01).
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32)
+    let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(duration.as_secs())
+        .ok()
+        .and_then(|secs| DateTime::from_timestamp(secs, duration.subsec_nanos()))
+        .unwrap_or(DateTime::UNIX_EPOCH)
+        .to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 fn rotated_path(base: &Path, index: usize) -> PathBuf {
@@ -531,7 +512,13 @@ fn rotated_path(base: &Path, index: usize) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn file_identity(meta: &fs::Metadata) -> (u64, u64) {
+type FileIdentity = (u64, u64);
+
+#[cfg(not(unix))]
+type FileIdentity = ();
+
+#[cfg(unix)]
+fn file_identity(meta: &fs::Metadata) -> FileIdentity {
     use std::os::unix::fs::MetadataExt;
     (meta.dev(), meta.ino())
 }
@@ -540,7 +527,7 @@ struct RotatingFile {
     path: PathBuf,
     file: Option<File>,
     #[cfg(unix)]
-    file_id: Option<(u64, u64)>,
+    file_id: Option<FileIdentity>,
     current_size: u64,
     max_bytes: u64,
     max_files: usize,
@@ -618,8 +605,8 @@ impl RotatingFile {
         }
     }
 
-    fn reopen(&mut self) -> io::Result<()> {
-        let (file, size, _id) = open_append_io(&self.path)?;
+    fn reopen(&mut self) -> Result<()> {
+        let (file, size, _id) = open_append(&self.path)?;
         self.file = Some(file);
         #[cfg(unix)]
         {
@@ -648,8 +635,8 @@ impl RotatingFile {
         }
     }
 
-    fn rotate(&mut self) -> io::Result<()> {
-        let mut old_file = self.file.take();
+    fn rotate(&mut self) -> Result<()> {
+        let old_file = self.file.take();
         #[cfg(unix)]
         let lock = old_file.as_ref().map(FileLock::exclusive);
 
@@ -680,11 +667,11 @@ impl RotatingFile {
             }
         }
 
-        if let Some(file) = old_file.as_mut() {
+        if let Some(mut file) = old_file.as_ref() {
             let _ = file.flush();
         }
         #[cfg(not(unix))]
-        drop(old_file.take());
+        drop(old_file);
 
         if self.max_files == 0 {
             let _ = fs::remove_file(&self.path);
@@ -707,6 +694,7 @@ impl RotatingFile {
         let result = self.reopen();
         #[cfg(unix)]
         drop(lock);
+        #[cfg(unix)]
         drop(old_file);
         result
     }
@@ -723,8 +711,7 @@ impl RotatingFile {
     }
 }
 
-#[cfg(unix)]
-fn open_append(path: &Path) -> Result<(File, u64, (u64, u64))> {
+fn open_append(path: &Path) -> Result<(File, u64, FileIdentity)> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -732,68 +719,36 @@ fn open_append(path: &Path) -> Result<(File, u64, (u64, u64))> {
         fs::create_dir_all(parent)
             .with_context(|| format!("Create log directory {}", parent.display()))?;
     }
-    open_append_io(path).with_context(|| format!("Open log file {}", path.display()))
-}
-
-#[cfg(not(unix))]
-fn open_append(path: &Path) -> Result<(File, u64, ())> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Create log directory {}", parent.display()))?;
-    }
-    open_append_io(path).with_context(|| format!("Open log file {}", path.display()))
-}
-
-#[cfg(unix)]
-fn open_append_io(path: &Path) -> io::Result<(File, u64, (u64, u64))> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let file = OpenOptions::new().create(true).append(true).open(path)?;
-    let meta = file.metadata()?;
-    Ok((file, meta.len(), file_identity(&meta)))
-}
-
-#[cfg(not(unix))]
-fn open_append_io(path: &Path) -> io::Result<(File, u64, ())> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let file = OpenOptions::new().create(true).append(true).open(path)?;
-    let meta = file.metadata()?;
-    Ok((file, meta.len(), ()))
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("Open log file {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Read log file metadata {}", path.display()))?;
+    #[cfg(unix)]
+    let id = file_identity(&meta);
+    #[cfg(not(unix))]
+    let id = ();
+    Ok((file, meta.len(), id))
 }
 
 #[cfg(unix)]
-struct FileLock(std::os::fd::RawFd);
+struct FileLock<'a>(&'a File);
 
 #[cfg(unix)]
-impl FileLock {
-    fn exclusive(file: &File) -> Self {
-        use std::os::fd::AsRawFd;
-        let fd = file.as_raw_fd();
-        unsafe {
-            libc::flock(fd, libc::LOCK_EX);
-        }
-        Self(fd)
+impl<'a> FileLock<'a> {
+    fn exclusive(file: &'a File) -> Self {
+        let _ = file.lock();
+        Self(file)
     }
 }
 
 #[cfg(unix)]
-impl Drop for FileLock {
+impl Drop for FileLock<'_> {
     fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.0, libc::LOCK_UN);
-        }
+        let _ = self.0.unlock();
     }
 }
 
@@ -806,6 +761,14 @@ mod tests {
     #[test]
     fn utc_timestamp_handles_epoch_leap_days_and_millis() {
         assert_eq!(format_utc_millis(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            format_utc_millis(UNIX_EPOCH - Duration::from_secs(1)),
+            "1970-01-01T00:00:00.000Z"
+        );
+        assert_eq!(
+            format_utc_millis(UNIX_EPOCH + Duration::from_micros(1999)),
+            "1970-01-01T00:00:00.001Z"
+        );
         // 2000-02-29T12:34:56.789Z = 951827696.789
         let y2k_leap = UNIX_EPOCH + Duration::new(951_827_696, 789_000_000);
         assert_eq!(format_utc_millis(y2k_leap), "2000-02-29T12:34:56.789Z");

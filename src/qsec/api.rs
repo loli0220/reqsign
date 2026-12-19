@@ -82,37 +82,6 @@ pub fn init_safe_mode(vm: &mut QSecVm, safe: bool) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
-pub fn dispatch_event(vm: &mut QSecVm, cmd: &str, uin: &str) -> Result<()> {
-    let this = vm.unique_instance("com/tencent/mobileqq/sign/QQSecuritySign");
-    let s_cmd = vm.emu.ctx_mut().jni.new_string(cmd);
-    let s_uin = vm.emu.ctx_mut().jni.new_string(uin);
-    let cb = vm.unique_instance("com/tencent/mobileqq/fe/EventCallback");
-
-    if call_native(
-        vm,
-        "com/tencent/mobileqq/sign/QQSecuritySign",
-        "dispatchEvent",
-        "(Ljava/lang/String;Ljava/lang/String;Lcom/tencent/mobileqq/fe/EventCallback;)V",
-        this,
-        &[s_cmd, s_uin, cb],
-    )
-    .is_ok()
-    {
-        return Ok(());
-    }
-
-    let _ = call_native(
-        vm,
-        "com/tencent/mobileqq/sign/QQSecuritySign",
-        "dispatchEvent",
-        "(Ljava/lang/String;Ljava/lang/String;)V",
-        this,
-        &[s_cmd, s_uin],
-    )?;
-    Ok(())
-}
-
 fn gc_local_state(vm: &mut QSecVm, wm: JniHandle) {
     let mut guard = vm.emu.ctx_mut();
     let ctx = &mut *guard;

@@ -1,3 +1,4 @@
+use crate::emu::{ARM64_RET, arm64_svc};
 use crate::pc::x86_emu::{GuestHeap, HostMmap, le_u32};
 use crate::qsec::jni_impl::SsoPacket;
 use anyhow::{Context, Result, bail, ensure};
@@ -39,13 +40,7 @@ const LC_SEGMENT_64: u32 = 0x19;
 const LC_DYLD_INFO: u32 = 0x22;
 const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
 
-const ARM64_RET: u32 = 0xd65f_03c0;
 const ARM64_NOP: u32 = 0xd503_201f;
-
-#[inline]
-const fn arm64_svc(imm16: u16) -> u32 {
-    0xd400_0001 | ((imm16 as u32) << 5)
-}
 
 type UcHandle = *mut c_void;
 type UcHook = usize;

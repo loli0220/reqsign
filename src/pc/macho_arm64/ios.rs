@@ -1169,7 +1169,7 @@ impl IosSigner {
     }
 
     /// Trigger iOS `+[FGESDK estCollect:(int)scene]` (returns `void`; drains any queued SSO reports).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn est_collect(&mut self, scene: i32) -> Result<Vec<SsoPacket>> {
         let imp = self
             .ctx

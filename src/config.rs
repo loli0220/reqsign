@@ -5,37 +5,23 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServerConfig {
-    #[serde(default = "default_host")]
     pub host: String,
-    #[serde(default = "default_port")]
     pub port: u16,
-    #[serde(default = "default_http_workers")]
     pub workers: usize,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            host: default_host(),
-            port: default_port(),
-            workers: default_http_workers(),
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+            workers: std::thread::available_parallelism()
+                .map(|n| (n.get() * 2).max(8))
+                .unwrap_or(16),
         }
     }
-}
-
-fn default_host() -> String {
-    "127.0.0.1".to_string()
-}
-
-fn default_port() -> u16 {
-    8080
-}
-
-fn default_http_workers() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| (n.get() * 2).max(8))
-        .unwrap_or(16)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -229,10 +215,6 @@ fn default_true() -> bool {
     true
 }
 
-fn default_count() -> usize {
-    4
-}
-
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum LogFormat {
@@ -260,23 +242,16 @@ impl Default for LogConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServiceConfig {
-    #[serde(default)]
     pub server: ServerConfig,
-    #[serde(default)]
     pub log: LogConfig,
-    #[serde(default)]
     pub key: String,
-    #[serde(default = "default_true")]
     pub auto_register: bool,
-    #[serde(default)]
     pub black_list: Vec<i64>,
-    #[serde(default)]
     pub white_list: Vec<i64>,
     /// Maximum concurrent account sessions per desktop or iOS instance.
-    #[serde(default = "default_count")]
     pub count: usize,
-    #[serde(default)]
     pub debug: bool,
 }
 
@@ -289,7 +264,7 @@ impl Default for ServiceConfig {
             auto_register: true,
             black_list: Vec::new(),
             white_list: Vec::new(),
-            count: default_count(),
+            count: 4,
             debug: false,
         }
     }
@@ -598,6 +573,21 @@ impl EnvData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omitted_service_fields_use_rust_defaults() {
+        let defaults = ServiceConfig::default();
+        let parsed: ServiceFile = toml::from_str("").unwrap();
+        assert_eq!(
+            serde_json::to_value(&parsed.service).unwrap(),
+            serde_json::to_value(&defaults).unwrap()
+        );
+
+        let parsed: ServiceFile = toml::from_str("[server]\nport = 8081").unwrap();
+        assert_eq!(parsed.service.server.host, defaults.server.host);
+        assert_eq!(parsed.service.server.workers, defaults.server.workers);
+        assert_eq!(parsed.service.server.port, 8081);
+    }
 
     #[test]
     fn account_lists_apply_blacklist_first() {

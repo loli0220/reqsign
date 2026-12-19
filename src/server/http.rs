@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use mio::{Events, Interest, Poll, Token, Waker};
-use percent_encoding::percent_decode_str;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
@@ -60,7 +59,7 @@ impl HttpRequest {
         } else {
             let body_str =
                 std::str::from_utf8(&self.body).map_err(|_| "Invalid UTF-8 request body")?;
-            parse_form_urlencoded(body_str, &mut params);
+            params.extend(form_urlencoded::parse(body_str.as_bytes()).into_owned());
         }
         Ok(params)
     }
@@ -548,32 +547,13 @@ fn invalid_request(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -
 }
 
 fn split_target(target: &str) -> (String, HashMap<String, String>) {
-    let mut query = HashMap::new();
-    if let Some((p, q)) = target.split_once('?') {
-        parse_form_urlencoded(q, &mut query);
-        (p.to_string(), query)
-    } else {
-        (target.to_string(), query)
-    }
-}
-
-fn parse_form_urlencoded(s: &str, out: &mut HashMap<String, String>) {
-    for pair in s.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = match pair.split_once('=') {
-            Some((k, v)) => (k, v),
-            None => (pair, ""),
-        };
-        let kd = percent_decode_str(&k.replace('+', " "))
-            .decode_utf8_lossy()
-            .into_owned();
-        let vd = percent_decode_str(&v.replace('+', " "))
-            .decode_utf8_lossy()
-            .into_owned();
-        out.insert(kd, vd);
-    }
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    (
+        path.to_string(),
+        form_urlencoded::parse(query.as_bytes())
+            .into_owned()
+            .collect(),
+    )
 }
 
 fn write_raw_json_response(
@@ -642,6 +622,27 @@ pub(super) fn make_req(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn form_parameters_preserve_decoding_and_override_order() {
+        let request = make_req(
+            "POST",
+            "/example?name=first&name=second&flag&=empty-key&space=a+b&encoded=%2B",
+            &[("Content-Type", "application/x-www-form-urlencoded")],
+            b"name=body&unicode=%E4%B8%AD&value=a=b&invalid=%FF",
+        );
+        assert_eq!(request.path, "/example");
+        assert_eq!(request.query["name"], "second");
+        let params = request.merged_params().unwrap();
+        assert_eq!(params["name"], "body");
+        assert_eq!(params["flag"], "");
+        assert_eq!(params[""], "empty-key");
+        assert_eq!(params["space"], "a b");
+        assert_eq!(params["encoded"], "+");
+        assert_eq!(params["unicode"], "中");
+        assert_eq!(params["value"], "a=b");
+        assert_eq!(params["invalid"], "�");
+    }
 
     #[test]
     fn reads_health_probe_with_many_headers() {
