@@ -12,7 +12,7 @@ path = "src/main.rs"
 anyhow = "1"
 ar = "0"
 bzip2 = "0"
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive"] }
 dmg-core = "0"
 dynarmic-sys-mythrax = "0"
@@ -27,7 +27,7 @@ libc = "0"
 log = { version = "0", features = ["serde"] }
 lzma-rust2 = { version = "0", default-features = false, features = ["std", "xz"] }
 md-5 = "0"
-memmap2 = "0.9"
+memmap2 = "0"
 mio = { version = "1", features = ["net", "os-poll"] }
 object = { version = "0", default-features = false, features = ["read_core", "pe", "std"] }
 serde = { version = "1", features = ["derive"] }
