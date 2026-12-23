@@ -1,3 +1,4 @@
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use crate::backend::{
     SignBackend, SignInput, SignOutput,
 };
 use crate::config::EnvData;
+#[cfg(any(test, all(target_arch = "aarch64", target_os = "linux")))]
 use crate::crypto::hex;
 use crate::qsec::api;
 use crate::qsec::jni_impl::SsoPacket;
