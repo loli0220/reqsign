@@ -502,7 +502,7 @@ impl IosSessionManager {
 
         let signer = IosSigner::load(&assets.binary_path, device_family, bundle, service.debug)?;
         let account_policy = service.account_policy();
-        let accounts = AccountRuntimes::new(service.count, true);
+        let accounts = AccountRuntimes::new(service.count, Some(service.max_queue));
 
         Ok(Arc::new(Self {
             service,

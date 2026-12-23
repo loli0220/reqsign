@@ -198,7 +198,10 @@ impl LocalPcBackend {
         Ok(Arc::new(Self {
             meta,
             account_policy: service.account_policy(),
-            accounts: AccountRuntimes::new(service.count, platform != Platform::Linux),
+            accounts: AccountRuntimes::new(
+                service.count,
+                (platform != Platform::Linux).then_some(service.max_queue),
+            ),
             callbacks: Mutex::new(CallbackHandles::default()),
             preloaded: Mutex::new(Some(signer)),
             wrapper_path,

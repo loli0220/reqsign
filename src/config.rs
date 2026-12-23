@@ -252,6 +252,8 @@ pub struct ServiceConfig {
     pub white_list: Vec<i64>,
     /// Maximum concurrent account sessions per desktop or iOS instance.
     pub count: usize,
+    /// Maximum queued signing requests per account on emulated desktop or iOS instances.
+    pub max_queue: usize,
     pub debug: bool,
 }
 
@@ -265,6 +267,7 @@ impl Default for ServiceConfig {
             black_list: Vec::new(),
             white_list: Vec::new(),
             count: 4,
+            max_queue: 32,
             debug: false,
         }
     }

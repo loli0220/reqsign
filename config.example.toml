@@ -7,6 +7,8 @@ white_list = []
 black_list = []
 # Maximum retained account sessions per desktop or iOS instance.
 count = 4
+# Maximum queued signing requests per account on emulated desktop or iOS instances.
+max_queue = 32
 debug = false
 
 # Packages, extracted signing directories, or wrapper.node files. Paths are relative to this file.

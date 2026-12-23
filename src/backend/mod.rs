@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use crate::config::{AccountDenial, ProtocolConfig};
@@ -335,17 +335,25 @@ impl From<AccountDenial> for BackendError {
     }
 }
 
-/// Keep at most one request waiting on a slow serial signing runtime.
+/// Limit how many requests may wait on a slow serial signing runtime.
 pub(crate) struct SerialSigner<T> {
     inner: Mutex<T>,
-    waiting: AtomicBool,
+    waiting: AtomicUsize,
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
 }
 
 impl<T> SerialSigner<T> {
     pub(crate) fn new(signer: T) -> Self {
         Self {
             inner: Mutex::new(signer),
-            waiting: AtomicBool::new(false),
+            waiting: AtomicUsize::new(0),
         }
     }
 
@@ -355,20 +363,32 @@ impl<T> SerialSigner<T> {
 
     pub(crate) fn lock_with_backpressure(
         &self,
+        max_waiting: usize,
     ) -> std::result::Result<MutexGuard<'_, T>, BackendError> {
-        if self.waiting.load(Ordering::Acquire) {
+        if max_waiting > 0 && self.waiting.load(Ordering::Acquire) >= max_waiting {
             return Err(BackendError::Busy);
         }
         match self.inner.try_lock() {
             Ok(signer) => Ok(signer),
             Err(TryLockError::Poisoned(err)) => Ok(err.into_inner()),
             Err(TryLockError::WouldBlock) => {
-                if self.waiting.swap(true, Ordering::AcqRel) {
-                    return Err(BackendError::Busy);
+                let mut current = self.waiting.load(Ordering::Acquire);
+                loop {
+                    if current >= max_waiting {
+                        return Err(BackendError::Busy);
+                    }
+                    match self.waiting.compare_exchange_weak(
+                        current,
+                        current + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => current = actual,
+                    }
                 }
-                let signer = self.lock();
-                self.waiting.store(false, Ordering::Release);
-                Ok(signer)
+                let _guard = WaiterGuard(&self.waiting);
+                Ok(self.lock())
             }
         }
     }
@@ -380,15 +400,15 @@ type AccountSlot<T> = Arc<SerialSigner<Option<T>>>;
 pub(crate) struct AccountRuntimes<T> {
     accounts: Mutex<HashMap<i64, AccountSlot<T>>>,
     limit: usize,
-    backpressure: bool,
+    max_waiting: Option<usize>,
 }
 
 impl<T> AccountRuntimes<T> {
-    pub(crate) fn new(limit: usize, backpressure: bool) -> Self {
+    pub(crate) fn new(limit: usize, max_waiting: Option<usize>) -> Self {
         Self {
             accounts: Mutex::new(HashMap::new()),
             limit,
-            backpressure,
+            max_waiting,
         }
     }
 
@@ -440,10 +460,9 @@ impl<T> AccountRuntimes<T> {
             }
         };
         drop(evicted_zero);
-        let mut runtime = if self.backpressure {
-            slot.lock_with_backpressure()?
-        } else {
-            slot.lock()
+        let mut runtime = match self.max_waiting {
+            Some(max_waiting) => slot.lock_with_backpressure(max_waiting)?,
+            None => slot.lock(),
         };
         if !self
             .accounts
@@ -926,31 +945,38 @@ pub(crate) mod tests {
 
     #[test]
     fn slow_signer_limits_its_waiting_requests() {
-        let signer = SerialSigner::new(0);
+        let signer = SerialSigner::new(0usize);
         std::thread::scope(|scope| {
-            let active = signer.lock_with_backpressure().unwrap();
-            let waiter = scope.spawn(|| *signer.lock_with_backpressure().unwrap() += 1);
+            let active = signer.lock_with_backpressure(2).unwrap();
+            assert!(matches!(
+                signer.lock_with_backpressure(0),
+                Err(BackendError::Busy)
+            ));
+            let waiter1 = scope.spawn(|| *signer.lock_with_backpressure(2).unwrap() += 1);
+            let waiter2 = scope.spawn(|| *signer.lock_with_backpressure(2).unwrap() += 1);
             let deadline = Instant::now() + Duration::from_secs(2);
-            while !signer.waiting.load(Ordering::Acquire) {
+            while signer.waiting.load(Ordering::Acquire) < 2 {
                 assert!(
                     Instant::now() < deadline,
-                    "signing request did not enter the queue"
+                    "signing requests did not enter the queue"
                 );
                 std::thread::yield_now();
             }
             assert!(matches!(
-                signer.lock_with_backpressure(),
+                signer.lock_with_backpressure(2),
                 Err(BackendError::Busy)
             ));
             drop(active);
-            waiter.join().unwrap();
+            waiter1.join().unwrap();
+            waiter2.join().unwrap();
         });
-        assert_eq!(*signer.lock_with_backpressure().unwrap(), 1);
+        assert_eq!(signer.waiting.load(Ordering::Acquire), 0);
+        assert_eq!(*signer.lock_with_backpressure(0).unwrap(), 2);
     }
 
     #[test]
     fn account_runtimes_keep_independent_state_and_release_capacity() {
-        let accounts = AccountRuntimes::new(2, true);
+        let accounts = AccountRuntimes::new(2, Some(4));
         accounts
             .with(10, true, |slot| {
                 *slot = Some(7);
@@ -1015,7 +1041,7 @@ pub(crate) mod tests {
 
     #[test]
     fn account_runtimes_evicts_idle_zero_uin_slot_at_limit() {
-        let accounts = AccountRuntimes::new(1, true);
+        let accounts = AccountRuntimes::new(1, Some(4));
         accounts
             .with(0, true, |slot| {
                 *slot = Some(42);
