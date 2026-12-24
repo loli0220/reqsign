@@ -1,0 +1,657 @@
+openapi: 3.1.0
+info:
+  title: Scallion API v1 (reqsign)
+  version: 1.0.0
+  description: |
+    Unified, domain-oriented JSON REST API for `reqsign` across Linux, macOS, Windows,
+    Android, iPhone, iPad, and Watch QQ signing backends.
+
+    - All responses use `{ "ok": true, "data": ... }` on HTTP 200 or
+      `{ "ok": false, "error": { "code", "message", "retryable" } }` on HTTP 4xx/5xx.
+    - Authentication uses headers only (`Authorization: Bearer <key>` or `X-API-Key: <key>`).
+      Only `GET /api/v1/health` is unauthenticated.
+    - All field names are `snake_case`, and all binary fields use lowercase hex strings.
+servers:
+  - url: http://127.0.0.1:8080/api/v1
+    description: Default local Scallion API v1 root
+tags:
+  - name: Discovery
+  - name: Sessions
+  - name: Signing
+  - name: Security Channel
+  - name: WtLogin Proofs
+security:
+  - BearerAuth: []
+  - ApiKeyHeader: []
+  - {}
+paths:
+  /health:
+    get:
+      tags: [Discovery]
+      operationId: scallionHealth
+      summary: Public health check
+      security: []
+      responses:
+        '200':
+          description: Server is healthy
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HealthResponse' }
+  /instances:
+    get:
+      tags: [Discovery]
+      operationId: scallionListInstances
+      summary: List all configured instances and their capabilities
+      responses:
+        '200':
+          description: Instance catalog
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InstancesResponse' }
+        '401': { $ref: '#/components/responses/Error' }
+  /instances/{name}:
+    parameters:
+      - $ref: '#/components/parameters/InstanceName'
+    get:
+      tags: [Discovery]
+      operationId: scallionGetInstance
+      summary: Get metadata, capabilities, and runtime stats for an instance
+      responses:
+        '200':
+          description: Instance detail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InstanceDetailResponse' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /instances/{name}/profile:
+    parameters:
+      - $ref: '#/components/parameters/InstanceName'
+    get:
+      tags: [Discovery]
+      operationId: scallionGetProfile
+      summary: Get official protocol and device profile for an instance
+      parameters:
+        - name: uin
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: sub_type
+          in: query
+          schema: { type: string, enum: [phone, pad], default: phone }
+      responses:
+        '200':
+          description: Protocol and device profile
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GenericOkResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /instances/{name}/whitelist:
+    parameters:
+      - $ref: '#/components/parameters/InstanceName'
+    get:
+      tags: [Discovery]
+      operationId: scallionGetWhitelist
+      summary: Get command signing whitelist with provenance (native vs config)
+      parameters:
+        - name: uin
+          in: query
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: Command whitelist
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WhitelistResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/Error' }
+  /instances/{name}/sessions:
+    parameters:
+      - $ref: '#/components/parameters/InstanceName'
+    post:
+      tags: [Sessions]
+      operationId: scallionCreateSession
+      summary: Register or replace an account session (Android / iOS)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateSessionRequest' }
+      responses:
+        '200':
+          description: Session registered
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CreateSessionResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /instances/{name}/sessions/{uin}:
+    parameters:
+      - $ref: '#/components/parameters/InstanceName'
+      - name: uin
+        in: path
+        required: true
+        schema: { type: integer, format: int64 }
+    delete:
+      tags: [Sessions]
+      operationId: scallionDestroySession
+      summary: Release an account session on this instance
+      responses:
+        '200':
+          description: Session teardown result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DestroySessionResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/Error' }
+  /instances/{name}/sign:
+    parameters:
+      - $ref: '#/components/parameters/InstanceName'
+    post:
+      tags: [Signing]
+      operationId: scallionSign
+      summary: Sign an MSF SSO packet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SignRequest' }
+      responses:
+        '200':
+          description: Signature and any security channel callbacks
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SignResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '500': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+        '504': { $ref: '#/components/responses/Error' }
+  /instances/{name}/sign/lite:
+    parameters:
+      - $ref: '#/components/parameters/InstanceName'
+    post:
+      tags: [Signing]
+      operationId: scallionSignLite
+      summary: Compute a mobile lightweight signature (Android / iOS)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LiteSignRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/HexData' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/Error' }
+  /instances/{name}/sign/relation:
+    parameters:
+      - $ref: '#/components/parameters/InstanceName'
+    post:
+      tags: [Signing]
+      operationId: scallionSignRelation
+      summary: Compute Android add-friend or join-group anti-spam signature
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RelationSignRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/HexData' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/Error' }
+  /instances/{name}/callbacks/submit:
+    parameters:
+      - $ref: '#/components/parameters/InstanceName'
+    post:
+      tags: [Security Channel]
+      operationId: scallionSubmitCallback
+      summary: Submit an MSF reply for a pending security callback packet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SubmitCallbackRequest' }
+      responses:
+        '200':
+          description: Follow-up security callbacks (if any)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CallbacksResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/Error' }
+  /instances/{name}/tokens/refresh:
+    parameters:
+      - $ref: '#/components/parameters/InstanceName'
+    post:
+      tags: [Security Channel]
+      operationId: scallionRefreshTokens
+      summary: Trigger a mobile security token refresh (Android / iOS)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeviceContextRequest' }
+      responses:
+        '200':
+          description: Resulting security callbacks to dispatch over MSF
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CallbacksResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/Error' }
+  /instances/{name}/wtlogin/tlv544:
+    parameters:
+      - $ref: '#/components/parameters/InstanceName'
+    post:
+      tags: [WtLogin Proofs]
+      operationId: scallionWtLoginTlv544
+      summary: Compute Android WtLogin TLV 0x544 (Dandelion energy or ByteData)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Tlv544Request' }
+      responses:
+        '200': { $ref: '#/components/responses/HexData' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/Error' }
+  /instances/{name}/wtlogin/tlv548:
+    parameters:
+      - $ref: '#/components/parameters/InstanceName'
+    post:
+      tags: [WtLogin Proofs]
+      operationId: scallionWtLoginTlv548
+      summary: Compute Android WtLogin TLV 0x548 (QSec EST device probe)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeviceContextRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/HexData' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/Error' }
+  /instances/{name}/wtlogin/tlv553:
+    parameters:
+      - $ref: '#/components/parameters/InstanceName'
+    post:
+      tags: [WtLogin Proofs]
+      operationId: scallionWtLoginTlv553
+      summary: Compute Android WtLogin TLV 0x553 (DebugXwid or FeKitAttach)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Tlv553Request' }
+      responses:
+        '200': { $ref: '#/components/responses/HexData' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/Error' }
+  /instances/{name}/wtlogin/bundle:
+    parameters:
+      - $ref: '#/components/parameters/InstanceName'
+    post:
+      tags: [WtLogin Proofs]
+      operationId: scallionWtLoginBundle
+      summary: Compute Android WtLogin TLV 0x544 + 0x553 (+ optional 0x548) in one call
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WtLoginBundleRequest' }
+      responses:
+        '200':
+          description: Bundled WtLogin risk-control TLVs
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WtLoginBundleResponse' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '501': { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+    ApiKeyHeader:
+      type: apiKey
+      in: header
+      name: X-API-Key
+  parameters:
+    InstanceName:
+      name: name
+      in: path
+      required: true
+      schema: { type: string }
+  responses:
+    Error:
+      description: Scallion API v1 error response
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    HexData:
+      description: Hexadecimal binary output
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [ok, data]
+            properties:
+              ok: { type: boolean, const: true }
+              data:
+                type: object
+                required: [data]
+                properties:
+                  data: { type: string }
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [ok, error]
+      properties:
+        ok: { type: boolean, const: false }
+        error:
+          type: object
+          required: [code, message, retryable]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            retryable: { type: boolean }
+    GenericOkResponse:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: { type: boolean, const: true }
+        data: { type: object }
+    HealthResponse:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: { type: boolean, const: true }
+        data:
+          type: object
+          required: [api, server, version, status, instances]
+          properties:
+            api: { type: string, const: scallion/v1 }
+            server: { type: string, const: reqsign }
+            version: { type: string }
+            status: { type: string }
+            instances: { type: integer }
+    Capabilities:
+      type: object
+      properties:
+        sign: { type: boolean }
+        register: { type: boolean }
+        submit: { type: boolean }
+        request_token: { type: boolean }
+        cmd_whitelist: { type: boolean }
+        energy: { type: boolean }
+        tlv553: { type: boolean }
+        est: { type: boolean }
+        lite_sign: { type: boolean }
+        attach: { type: boolean }
+        get_byte: { type: boolean }
+        friend_group_sign: { type: boolean }
+    InstanceSummary:
+      type: object
+      required: [name, platform, engine, version, qua, package_name, capabilities, stats]
+      properties:
+        name: { type: string }
+        platform: { type: string }
+        engine: { type: string }
+        version: { type: string }
+        qua: { type: string }
+        package_name: { type: string }
+        capabilities: { $ref: '#/components/schemas/Capabilities' }
+        stats:
+          type: object
+          properties:
+            uptime_secs: { type: integer }
+            registered_uins: { type: integer }
+            active_vms: { type: integer }
+            total_requests: { type: integer }
+    InstancesResponse:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: { type: boolean, const: true }
+        data:
+          type: object
+          required: [api, server_version, instances]
+          properties:
+            api: { type: string }
+            server_version: { type: string }
+            default_instance: { type: [string, 'null'] }
+            instances:
+              type: array
+              items: { $ref: '#/components/schemas/InstanceSummary' }
+    InstanceDetailResponse:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: { type: boolean, const: true }
+        data: { $ref: '#/components/schemas/InstanceSummary' }
+    WhitelistResponse:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: { type: boolean, const: true }
+        data:
+          type: object
+          required: [source, commands]
+          properties:
+            source: { type: string, enum: [native, config] }
+            commands:
+              type: array
+              items: { type: string }
+    CallbackPacket:
+      type: object
+      required: [cmd, body, callback_id]
+      properties:
+        cmd: { type: string }
+        body: { type: string, description: Lowercase hex payload }
+        callback_id: { type: integer, format: int64 }
+    CallbacksResponse:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: { type: boolean, const: true }
+        data:
+          type: object
+          required: [callbacks]
+          properties:
+            callbacks:
+              type: array
+              items: { $ref: '#/components/schemas/CallbackPacket' }
+    CreateSessionRequest:
+      type: object
+      required: [uin]
+      properties:
+        uin: { type: integer, format: int64 }
+        guid: { type: string }
+        android_id: { type: string }
+        qimei36: { type: string }
+        qua: { type: string }
+        version: { type: string }
+        code: { type: string }
+        o3did: { type: string }
+    CreateSessionResponse:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: { type: boolean, const: true }
+        data:
+          type: object
+          required: [uin, replaced]
+          properties:
+            uin: { type: integer, format: int64 }
+            replaced: { type: boolean }
+    DestroySessionResponse:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: { type: boolean, const: true }
+        data:
+          type: object
+          required: [uin, destroyed]
+          properties:
+            uin: { type: integer, format: int64 }
+            destroyed: { type: boolean }
+    SignRequest:
+      type: object
+      required: [uin, cmd, seq]
+      properties:
+        uin: { type: integer, format: int64 }
+        cmd: { type: string }
+        seq: { type: integer, format: int64 }
+        body: { type: string, default: '' }
+        guid: { type: string, default: '' }
+        qua: { type: string }
+        android_id: { type: string, default: '' }
+        qimei36: { type: string, default: '' }
+    SignResponse:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: { type: boolean, const: true }
+        data:
+          type: object
+          required: [sign, token, extra, o3did, callbacks]
+          properties:
+            sign: { type: string }
+            token: { type: string }
+            extra: { type: string }
+            o3did: { type: string }
+            callbacks:
+              type: array
+              items: { $ref: '#/components/schemas/CallbackPacket' }
+    LiteSignRequest:
+      type: object
+      required: [uin, cmd, body]
+      properties:
+        uin: { type: integer, format: int64 }
+        cmd: { type: string }
+        body: { type: string }
+        guid: { type: string, default: '' }
+        android_id: { type: string, default: '' }
+        qimei36: { type: string, default: '' }
+    RelationSignRequest:
+      type: object
+      required: [uin, kind, target_uin, source]
+      properties:
+        uin: { type: integer, format: int64 }
+        kind: { type: string, enum: [friend, group] }
+        target_uin: { type: integer, format: int64 }
+        source: { type: integer }
+        sub_source: { type: integer, default: 0 }
+        guid: { type: string, default: '' }
+        android_id: { type: string, default: '' }
+    SubmitCallbackRequest:
+      type: object
+      required: [cmd, callback_id]
+      properties:
+        uin: { type: integer, format: int64 }
+        cmd: { type: string }
+        callback_id: { type: integer, format: int64 }
+        body: { type: string, default: '' }
+        guid: { type: string, default: '' }
+        android_id: { type: string, default: '' }
+    DeviceContextRequest:
+      type: object
+      required: [uin]
+      properties:
+        uin: { type: integer, format: int64 }
+        guid: { type: string, default: '' }
+        android_id: { type: string, default: '' }
+        qimei36: { type: string, default: '' }
+    Tlv544Request:
+      type: object
+      required: [uin, data]
+      properties:
+        uin: { type: integer, format: int64 }
+        data: { type: string }
+        engine: { type: string, enum: [dandelion, bytedata], default: dandelion }
+        mode: { type: string, enum: [v1, v2, v3, v4] }
+        sdk_version: { type: string }
+        guid: { type: string }
+        android_id: { type: string }
+        phone: { type: string }
+        receipt: { type: string }
+        code: { type: string }
+        custom_salt: { type: string }
+    Tlv553Request:
+      type: object
+      required: [uin]
+      properties:
+        uin: { type: integer, format: int64 }
+        data: { type: string, default: '' }
+        attach_cmd: { type: string, default: '' }
+        attach_sub_cmd: { type: string, default: '' }
+        guid: { type: string, default: '' }
+        android_id: { type: string, default: '' }
+    WtLoginBundleRequest:
+      type: object
+      required: [uin, data]
+      properties:
+        uin: { type: integer, format: int64 }
+        data: { type: string }
+        engine: { type: string, enum: [dandelion, bytedata], default: dandelion }
+        mode: { type: string, enum: [v1, v2, v3, v4] }
+        sdk_version: { type: string }
+        guid: { type: string }
+        android_id: { type: string }
+        qimei36: { type: string }
+        phone: { type: string }
+        receipt: { type: string }
+        code: { type: string }
+        custom_salt: { type: string }
+        tlv553_data: { type: string }
+        include_tlv548: { type: boolean, default: false }
+    WtLoginBundleResponse:
+      type: object
+      required: [ok, data]
+      properties:
+        ok: { type: boolean, const: true }
+        data:
+          type: object
+          required: [tlv544, tlv553]
+          properties:
+            tlv544: { type: string }
+            tlv553: { type: string }
+            tlv548: { type: [string, 'null'] }

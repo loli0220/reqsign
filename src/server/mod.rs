@@ -20,6 +20,7 @@ mod http;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 pub(crate) mod native_worker;
 mod qsign;
+mod scallion_v1;
 mod sign_v2;
 #[cfg(test)]
 mod tests;
@@ -70,6 +71,15 @@ pub(crate) fn run_server(config: &ServiceConfig, registry: Arc<BackendRegistry>)
         auth_mode,
         registry.len(),
         move |request, access| {
+            if request.path == "/api/v1" || request.path.starts_with("/api/v1/") {
+                return scallion_v1::handle(
+                    request,
+                    &registry,
+                    &server_key,
+                    &account_policy,
+                    access,
+                );
+            }
             if request.method == "POST" && request.path == "/api/sign/sec-sign" {
                 let auth = request.headers.get("authorization").map(String::as_str);
                 let api_key = request.headers.get("x-api-key").map(String::as_str);

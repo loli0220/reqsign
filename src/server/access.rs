@@ -50,9 +50,15 @@ struct ResponseCode {
 }
 
 #[derive(Deserialize)]
+struct ScallionErrorPayload {
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct ResponseError {
     msg: Option<String>,
     message: Option<String>,
+    error: Option<ScallionErrorPayload>,
 }
 
 impl RequestLog {
@@ -170,6 +176,7 @@ fn extract_error_message(payload: &[u8]) -> Option<String> {
     parsed
         .msg
         .or(parsed.message)
+        .or_else(|| parsed.error.and_then(|e| e.message))
         .filter(|message| !message.is_empty())
 }
 

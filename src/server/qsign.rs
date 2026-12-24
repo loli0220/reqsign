@@ -186,7 +186,7 @@ fn handle_sign(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (
     }
 }
 
-fn build_energy_salt(
+pub(super) fn build_energy_salt(
     params: &HashMap<String, String>,
     uin: i64,
     data: &str,
@@ -573,6 +573,13 @@ fn handle_tlv553(params: &HashMap<String, String>, backend: &dyn SignBackend) ->
 }
 
 fn handle_profile(params: &HashMap<String, String>, backend: &dyn SignBackend) -> (u16, Vec<u8>) {
+    ok_json("success", build_profile_data(params, backend))
+}
+
+pub(super) fn build_profile_data(
+    params: &HashMap<String, String>,
+    backend: &dyn SignBackend,
+) -> Value {
     use crate::backend::Platform;
 
     let meta = backend.meta();
@@ -705,43 +712,40 @@ fn handle_profile(params: &HashMap<String, String>, backend: &dyn SignBackend) -
     let apk_signature_md5_bytes: Vec<u8> =
         hex::decode(&proto.apk_signature_md5).unwrap_or_default();
 
-    ok_json(
-        "success",
-        json!({
-            "instance": {
-                "name": meta.name,
-                "path": format!("/instances/{}/", meta.name),
-                "platform": meta.platform.as_str(),
-                "engine": meta.engine,
-                "capabilities": meta.capabilities,
-            },
-            "protocol": {
-                "qua": proto.qua,
-                "version": proto.version,
-                "current_version": current_version,
-                "pt_version": pt_version,
-                "code": proto.code,
-                "app_client_version": app_client_version,
-                "package_name": proto.package_name,
-                "fe_version": proto.fe_version,
-                "apk_signature_md5": proto.apk_signature_md5,
-                "apk_signature_md5_bytes": apk_signature_md5_bytes,
-                "app_id": app_id,
-                "sub_id": sub_id,
-                "pad_sub_id": proto.pad_sub_id,
-                "sso_version": sso_version,
-                "sdk_ver": sdk_ver,
-                "build_time": proto.build_time,
-                "revision": proto.revision,
-                "misc_bitmap": misc_bitmap,
-                "main_sig_map": main_sig_map,
-                "sub_sig_map": sub_sig_map,
-                "nt_login_type": nt_login_type,
-                "cmd_whitelist": proto.cmd_whitelist,
-            },
-            "device": device,
-        }),
-    )
+    json!({
+        "instance": {
+            "name": meta.name,
+            "path": format!("/instances/{}/", meta.name),
+            "platform": meta.platform.as_str(),
+            "engine": meta.engine,
+            "capabilities": meta.capabilities,
+        },
+        "protocol": {
+            "qua": proto.qua,
+            "version": proto.version,
+            "current_version": current_version,
+            "pt_version": pt_version,
+            "code": proto.code,
+            "app_client_version": app_client_version,
+            "package_name": proto.package_name,
+            "fe_version": proto.fe_version,
+            "apk_signature_md5": proto.apk_signature_md5,
+            "apk_signature_md5_bytes": apk_signature_md5_bytes,
+            "app_id": app_id,
+            "sub_id": sub_id,
+            "pad_sub_id": proto.pad_sub_id,
+            "sso_version": sso_version,
+            "sdk_ver": sdk_ver,
+            "build_time": proto.build_time,
+            "revision": proto.revision,
+            "misc_bitmap": misc_bitmap,
+            "main_sig_map": main_sig_map,
+            "sub_sig_map": sub_sig_map,
+            "nt_login_type": nt_login_type,
+            "cmd_whitelist": proto.cmd_whitelist,
+        },
+        "device": device,
+    })
 }
 
 #[cfg(test)]

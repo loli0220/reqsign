@@ -57,12 +57,14 @@ The hook formats staged Rust files and runs Clippy on the proposed commit.
 
 ## HTTP API
 
-Import the [OpenAPI 3.1 specification](docs/openapi.yaml) into Swagger UI or an API client for routes, parameters, response schemas, and examples.
+- **Scallion API v1** *(recommended)*: Unified JSON REST API routed under `/api/v1` across all platforms. See the [Scallion API v1 guide](docs/scallion-api-v1.md) and [OpenAPI 3.1 specification](docs/scallion-v1.openapi.yaml).
+- **Legacy QSign & Lagrange V2**: See the [legacy OpenAPI 3.1 specification](docs/openapi.yaml).
 
 ```sh
-curl -H "Authorization: Bearer ${REQSIGN_KEY}" http://127.0.0.1:8080/instances
+curl -H "Authorization: Bearer ${REQSIGN_KEY}" http://127.0.0.1:8080/api/v1/instances
 ```
 
+- **Scallion API v1** uses `/api/v1/instances/<name>/...` with uniform `{ ok, data | error }` envelopes, header-only auth, `snake_case` fields, and `retryable` error metadata. `GET /api/v1/health` is a public health check.
 - **QSign** uses `/instances/<name>/` as the base URL for a specific build. Discover names and capabilities with `GET /instances`.
 - **Lagrange V2** uses the server root. Discover the exact QUA for a build with `GET /api/sign/backends`.
 - `GET /` is a public health check. `GET /instances` returns the reqsign version, each loaded QQ build, and its protocol details.
