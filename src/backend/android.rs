@@ -79,6 +79,46 @@ impl AndroidBackend {
             native: Some(router),
         }))
     }
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    fn native_call(
+        &self,
+        method: &str,
+        path: &str,
+        params: HashMap<String, String>,
+    ) -> Option<std::result::Result<serde_json::Value, BackendError>> {
+        let router = self.native.as_ref()?;
+        let (_status, raw) = router.route(method, path, params, &self.manager);
+        let parsed: serde_json::Value = match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(Err(BackendError::Internal(format!(
+                    "parse native {path} reply: {e}"
+                ))));
+            }
+        };
+        if parsed["code"].as_i64() != Some(0) {
+            let msg = parsed["msg"]
+                .as_str()
+                .unwrap_or("native worker error")
+                .to_string();
+            let err = if msg.contains("Blacklist") {
+                BackendError::Blacklisted
+            } else if msg.contains("whitelist") {
+                BackendError::NotWhitelisted
+            } else if msg.contains("not exist") || msg.contains("not registered") {
+                BackendError::NotRegistered
+            } else if msg == SessionError::ContextChanged.to_string()
+                || msg.starts_with("lack of")
+                || msg.starts_with("invalid")
+            {
+                BackendError::BadRequest(msg)
+            } else {
+                BackendError::Internal(msg)
+            };
+            return Some(Err(err));
+        }
+        Some(Ok(parsed["data"].clone()))
+    }
 }
 
 impl SignBackend for AndroidBackend {
@@ -219,6 +259,43 @@ impl SignBackend for AndroidBackend {
     }
 
     fn register(&self, req: &RegisterInput) -> std::result::Result<bool, BackendError> {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(router) = &self.native {
+            let mut params = HashMap::from([
+                ("uin".into(), req.uin.to_string()),
+                ("android_id".into(), req.android_id.clone()),
+                ("guid".into(), req.guid.to_lowercase()),
+            ]);
+            if !req.qimei36.is_empty() {
+                params.insert("qimei36".into(), req.qimei36.to_lowercase());
+            }
+            if let Some(qua) = &req.qua {
+                params.insert("qua".into(), qua.clone());
+            }
+            if let Some(version) = &req.version {
+                params.insert("version".into(), version.clone());
+            }
+            if let Some(code) = &req.code {
+                params.insert("code".into(), code.clone());
+            }
+            if let Some(o3did) = &req.o3did {
+                params.insert("o3did".into(), o3did.clone());
+            }
+            let (_status, raw) = router.route("POST", "/register", params, &self.manager);
+            let parsed: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
+                BackendError::Internal(format!("parse native /register reply: {e}"))
+            })?;
+            if parsed["code"].as_i64() != Some(0) {
+                return Err(BackendError::Internal(
+                    parsed["msg"].as_str().unwrap_or("register failed").into(),
+                ));
+            }
+            let replaced = parsed["msg"]
+                .as_str()
+                .is_some_and(|m| m.contains("deleting the existing"));
+            return Ok(replaced);
+        }
+
         let mut env = EnvData::from_config(
             &self.manager.config,
             req.uin,
@@ -236,6 +313,18 @@ impl SignBackend for AndroidBackend {
     }
 
     fn destroy(&self, uin: i64) -> std::result::Result<bool, BackendError> {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(res) = self.native_call(
+            "POST",
+            "/destroy",
+            HashMap::from([("uin".into(), uin.to_string())]),
+        ) {
+            return match res {
+                Ok(_) => Ok(true),
+                Err(BackendError::NotRegistered) => Ok(false),
+                Err(e) => Err(e),
+            };
+        }
         self.manager.close(uin).map_err(map_session_err)
     }
 
@@ -249,6 +338,22 @@ impl SignBackend for AndroidBackend {
         guid: &str,
     ) -> std::result::Result<Vec<SsoPacket>, BackendError> {
         let uin = uin.ok_or_else(|| BackendError::BadRequest("lack of uin".into()))?;
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(res) = self.native_call(
+            "POST",
+            "/submit",
+            HashMap::from([
+                ("uin".into(), uin.to_string()),
+                ("cmd".into(), cmd.to_string()),
+                ("callback_id".into(), callback_id.to_string()),
+                ("buffer".into(), hex::encode_lower(body)),
+                ("android_id".into(), android_id.to_string()),
+                ("guid".into(), guid.to_string()),
+            ]),
+        ) {
+            let data = res?;
+            return Ok(serde_json::from_value(data).unwrap_or_default());
+        }
         let mut guard = self.manager.borrow(uin).map_err(map_session_err)?;
         guard
             .check_context(android_id, guid, None)
@@ -271,6 +376,20 @@ impl SignBackend for AndroidBackend {
         guid: &str,
         qimei36: &str,
     ) -> std::result::Result<Vec<SsoPacket>, BackendError> {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(res) = self.native_call(
+            "POST",
+            "/request_token",
+            HashMap::from([
+                ("uin".into(), uin.to_string()),
+                ("android_id".into(), android_id.to_string()),
+                ("guid".into(), guid.to_string()),
+                ("qimei36".into(), qimei36.to_string()),
+            ]),
+        ) {
+            let data = res?;
+            return Ok(serde_json::from_value(data).unwrap_or_default());
+        }
         let mut guard = self.manager.borrow(uin).map_err(map_session_err)?;
         guard
             .check_context(android_id, guid, None)
@@ -284,13 +403,54 @@ impl SignBackend for AndroidBackend {
     }
 
     fn cmd_whitelist(&self, uin: Option<i64>) -> std::result::Result<Vec<String>, BackendError> {
+        self.cmd_whitelist_with_source(uin).map(|(list, _)| list)
+    }
+
+    fn cmd_whitelist_with_source(
+        &self,
+        uin: Option<i64>,
+    ) -> std::result::Result<(Vec<String>, &'static str), BackendError> {
         if let Some(uin) = uin {
             self.manager.check_account(uin).map_err(map_session_err)?;
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            if self.native.is_some()
+                && self.is_registered(uin)
+                && let Some(Ok(data)) = self.native_call(
+                    "GET",
+                    "/cmd_whitelist",
+                    HashMap::from([("uin".into(), uin.to_string())]),
+                )
+                && let Some(arr) = data["list"].as_array()
+            {
+                let list: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                if !list.is_empty() {
+                    let source = if list == self.manager.config.qq.protocol.cmd_whitelist {
+                        "config"
+                    } else {
+                        "native"
+                    };
+                    return Ok((list, source));
+                }
+            }
             if let Ok(mut guard) = self.manager.borrow(uin) {
-                return Ok(api::get_cmd_whitelist(guard.vm_mut()));
+                let list = api::get_cmd_whitelist(guard.vm_mut());
+                if !list.is_empty() {
+                    let source = if list == self.manager.config.qq.protocol.cmd_whitelist {
+                        "config"
+                    } else {
+                        "native"
+                    };
+                    return Ok((list, source));
+                }
             }
         }
-        Ok(self.manager.config.qq.protocol.cmd_whitelist.clone())
+        Ok((
+            self.manager.config.qq.protocol.cmd_whitelist.clone(),
+            "config",
+        ))
     }
 
     fn energy(
@@ -301,6 +461,21 @@ impl SignBackend for AndroidBackend {
         android_id: &str,
         guid: &str,
     ) -> std::result::Result<Vec<u8>, BackendError> {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(res) = self.native_call(
+            "POST",
+            "/custom_energy",
+            HashMap::from([
+                ("uin".into(), uin.to_string()),
+                ("data".into(), data.to_string()),
+                ("salt".into(), hex::encode_lower(salt)),
+                ("android_id".into(), android_id.to_string()),
+                ("guid".into(), guid.to_string()),
+            ]),
+        ) {
+            let hex_str = res?.as_str().unwrap_or_default().to_string();
+            return hex::decode(&hex_str).map_err(|e| BackendError::Internal(e.to_string()));
+        }
         let mut guard = self
             .manager
             .borrow_or_auto_register(uin, android_id, guid, "", None)
@@ -317,12 +492,7 @@ impl SignBackend for AndroidBackend {
         android_id: &str,
         guid: &str,
     ) -> std::result::Result<Vec<u8>, BackendError> {
-        let mut guard = self
-            .manager
-            .borrow_or_auto_register(uin, android_id, guid, "", None)
-            .map_err(map_session_err)?;
-        api::dandelion_energy(guard.vm_mut(), data, salt)
-            .map_err(|e| BackendError::Internal(format!("custom_energy failed: {e}")))
+        self.energy(uin, data, salt, android_id, guid)
     }
 
     fn get_byte(
@@ -352,6 +522,22 @@ impl SignBackend for AndroidBackend {
         android_id: &str,
         guid: &str,
     ) -> std::result::Result<Vec<u8>, BackendError> {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(res) = self.native_call(
+            "GET",
+            "/friend_sign",
+            HashMap::from([
+                ("uin".into(), uin.to_string()),
+                ("add_uin".into(), friend_uin.to_string()),
+                ("source".into(), source.to_string()),
+                ("sub_source".into(), sub_source.to_string()),
+                ("android_id".into(), android_id.to_string()),
+                ("guid".into(), guid.to_string()),
+            ]),
+        ) {
+            let hex_str = res?.as_str().unwrap_or_default().to_string();
+            return hex::decode(&hex_str).map_err(|e| BackendError::Internal(e.to_string()));
+        }
         let mut guard = self
             .manager
             .borrow_or_auto_register(uin, android_id, guid, "", None)
@@ -374,6 +560,22 @@ impl SignBackend for AndroidBackend {
         android_id: &str,
         guid: &str,
     ) -> std::result::Result<Vec<u8>, BackendError> {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(res) = self.native_call(
+            "GET",
+            "/group_sign",
+            HashMap::from([
+                ("uin".into(), uin.to_string()),
+                ("group_uin".into(), group_uin.to_string()),
+                ("source".into(), source.to_string()),
+                ("sub_source".into(), sub_source.to_string()),
+                ("android_id".into(), android_id.to_string()),
+                ("guid".into(), guid.to_string()),
+            ]),
+        ) {
+            let hex_str = res?.as_str().unwrap_or_default().to_string();
+            return hex::decode(&hex_str).map_err(|e| BackendError::Internal(e.to_string()));
+        }
         let mut guard = self
             .manager
             .borrow_or_auto_register(uin, android_id, guid, "", None)
@@ -394,6 +596,20 @@ impl SignBackend for AndroidBackend {
         guid: &str,
         qimei36: &str,
     ) -> std::result::Result<Vec<u8>, BackendError> {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(res) = self.native_call(
+            "GET",
+            "/est",
+            HashMap::from([
+                ("uin".into(), uin.to_string()),
+                ("android_id".into(), android_id.to_string()),
+                ("guid".into(), guid.to_string()),
+                ("qimei36".into(), qimei36.to_string()),
+            ]),
+        ) {
+            let hex_str = res?.as_str().unwrap_or_default().to_string();
+            return hex::decode(&hex_str).map_err(|e| BackendError::Internal(e.to_string()));
+        }
         let mut guard = self
             .manager
             .borrow_or_auto_register(uin, android_id, guid, qimei36, None)
@@ -415,6 +631,22 @@ impl SignBackend for AndroidBackend {
         guid: &str,
         qimei36: &str,
     ) -> std::result::Result<Vec<u8>, BackendError> {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(res) = self.native_call(
+            "POST",
+            "/lite_sign",
+            HashMap::from([
+                ("uin".into(), uin.to_string()),
+                ("cmd".into(), cmd.to_string()),
+                ("buffer".into(), hex::encode_lower(body)),
+                ("android_id".into(), android_id.to_string()),
+                ("guid".into(), guid.to_string()),
+                ("qimei36".into(), qimei36.to_string()),
+            ]),
+        ) {
+            let hex_str = res?.as_str().unwrap_or_default().to_string();
+            return hex::decode(&hex_str).map_err(|e| BackendError::Internal(e.to_string()));
+        }
         let mut guard = self
             .manager
             .borrow_or_auto_register(uin, android_id, guid, qimei36, None)
@@ -434,6 +666,20 @@ impl SignBackend for AndroidBackend {
         android_id: &str,
         guid: &str,
     ) -> std::result::Result<Vec<u8>, BackendError> {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(res) = self.native_call(
+            "POST",
+            "/get_tlv553",
+            HashMap::from([
+                ("uin".into(), uin.to_string()),
+                ("data".into(), data.to_string()),
+                ("android_id".into(), android_id.to_string()),
+                ("guid".into(), guid.to_string()),
+            ]),
+        ) {
+            let hex_str = res?.as_str().unwrap_or_default().to_string();
+            return hex::decode(&hex_str).map_err(|e| BackendError::Internal(e.to_string()));
+        }
         let mut guard = self
             .manager
             .borrow_or_auto_register(uin, android_id, guid, "", None)
@@ -450,6 +696,21 @@ impl SignBackend for AndroidBackend {
         android_id: &str,
         guid: &str,
     ) -> std::result::Result<Vec<u8>, BackendError> {
+        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+        if let Some(res) = self.native_call(
+            "POST",
+            "/attach",
+            HashMap::from([
+                ("uin".into(), uin.to_string()),
+                ("cmd".into(), cmd.to_string()),
+                ("sub_cmd".into(), sub_cmd.to_string()),
+                ("android_id".into(), android_id.to_string()),
+                ("guid".into(), guid.to_string()),
+            ]),
+        ) {
+            let hex_str = res?.as_str().unwrap_or_default().to_string();
+            return hex::decode(&hex_str).map_err(|e| BackendError::Internal(e.to_string()));
+        }
         let mut guard = self
             .manager
             .borrow_or_auto_register(uin, android_id, guid, "", None)

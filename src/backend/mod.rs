@@ -290,6 +290,22 @@ impl BackendError {
         }
     }
 
+    /// HTTP status code, machine error code, and retryability for Scallion API v1 (`/api/v1/*`).
+    pub fn scallion_error(&self) -> (u16, &'static str, bool) {
+        match self {
+            Self::BadRequest(_) => (400, "BAD_REQUEST", false),
+            Self::MissingDeviceInfo => (400, "MISSING_DEVICE_INFO", false),
+            Self::Blacklisted => (403, "ACCOUNT_BLOCKED", false),
+            Self::NotWhitelisted => (403, "ACCOUNT_NOT_WHITELISTED", false),
+            Self::NotRegistered => (404, "SESSION_NOT_FOUND", false),
+            Self::Unsupported(_) => (501, "UNSUPPORTED_OPERATION", false),
+            Self::Busy => (503, "BACKEND_BUSY", true),
+            Self::AccountLimit => (503, "ACCOUNT_LIMIT_REACHED", false),
+            Self::Timeout(_) => (504, "TIMEOUT", true),
+            Self::Internal(_) => (500, "INTERNAL_ERROR", true),
+        }
+    }
+
     /// QSign JSON `code` field (legacy QSign endpoints return HTTP 200 with nonzero `code`).
     pub fn qsign_code(&self) -> i32 {
         match self {
@@ -569,6 +585,15 @@ pub trait SignBackend: Send + Sync {
 
     fn cmd_whitelist(&self, _uin: Option<i64>) -> std::result::Result<Vec<String>, BackendError> {
         Err(BackendError::Unsupported("cmd_whitelist"))
+    }
+
+    /// Returns the command whitelist along with its provenance (`"native"` when queried from
+    /// an active native SDK/VM runtime, or `"config"` when falling back to static configuration).
+    fn cmd_whitelist_with_source(
+        &self,
+        uin: Option<i64>,
+    ) -> std::result::Result<(Vec<String>, &'static str), BackendError> {
+        Ok((self.cmd_whitelist(uin)?, "config"))
     }
 
     fn energy(

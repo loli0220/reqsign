@@ -141,6 +141,21 @@ impl SignBackend for IosBackend {
         self.manager.cmd_whitelist(uin)
     }
 
+    fn cmd_whitelist_with_source(
+        &self,
+        uin: Option<i64>,
+    ) -> std::result::Result<(Vec<String>, &'static str), BackendError> {
+        if let Some(uin) = uin {
+            match self.manager.cmd_whitelist(Some(uin)) {
+                Ok(list) if !list.is_empty() => return Ok((list, "native")),
+                Err(BackendError::NotRegistered) => {}
+                Err(err) => return Err(err),
+                Ok(_) => {}
+            }
+        }
+        Ok((self.meta.protocol.cmd_whitelist.clone(), "config"))
+    }
+
     fn lite_sign(
         &self,
         uin: i64,

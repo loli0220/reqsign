@@ -393,6 +393,13 @@ impl SignBackend for LocalPcBackend {
     }
 
     fn cmd_whitelist(&self, uin: Option<i64>) -> Result<Vec<String>, BackendError> {
+        self.cmd_whitelist_with_source(uin).map(|(list, _)| list)
+    }
+
+    fn cmd_whitelist_with_source(
+        &self,
+        uin: Option<i64>,
+    ) -> Result<(Vec<String>, &'static str), BackendError> {
         if let Some(uin) = uin {
             self.account_policy.check(uin)?;
             if let Ok(list) = self.accounts.with(uin, false, |slot| {
@@ -400,9 +407,9 @@ impl SignBackend for LocalPcBackend {
                 Ok(account.signer.cmd_whitelist())
             }) && !list.is_empty()
             {
-                return Ok(list);
+                return Ok((list, "native"));
             }
         }
-        Ok(self.meta.protocol.cmd_whitelist.clone())
+        Ok((self.meta.protocol.cmd_whitelist.clone(), "config"))
     }
 }
