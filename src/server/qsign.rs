@@ -598,7 +598,7 @@ pub(super) fn build_profile_data(
             obj.entry("vendor_os")
                 .or_insert_with(|| Value::String("android".into()));
             obj.entry("kernel")
-                .or_insert_with(|| Value::String(String::new()));
+                .or_insert_with(|| Value::String("Android".into()));
         }
         // If caller passes `uin`, derive deterministic `guid` (and Android `android_id`/`qimei36`)
         // so clients can bootstrap a complete device identity immediately.
@@ -665,10 +665,10 @@ pub(super) fn build_profile_data(
             )
         }
         Platform::Linux | Platform::Windows | Platform::Mac => {
-            let (default_app_id, nt_login_type) = match meta.platform {
-                Platform::Linux => (1_600_001_615u32, 1u32),
-                Platform::Windows => (1_600_001_604u32, 5u32),
-                Platform::Mac => (1_600_001_602u32, 5u32),
+            let (default_app_id, nt_login_type, sso_version) = match meta.platform {
+                Platform::Linux => (1_600_001_615u32, 1u32, 19u32),
+                Platform::Windows => (1_600_001_604u32, 5u32, 23u32),
+                Platform::Mac => (1_600_001_602u32, 5u32, 23u32),
                 _ => unreachable!(),
             };
             let sdk_ver = if proto.sdk_ver.is_empty() {
@@ -685,7 +685,7 @@ pub(super) fn build_profile_data(
                 proto.sub_id,
                 meta.display_version(),
                 "2.0.0".to_string(),
-                23u32,
+                sso_version,
                 sdk_ver,
                 proto.code.parse::<u32>().unwrap_or(0),
                 32_764u64,
@@ -694,19 +694,26 @@ pub(super) fn build_profile_data(
                 nt_login_type,
             )
         }
-        Platform::IPhone | Platform::IPad => (
-            if proto.app_id != 0 { proto.app_id } else { 16 },
-            proto.sub_id,
-            meta.display_version(),
-            proto.version.clone(),
-            22u32,
-            proto.sdk_ver.clone(),
-            0u32,
-            0u64,
-            0u64,
-            0u64,
-            0u32,
-        ),
+        Platform::IPhone | Platform::IPad => {
+            let sdk_ver = if proto.sdk_ver.is_empty() {
+                "6.0.0.2589".to_string()
+            } else {
+                proto.sdk_ver.clone()
+            };
+            (
+                if proto.app_id != 0 { proto.app_id } else { 16 },
+                proto.sub_id,
+                meta.display_version(),
+                proto.version.clone(),
+                22u32,
+                sdk_ver,
+                0u32,
+                0u64,
+                0u64,
+                0u64,
+                0u32,
+            )
+        }
     };
 
     let apk_signature_md5_bytes: Vec<u8> =

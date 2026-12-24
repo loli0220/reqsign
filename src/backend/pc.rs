@@ -31,12 +31,23 @@ fn pc_engine(p: Platform) -> &'static str {
     }
 }
 
-fn pc_package_name(p: Platform) -> &'static str {
-    match p {
-        Platform::Linux => "com.tencent.qq.linux",
-        Platform::Windows => "com.tencent.qq.windows",
-        Platform::Mac => "com.tencent.qq",
-        _ => "com.tencent.qq",
+fn pc_package_name(_p: Platform) -> &'static str {
+    "com.tencent.qq"
+}
+
+fn known_pc_sub_id(platform: Platform, build: u32) -> u32 {
+    match (platform, build) {
+        (Platform::Linux, 39038) => 537_313_942,
+        (Platform::Linux, 46494) => 537_345_891,
+        (Platform::Linux, 52892) => 537_382_753,
+        (Platform::Linux, 54395) => 537_403_759,
+        (Platform::Mac, 52194) => 537_379_435,
+        (Platform::Mac, 52892) => 537_382_843,
+        (Platform::Mac, 55173) => 537_404_830,
+        (Platform::Mac, 55723) => 537_410_832,
+        (Platform::Windows, 52230) => 537_379_411,
+        (Platform::Windows, 52892) => 537_382_716,
+        _ => 0,
     }
 }
 
@@ -167,9 +178,15 @@ impl LocalPcBackend {
         };
         let instance_name = name.filter(|s| !s.is_empty()).unwrap_or(default_name);
 
-        let sub_id = sub_id_override
-            .filter(|&id| id > 0)
-            .unwrap_or_else(|| detect_pc_sub_id_near_wrapper(&wrapper_path, platform));
+        let build_num = build.parse::<u32>().unwrap_or(0);
+        let sub_id = sub_id_override.filter(|&id| id > 0).unwrap_or_else(|| {
+            let detected = detect_pc_sub_id_near_wrapper(&wrapper_path, platform);
+            if detected > 0 {
+                detected
+            } else {
+                known_pc_sub_id(platform, build_num)
+            }
+        });
         let mut signer = LocalPcSigner::load(&wrapper_path, service.debug)
             .with_context(|| format!("Load local PC wrapper {}", wrapper_path.display()))?;
         let cmd_whitelist = signer.cmd_whitelist();
