@@ -429,7 +429,7 @@ fn profile_endpoint_routes_by_platform_version_and_formats_presets() {
         BackendCapabilities, BackendError, BackendMeta, BackendStats, Platform, SignInput,
         SignOutput,
     };
-    use crate::config::{DeviceConfig, ProtocolConfig};
+    use crate::config::ProtocolConfig;
 
     struct FakeProfileBackend {
         meta: BackendMeta,
@@ -475,7 +475,7 @@ fn profile_endpoint_routes_by_platform_version_and_formats_presets() {
             },
             capabilities: BackendCapabilities::android(),
         },
-        device: serde_json::to_value(DeviceConfig::default()).unwrap(),
+        device: json!({"os": "Android", "kernel": "Android", "vendor_os": "android"}),
     }))
     .unwrap();
     reg.register(Arc::new(FakeProfileBackend {
@@ -503,7 +503,7 @@ fn profile_endpoint_routes_by_platform_version_and_formats_presets() {
     }))
     .unwrap();
 
-    // 1) Android profile with deterministic UIN device fields + all canonical protocol fields
+    // 1) Android profile returns canonical protocol fields without fabricating client device IDs
     let req = make_req(
         "GET",
         "/profile?platform=android&version=9.5.0&uin=10001",
@@ -536,14 +536,8 @@ fn profile_endpoint_routes_by_platform_version_and_formats_presets() {
         16
     );
     assert_eq!(parsed["data"]["device"]["os"], "Android");
-    assert_eq!(parsed["data"]["device"]["guid"].as_str().unwrap().len(), 32);
-    assert_eq!(
-        parsed["data"]["device"]["android_id"]
-            .as_str()
-            .unwrap()
-            .len(),
-        16
-    );
+    assert!(parsed["data"]["device"].get("guid").is_none());
+    assert!(parsed["data"]["device"].get("android_id").is_none());
 
     // 2) Android Pad sub_type switches sub_id and os directly in the unified payload
     let req_pad = make_req(

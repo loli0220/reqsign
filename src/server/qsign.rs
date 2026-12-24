@@ -90,6 +90,13 @@ fn handle_register(params: &HashMap<String, String>, backend: &dyn SignBackend) 
         Err((c, m)) if needs_android_id => return err_json(c, m, Value::Null),
         Err(_) => String::new(),
     };
+    let device = match params.get("device").filter(|s| !s.is_empty()) {
+        Some(raw) => match serde_json::from_str::<crate::config::DeviceOverride>(raw) {
+            Ok(d) => Some(d),
+            Err(e) => return err_json(-1, format!("invalid device json: {e}"), Value::Null),
+        },
+        None => None,
+    };
     let req = RegisterInput {
         uin,
         android_id,
@@ -99,6 +106,7 @@ fn handle_register(params: &HashMap<String, String>, backend: &dyn SignBackend) 
         version: params.get("version").cloned(),
         code: params.get("code").cloned(),
         o3did: params.get("o3did").cloned(),
+        device,
     };
     match backend.register(&req) {
         Ok(true) => ok_json(
@@ -590,35 +598,17 @@ pub(super) fn build_profile_data(
         .is_some_and(|v| v.eq_ignore_ascii_case("pad"));
 
     let mut device = backend.device_profile();
-    if let Some(obj) = device.as_object_mut() {
-        if meta.platform == Platform::Android {
-            obj.entry("os").or_insert_with(|| {
-                Value::String(if is_pad_sub { "ANDROID" } else { "Android" }.into())
-            });
-            obj.entry("vendor_os")
-                .or_insert_with(|| Value::String("android".into()));
-            obj.entry("kernel")
-                .or_insert_with(|| Value::String("Android".into()));
-        }
-        // If caller passes `uin`, derive deterministic `guid` (and Android `android_id`/`qimei36`)
-        // so clients can bootstrap a complete device identity immediately.
-        if let Some(uin_str) = params.get("uin").filter(|s| !s.is_empty())
-            && let Ok(uin) = uin_str.parse::<i64>()
-        {
-            let seed = format!("reqsign:{}:{}:{uin}", meta.platform.slug(), meta.name);
-            let h1 = hex::md5_bytes(seed.as_bytes());
-            let h2 = hex::md5_bytes(format!("{seed}:qimei").as_bytes());
-            let guid = hex::encode_lower(&h1);
-            let android_id = hex::encode_lower(&h1[..8]);
-            let qimei36 = format!("{}{}", hex::encode_lower(&h2), &guid[..4]);
-            obj.entry("guid").or_insert_with(|| Value::String(guid));
-            if meta.platform == Platform::Android {
-                obj.entry("android_id")
-                    .or_insert_with(|| Value::String(android_id));
-                obj.entry("qimei36")
-                    .or_insert_with(|| Value::String(qimei36));
-            }
-        }
+    if let Some(obj) = device.as_object_mut()
+        && meta.platform == Platform::Android
+    {
+        obj.insert(
+            "os".into(),
+            Value::String(if is_pad_sub { "ANDROID" } else { "Android" }.into()),
+        );
+        obj.entry("vendor_os")
+            .or_insert_with(|| Value::String("android".into()));
+        obj.entry("kernel")
+            .or_insert_with(|| Value::String("Android".into()));
     }
 
     let (

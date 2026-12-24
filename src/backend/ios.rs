@@ -41,27 +41,15 @@ impl SignBackend for IosBackend {
     fn device_profile(&self) -> serde_json::Value {
         match self.manager.device_family {
             IosDeviceFamily::IPhone => serde_json::json!({
-                "brand": "Apple",
-                "manufacturer": "Apple",
-                "device_family": "iPhone",
-                "model": "iPhone15,2",
-                "hw_model": "D73AP",
                 "os": "iOS",
                 "kernel": "iOS",
                 "vendor_os": "ios",
-                "os_version": "17.6.1",
                 "idiom": 0,
             }),
             IosDeviceFamily::IPad => serde_json::json!({
-                "brand": "Apple",
-                "manufacturer": "Apple",
-                "device_family": "iPad",
-                "model": "iPad14,3",
-                "hw_model": "J617AP",
                 "os": "iPadOS",
                 "kernel": "iPadOS",
                 "vendor_os": "ipados",
-                "os_version": "17.6.1",
                 "idiom": 1,
             }),
         }
@@ -109,8 +97,13 @@ impl SignBackend for IosBackend {
     }
 
     fn register(&self, req: &RegisterInput) -> std::result::Result<bool, BackendError> {
-        self.manager
-            .register(req.uin, &req.guid, &req.qimei36, req.qua.as_deref())
+        self.manager.register(
+            req.uin,
+            &req.guid,
+            &req.qimei36,
+            req.qua.as_deref(),
+            req.device.as_ref(),
+        )
     }
 
     fn destroy(&self, uin: i64) -> std::result::Result<bool, BackendError> {

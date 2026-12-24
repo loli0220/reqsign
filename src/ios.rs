@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use zip::ZipArchive;
 
 use crate::backend::{AccountRuntimes, BackendError};
-use crate::config::{AccountPolicy, ProtocolConfig, ServiceConfig};
+use crate::config::{AccountPolicy, DeviceOverride, ProtocolConfig, ServiceConfig};
 use crate::pc::macho_arm64::{IosBundleInfo, IosDeviceFamily, IosSignOutput, IosSigner};
 use crate::qsec::jni_impl::{CallbackHandles, SsoPacket};
 
@@ -549,8 +549,9 @@ impl IosSessionManager {
         guid: &str,
         q36: &str,
         qua: Option<&str>,
+        device: Option<&DeviceOverride>,
     ) -> Result<bool, BackendError> {
-        self.with_account(uin, guid, q36, qua, true, |_, existed| {
+        self.with_account_ex(uin, guid, q36, qua, device, true, |_, existed| {
             Ok((existed, Vec::new()))
         })
         .map(|(existed, _)| existed)
@@ -592,6 +593,20 @@ impl IosSessionManager {
         guid: &str,
         q36: &str,
         qua: Option<&str>,
+        reset: bool,
+        operation: impl FnOnce(&mut IosAccount, bool) -> Result<(R, Vec<SsoPacket>), BackendError>,
+    ) -> Result<(R, Vec<SsoPacket>), BackendError> {
+        self.with_account_ex(uin, guid, q36, qua, None, reset, operation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_account_ex<R>(
+        &self,
+        uin: i64,
+        guid: &str,
+        q36: &str,
+        qua: Option<&str>,
+        device: Option<&DeviceOverride>,
         reset: bool,
         operation: impl FnOnce(&mut IosAccount, bool) -> Result<(R, Vec<SsoPacket>), BackendError>,
     ) -> Result<(R, Vec<SsoPacket>), BackendError> {
@@ -639,6 +654,9 @@ impl IosSessionManager {
 
                 let started = Instant::now();
                 let mut signer = self.load_signer()?;
+                if let Some(dev) = device {
+                    signer.apply_device_override(dev);
+                }
                 signer
                     .ensure_init(&qua, &uin_str, &guid, &q36)
                     .map_err(ios_error)?;
@@ -778,7 +796,9 @@ mod tests {
         let uin = 114514;
         let original_guid = "0123456789abcdef0123456789abcdef";
         let replacement_guid = "fedcba9876543210fedcba9876543210";
-        manager.register(uin, original_guid, "", None).unwrap();
+        manager
+            .register(uin, original_guid, "", None, None)
+            .unwrap();
         let mut packet = [SsoPacket {
             cmd: "test.callback".into(),
             body: "00".into(),

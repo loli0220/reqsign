@@ -882,6 +882,18 @@ impl IosSigner {
         Ok(obj)
     }
 
+    pub fn apply_device_override(&mut self, dev: &crate::config::DeviceOverride) {
+        if let Some(model) = dev.model.as_deref().filter(|s| !s.is_empty()) {
+            self.ctx.profile.machine = model.to_string();
+        }
+        if let Some(hw) = dev.hw_model.as_deref().filter(|s| !s.is_empty()) {
+            self.ctx.profile.hw_model = hw.to_string();
+        }
+        if let Some(ver) = dev.android_os.as_deref().filter(|s| !s.is_empty()) {
+            self.ctx.profile.system_version = ver.to_string();
+        }
+    }
+
     pub fn ensure_init(&mut self, qua: &str, uin: &str, guid: &str, q36: &str) -> Result<()> {
         let key = (
             qua.to_string(),

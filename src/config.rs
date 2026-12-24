@@ -119,6 +119,85 @@ pub struct DeviceConfig {
     pub oaid: String,
 }
 
+/// Optional per-session device metadata supplied by a client (e.g. `POST /api/v1/instances/{name}/sessions`).
+/// Unspecified fields fall back to the backend's configured defaults.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeviceOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brand: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacturer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<String>,
+    #[serde(default, alias = "os_version", skip_serializing_if = "Option::is_none")]
+    pub android_os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdk_int: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_sdk: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_patch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_dpi: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oaid: Option<String>,
+    /// Optional Apple hardware model identifier (e.g. `"D73AP"` for iPhone 14 Pro / `"D83AP"` for iPhone 15 Pro).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hw_model: Option<String>,
+    /// Optional OS build string (e.g. `"21G93"` on iOS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_build: Option<String>,
+}
+
+impl DeviceOverride {
+    pub fn apply_to_android(&self, dst: &mut DeviceConfig) {
+        fn set_nonempty(src: &Option<String>, dst: &mut String) {
+            if let Some(v) = src.as_deref().filter(|s| !s.is_empty()) {
+                *dst = v.to_string();
+            }
+        }
+        set_nonempty(&self.brand, &mut dst.brand);
+        set_nonempty(&self.manufacturer, &mut dst.manufacturer);
+        set_nonempty(&self.model, &mut dst.model);
+        set_nonempty(&self.device, &mut dst.device);
+        set_nonempty(&self.board, &mut dst.board);
+        set_nonempty(&self.hardware, &mut dst.hardware);
+        set_nonempty(&self.android_os, &mut dst.android_os);
+        if let Some(v) = self.sdk_int.filter(|&n| n > 0) {
+            dst.sdk_int = v;
+        }
+        if let Some(v) = self.target_sdk.filter(|&n| n > 0) {
+            dst.target_sdk = v;
+        }
+        set_nonempty(&self.build_id, &mut dst.build_id);
+        set_nonempty(&self.incremental, &mut dst.incremental);
+        set_nonempty(&self.security_patch, &mut dst.security_patch);
+        set_nonempty(&self.fingerprint, &mut dst.fingerprint);
+        set_nonempty(&self.screen_size, &mut dst.screen_size);
+        set_nonempty(&self.density, &mut dst.density);
+        set_nonempty(&self.font_dpi, &mut dst.font_dpi);
+        if let Some(v) = &self.oaid {
+            dst.oaid = v.clone();
+        }
+    }
+}
+
 impl Default for DeviceConfig {
     fn default() -> Self {
         Self {

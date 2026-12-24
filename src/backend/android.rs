@@ -127,7 +127,11 @@ impl SignBackend for AndroidBackend {
     }
 
     fn device_profile(&self) -> serde_json::Value {
-        serde_json::to_value(&self.manager.config.qq.device).unwrap_or(serde_json::Value::Null)
+        serde_json::json!({
+            "os": "Android",
+            "kernel": "Android",
+            "vendor_os": "android",
+        })
     }
 
     fn stats(&self) -> BackendStats {
@@ -281,6 +285,11 @@ impl SignBackend for AndroidBackend {
             if let Some(o3did) = &req.o3did {
                 params.insert("o3did".into(), o3did.clone());
             }
+            if let Some(device) = &req.device
+                && let Ok(encoded) = serde_json::to_string(device)
+            {
+                params.insert("device".into(), encoded);
+            }
             let (_status, raw) = router.route("POST", "/register", params, &self.manager);
             let parsed: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
                 BackendError::Internal(format!("parse native /register reply: {e}"))
@@ -308,6 +317,9 @@ impl SignBackend for AndroidBackend {
         );
         if let Some(o3did) = &req.o3did {
             env.o3did = o3did.clone();
+        }
+        if let Some(device) = &req.device {
+            device.apply_to_android(&mut env.device);
         }
         self.manager.register(env).map_err(map_session_err)
     }

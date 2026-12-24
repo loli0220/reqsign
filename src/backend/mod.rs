@@ -9,7 +9,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
-use crate::config::{AccountDenial, ProtocolConfig};
+use crate::config::{AccountDenial, DeviceOverride, ProtocolConfig};
 use crate::qsec::jni_impl::SsoPacket;
 
 /// Supported QQ protocol platforms across mobile and desktop.
@@ -259,6 +259,8 @@ pub struct RegisterInput {
     pub version: Option<String>,
     pub code: Option<String>,
     pub o3did: Option<String>,
+    /// Optional client-supplied device profile override (applied per-account in Android/iOS runtimes).
+    pub device: Option<DeviceOverride>,
 }
 
 /// Typed backend error mapped cleanly to both QSign and Lagrange V2 HTTP responses.

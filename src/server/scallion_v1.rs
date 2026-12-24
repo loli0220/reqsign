@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use crate::backend::{
     BackendError, BackendRegistry, Platform, RegisterInput, SignBackend, SignInput,
 };
-use crate::config::AccountPolicy;
+use crate::config::{AccountPolicy, DeviceOverride};
 use crate::crypto::hex;
 use crate::qsec::jni_impl::SsoPacket;
 
@@ -387,6 +387,8 @@ struct CreateSessionReq {
     code: Option<String>,
     #[serde(default)]
     o3did: Option<String>,
+    #[serde(default)]
+    device: Option<DeviceOverride>,
 }
 
 fn handle_create_session(
@@ -440,6 +442,7 @@ fn handle_create_session(
         version: body.version.filter(|s| !s.is_empty()),
         code: body.code.filter(|s| !s.is_empty()),
         o3did: body.o3did.filter(|s| !s.is_empty()),
+        device: body.device,
     };
     match backend.register(&input) {
         Ok(replaced) => ok_v1(json!({ "uin": body.uin, "replaced": replaced })),
@@ -1274,5 +1277,62 @@ mod tests {
         let v: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(v["data"]["instance"]["path"], "/api/v1/instances/mac-55723");
         assert_eq!(v["data"]["protocol"]["qua"], "V1_MAC_NQ_7.0.6_55723_GW_B");
+
+        // Create session accepts optional `device` override payload
+        let reg_body = serde_json::to_vec(&json!({
+            "uin": 12345,
+            "guid": "0123456789abcdef0123456789abcdef",
+            "android_id": "deadbeef12345678",
+            "qimei36": "0123456789abcdef0123456789abcdef0123",
+            "device": {
+                "brand": "Xiaomi",
+                "manufacturer": "Xiaomi",
+                "model": "23127PN0CC",
+                "device": "houji",
+                "android_os": "14",
+                "sdk_int": 34,
+                "fingerprint": "Xiaomi/houji/houji:14/UKQ1.230804.001/V816.0.45.0.UNCCNXM:user/release-keys",
+                "oaid": "1122334455667788"
+            }
+        }))
+        .unwrap();
+        let req = make_req(
+            "POST",
+            "/api/v1/instances/and-9390/sessions",
+            &[],
+            &reg_body,
+        );
+        let (st, raw) = handle(
+            &req,
+            &reg,
+            "",
+            &AccountPolicy::default(),
+            &mut Context::default(),
+        );
+        assert_eq!(st, 501); // DummyBackend doesn't implement register, confirming payload parsed cleanly
+        let v: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(v["error"]["code"], "UNSUPPORTED_OPERATION");
+    }
+
+    #[test]
+    fn device_override_applies_selectively_to_android_config() {
+        let mut cfg = crate::config::DeviceConfig::default();
+        let ov: DeviceOverride = serde_json::from_value(json!({
+            "brand": "OnePlus",
+            "model": "PJD110",
+            "os_version": "14",
+            "sdk_int": 34,
+            "oaid": "abcd1234"
+        }))
+        .unwrap();
+        ov.apply_to_android(&mut cfg);
+        assert_eq!(cfg.brand, "OnePlus");
+        assert_eq!(cfg.model, "PJD110");
+        assert_eq!(cfg.android_os, "14");
+        assert_eq!(cfg.sdk_int, 34);
+        assert_eq!(cfg.oaid, "abcd1234");
+        // Unspecified fields retain instance defaults
+        assert!(!cfg.board.is_empty());
+        assert!(!cfg.screen_size.is_empty());
     }
 }

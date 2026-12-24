@@ -115,8 +115,8 @@ Lists all configured backends with exact `qua`, `platform`, `capabilities`, and 
 #### `GET /api/v1/instances/{name}`
 Returns a single instance summary.
 
-#### `GET /api/v1/instances/{name}/profile?uin=<i64>&sub_type=<phone|pad>`
-Returns official protocol constants (`qua`, `app_id`, `sub_id`, `pad_sub_id`, `sso_version`, `sdk_ver`, `nt_login_type`, `misc_bitmap`, `main_sig_map`, `sub_sig_map`, `cmd_whitelist`) and device fingerprint (`device`).
+#### `GET /api/v1/instances/{name}/profile?sub_type=<phone|pad>`
+Returns official protocol constants (`qua`, `app_id`, `sub_id`, `pad_sub_id`, `sso_version`, `sdk_ver`, `nt_login_type`, `misc_bitmap`, `main_sig_map`, `sub_sig_map`, `cmd_whitelist`) and minimal platform identity (`os`, `kernel`, `vendor_os`). Client-side device identity (`guid`, `android_id`, hardware model/fingerprint) is owned by the client and optionally supplied via `POST /sessions`.
 
 #### `GET /api/v1/instances/{name}/whitelist?uin=<i64>`
 Returns the command signing whitelist and its provenance:
@@ -138,7 +138,7 @@ Returns the command signing whitelist and its provenance:
 ### Sessions
 
 #### `POST /api/v1/instances/{name}/sessions`
-Registers or replaces an account session (Android / iOS).
+Registers or replaces an account session (Android / iOS). Optionally accepts a `device` object to override per-account hardware/OS fingerprint fields inside the signing VM/runtime (`brand`, `manufacturer`, `model`, `device`, `board`, `hardware`, `android_os`/`os_version`, `sdk_int`, `build_id`, `incremental`, `security_patch`, `fingerprint`, `screen_size`, `density`, `font_dpi`, `oaid`, `hw_model`, `os_build`).
 
 ```json
 {
@@ -147,7 +147,16 @@ Registers or replaces an account session (Android / iOS).
   "android_id": "0123456789abcdef",
   "qimei36": "0123456789abcdef0123456789abcdef0123",
   "qua": "V1_AND_SQ_9.3.90_17090_YYB_D",
-  "o3did": ""
+  "o3did": "",
+  "device": {
+    "brand": "Xiaomi",
+    "manufacturer": "Xiaomi",
+    "model": "23127PN0CC",
+    "device": "houji",
+    "android_os": "14",
+    "sdk_int": 34,
+    "fingerprint": "Xiaomi/houji/houji:14/UKQ1.230804.001/V816.0.45.0.UNCCNXM:user/release-keys"
+  }
 }
 ```
 
